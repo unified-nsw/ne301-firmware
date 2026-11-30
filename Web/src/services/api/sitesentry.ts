@@ -31,6 +31,24 @@ export interface SiteSentrySettings {
     last_s_ago: number | null;
     last_ok: boolean | null;
   };
+  /** alarm clips (9004): a short video clip with each detect burst, uploaded after the photos */
+  clips?: {
+    enabled: boolean;
+    duration_s: number;
+    pre_s: number;
+    max_mb: number;
+    /** the rolling buffer is running (detect mode looking, clips on) */
+    ready: boolean;
+    recording: boolean;
+    /** clips on the camera not yet confirmed by the portal */
+    waiting: number;
+    recorded: number;
+    uploaded: number;
+    last: string;
+    /** the camera acts on mains power (clips need it) */
+    mains: boolean;
+    detect: boolean;
+  };
   power: {
     override: PowerOverride;
     detected: 'mains' | 'battery' | 'unknown';
@@ -44,6 +62,7 @@ const sitesentry = {
   setOsdSize: (size: LabelSize) => request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { osd_size: size }),
   setOsdLiveView: (on: boolean) => request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { osd_live_view: on }),
   setPowerOverride: (power: PowerOverride) => request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { power_override: power }),
+  setClipsEnabled: (enabled: boolean) => request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { clips_enabled: enabled }),
   checkInNow: () => request.post<SiteSentrySettings>('/api/v1/sitesentry/checkin', {}),
 };
 

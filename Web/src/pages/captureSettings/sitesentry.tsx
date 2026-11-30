@@ -11,8 +11,10 @@ import {
 import { toast } from 'sonner';
 import sitesentry, { type LabelSize, type PowerOverride, type SiteSentrySettings } from '@/services/api/sitesentry';
 import {
-  POWER_OPTIONS, POWER_HELP, SIZE_OPTIONS, LIVE_VIEW_HELP, powerReading, labelNote, checkinStatus,
+  POWER_OPTIONS, POWER_HELP, SIZE_OPTIONS, LIVE_VIEW_HELP, CLIPS_HELP, powerReading, labelNote, checkinStatus, clipsStatus,
 } from './sitesentry-text';
+
+const CLIPS_REFUSED = 'Could not change clips. Clips need mains power: if this camera has no battery, set Power source to Mains first.';
 
 export default function SiteSentrySettingsTab() {
   const [data, setData] = useState<SiteSentrySettings | null>(null);
@@ -58,14 +60,14 @@ export default function SiteSentrySettingsTab() {
     }
   };
 
-  const save = async (call: () => Promise<{ data: SiteSentrySettings }>) => {
+  const save = async (call: () => Promise<{ data: SiteSentrySettings }>, refused?: string) => {
     setSaving(true);
     try {
       const res = await call();
       setData(res.data);
       toast.success('Saved');
     } catch {
-      toast.error('Could not save. Check the connection to the camera and try again.');
+      toast.error(refused ?? 'Could not save. Check the connection to the camera and try again.');
     } finally {
       setSaving(false);
     }
@@ -83,7 +85,7 @@ export default function SiteSentrySettingsTab() {
     );
   }
 
-  const { osd, power, checkin } = data;
+  const { osd, power, checkin, clips } = data;
   return (
     <div className="flex flex-col gap-4 py-2">
       <div className="flex justify-between items-center gap-4">
@@ -169,6 +171,23 @@ export default function SiteSentrySettingsTab() {
       <p className="text-sm text-text-secondary">
         The camera reads: {powerReading(power.detected)}. It is acting on: {powerReading(power.effective)}.
       </p>
+
+      {clips && (
+        <>
+          <Separator />
+          <div className="flex justify-between items-center gap-4">
+            <Label htmlFor="ss-clips">Alarm clips</Label>
+            <Switch
+              id="ss-clips"
+              checked={clips.enabled}
+              disabled={saving || (!clips.enabled && !clips.mains)}
+              onCheckedChange={(v) => save(() => sitesentry.setClipsEnabled(v), CLIPS_REFUSED)}
+            />
+          </div>
+          <p className="text-sm text-text-secondary -mt-2">{CLIPS_HELP}</p>
+          <p className="text-sm text-text-secondary">{clipsStatus(clips)}</p>
+        </>
+      )}
 
       <Separator />
 

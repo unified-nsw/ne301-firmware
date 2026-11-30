@@ -1,7 +1,22 @@
 import { describe, it, expect } from 'vitest';
 import {
-  POWER_OPTIONS, POWER_HELP, SIZE_OPTIONS, LIVE_VIEW_HELP, powerReading, labelNote, checkinStatus,
+  POWER_OPTIONS, POWER_HELP, SIZE_OPTIONS, LIVE_VIEW_HELP, CLIPS_HELP, powerReading, labelNote, checkinStatus, clipsStatus,
 } from '@/pages/captureSettings/sitesentry-text';
+
+const clips = {
+  enabled: true,
+  duration_s: 10,
+  pre_s: 2,
+  max_mb: 4,
+  ready: true,
+  recording: false,
+  waiting: 0,
+  recorded: 0,
+  uploaded: 0,
+  last: '',
+  mains: true,
+  detect: true,
+};
 
 const osd = {
   enabled: true,
@@ -50,8 +65,20 @@ describe('SiteSentry settings wording', () => {
     expect(LIVE_VIEW_HELP).toMatch(/live view/);
   });
 
+  it('explains the alarm clips state', () => {
+    expect(CLIPS_HELP).toMatch(/after the photos\. Needs mains power\.$/);
+    expect(clipsStatus(clips)).toBe('10 second clips, starting 2 seconds before the detection. Ready.');
+    expect(clipsStatus({ ...clips, enabled: false })).toBe('Clips are off.');
+    expect(clipsStatus({ ...clips, enabled: false, waiting: 1 })).toBe('Clips are off. 1 clip is still waiting to upload.');
+    expect(clipsStatus({ ...clips, mains: false })).toBe('Clips are paused: the camera is not on mains power.');
+    expect(clipsStatus({ ...clips, detect: false })).toMatch(/Detect mode is off/);
+    expect(clipsStatus({ ...clips, ready: false })).toMatch(/Waiting for the site to be armed\.$/);
+    expect(clipsStatus({ ...clips, recording: true, waiting: 2, last: 'Clip uploaded: 2210 KB in 6 s', pre_s: 1 }))
+      .toBe('10 second clips, starting 1 second before the detection. Recording a clip now. 2 clips are waiting to upload. Clip uploaded: 2210 KB in 6 s.');
+  });
+
   it('never uses em dashes or en dashes', () => {
-    const all = [POWER_HELP, LIVE_VIEW_HELP, ...SIZE_OPTIONS.map((o) => o.label), ...POWER_OPTIONS.map((o) => o.label), labelNote(osd), labelNote({ ...osd, enabled: false }),
+    const all = [POWER_HELP, LIVE_VIEW_HELP, CLIPS_HELP, clipsStatus(clips), clipsStatus({ ...clips, enabled: false, waiting: 3 }), ...SIZE_OPTIONS.map((o) => o.label), ...POWER_OPTIONS.map((o) => o.label), labelNote(osd), labelNote({ ...osd, enabled: false }),
       checkinStatus({ webhook: true, running: true, interval_s: 10, pending: false, last_s_ago: 300, last_ok: false })].join(' ');
     expect(all).not.toMatch(/[\u2013\u2014]/);
   });

@@ -60,3 +60,21 @@ export function checkinStatus(c: SiteSentrySettings['checkin']): string {
   }
   return `${regular} ${last}`;
 }
+
+export const CLIPS_HELP = 'Records a short video clip of each detection and sends it to the SiteSentry portal after the photos. Needs mains power.';
+
+/** The clip status line under the Alarm clips switch. */
+export function clipsStatus(c: NonNullable<SiteSentrySettings['clips']>): string {
+  const length = `${c.duration_s} second clips, starting ${c.pre_s} ${c.pre_s === 1 ? 'second' : 'seconds'} before the detection.`;
+  if (!c.enabled) {
+    if (c.waiting > 0) return `Clips are off. ${c.waiting} ${c.waiting === 1 ? 'clip is' : 'clips are'} still waiting to upload.`;
+    return 'Clips are off.';
+  }
+  if (!c.mains) return 'Clips are paused: the camera is not on mains power.';
+  if (!c.detect) return `${length} Detect mode is off, so no clips are recorded (the SiteSentry portal turns it on).`;
+  let state = c.ready ? 'Ready.' : 'Waiting for the site to be armed.';
+  if (c.recording) state = 'Recording a clip now.';
+  const waiting = c.waiting > 0 ? ` ${c.waiting} ${c.waiting === 1 ? 'clip is' : 'clips are'} waiting to upload.` : '';
+  const last = c.last ? ` ${c.last}.` : '';
+  return `${length} ${state}${waiting}${last}`;
+}
