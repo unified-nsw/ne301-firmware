@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  POWER_OPTIONS, POWER_HELP, SIZE_OPTIONS, LIVE_VIEW_HELP, CLIPS_HELP, powerReading, labelNote, checkinStatus, clipsStatus,
+  POWER_OPTIONS, POWER_HELP, SOLAR_HELP, SIZE_OPTIONS, LIVE_VIEW_HELP, CLIPS_HELP, powerReading, labelNote, checkinStatus, clipsStatus,
 } from '@/pages/captureSettings/sitesentry-text';
 
 const clips = {
@@ -31,15 +31,17 @@ const osd = {
 };
 
 describe('SiteSentry settings wording', () => {
-  it('offers the three power sources in the order Lucas gave', () => {
-    expect(POWER_OPTIONS.map((o) => o.value)).toEqual(['auto', 'mains', 'battery']);
-    expect(POWER_OPTIONS.map((o) => o.label)).toEqual(['Automatic', 'Mains or USB power', 'Battery']);
+  it('offers the power sources in the order Lucas gave, then Solar (9005)', () => {
+    expect(POWER_OPTIONS.map((o) => o.value)).toEqual(['auto', 'mains', 'battery', 'solar']);
+    expect(POWER_OPTIONS.map((o) => o.label)).toEqual(['Automatic', 'Mains or USB power', 'Battery', 'Solar panel and battery']);
+    expect(SOLAR_HELP).toBe('Choose Solar for a camera with a solar panel and a battery. Detect mode and alarm clips keep running at night, the battery level is sent to the SiteSentry portal, and check-ins happen less often to save power. Clips pause when the battery drops below 30% and start again at 40%.');
     expect(POWER_HELP).toBe('Choose Mains if this camera has no battery or is always plugged in. Choosing Mains on a battery camera will drain the battery.');
   });
 
   it('names what the hardware reads', () => {
     expect(powerReading('mains')).toBe('Mains or USB power');
     expect(powerReading('battery')).toBe('Battery');
+    expect(powerReading('solar')).toBe('Solar panel and battery');
     expect(powerReading('unknown')).toBe('Not known');
   });
 
@@ -66,11 +68,16 @@ describe('SiteSentry settings wording', () => {
   });
 
   it('explains the alarm clips state', () => {
-    expect(CLIPS_HELP).toMatch(/after the photos\. Needs mains power\.$/);
+    expect(CLIPS_HELP).toMatch(/after the photos\. Needs mains or solar power\.$/);
     expect(clipsStatus(clips)).toBe('10 second clips, starting 2 seconds before the detection. Ready.');
     expect(clipsStatus({ ...clips, enabled: false })).toBe('Clips are off.');
     expect(clipsStatus({ ...clips, enabled: false, waiting: 1 })).toBe('Clips are off. 1 clip is still waiting to upload.');
-    expect(clipsStatus({ ...clips, mains: false })).toBe('Clips are paused: the camera is not on mains power.');
+    expect(clipsStatus({ ...clips, mains: false })).toBe('Clips are paused: the camera is not on mains or solar power.');
+    expect(clipsStatus({ ...clips, low_battery: true, battery_pct: 27 }))
+      .toBe('Clips are paused: the battery is low (27%). They start again when it reaches 40%. Detect mode carries on.');
+    expect(clipsStatus({ ...clips, low_battery: true })).toBe('Clips are paused: the battery is low. They start again when it reaches 40%. Detect mode carries on.');
+    expect(clipsStatus({ ...clips, low_battery: false, battery_pct: 55 })).toBe('10 second clips, starting 2 seconds before the detection. Ready.');
+    expect(clipsStatus({ ...clips, enabled: false, low_battery: true })).toBe('Clips are off.');
     expect(clipsStatus({ ...clips, detect: false })).toMatch(/Detect mode is off/);
     expect(clipsStatus({ ...clips, ready: false })).toMatch(/Waiting for the site to be armed\.$/);
     expect(clipsStatus({ ...clips, recording: true, waiting: 2, last: 'Clip uploaded: 2210 KB in 6 s', pre_s: 1 }))
@@ -78,7 +85,7 @@ describe('SiteSentry settings wording', () => {
   });
 
   it('never uses em dashes or en dashes', () => {
-    const all = [POWER_HELP, LIVE_VIEW_HELP, CLIPS_HELP, clipsStatus(clips), clipsStatus({ ...clips, enabled: false, waiting: 3 }), ...SIZE_OPTIONS.map((o) => o.label), ...POWER_OPTIONS.map((o) => o.label), labelNote(osd), labelNote({ ...osd, enabled: false }),
+    const all = [POWER_HELP, SOLAR_HELP, powerReading('solar'), clipsStatus({ ...clips, low_battery: true, battery_pct: 20 }), LIVE_VIEW_HELP, CLIPS_HELP, clipsStatus(clips), clipsStatus({ ...clips, enabled: false, waiting: 3 }), ...SIZE_OPTIONS.map((o) => o.label), ...POWER_OPTIONS.map((o) => o.label), labelNote(osd), labelNote({ ...osd, enabled: false }),
       checkinStatus({ webhook: true, running: true, interval_s: 10, pending: false, last_s_ago: 300, last_ok: false })].join(' ');
     expect(all).not.toMatch(/[\u2013\u2014]/);
   });

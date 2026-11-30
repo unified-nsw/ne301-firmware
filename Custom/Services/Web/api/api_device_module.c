@@ -2240,7 +2240,8 @@ aicam_result_t device_storage_format_handler(http_handler_context_t *ctx) {
  * source override, for an installer on site. GET returns the settings with a preview of the
  * label's text. POST takes any of { "osd_enabled": true|false }, { "osd_size":
  * "small"|"medium"|"large" }, { "osd_live_view": true|false } (9003),
- * { "power_override": "auto"|"mains"|"battery" } and { "clips_enabled": true|false } (9004).
+ * { "power_override": "auto"|"mains"|"battery"|"solar" } (solar 9005) and
+ * { "clips_enabled": true|false } (9004).
  */
 static aicam_result_t sitesentry_settings_handler(http_handler_context_t *ctx) {
     if (!ctx) return AICAM_ERROR_INVALID_PARAM;
@@ -2262,7 +2263,7 @@ static aicam_result_t sitesentry_settings_handler(http_handler_context_t *ctx) {
             cJSON_Delete(req);
             return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
                                       "Send osd_enabled, osd_live_view or clips_enabled (true or false), osd_size "
-                                      "(small, medium or large) or power_override (auto, mains or battery)");
+                                      "(small, medium or large) or power_override (auto, mains, battery or solar)");
         }
         aicam_result_t r = AICAM_OK;
         if (osd || size || live) {
@@ -2275,7 +2276,7 @@ static aicam_result_t sitesentry_settings_handler(http_handler_context_t *ctx) {
             if (r == AICAM_ERROR_UNAVAILABLE) {
                 cJSON_Delete(req);
                 return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
-                                          "Clips need mains power. If this camera has no battery, set Power source to Mains first.");
+                                          "Clips need mains or solar power. If this camera has no battery, set Power source to Mains first.");
             }
         }
         cJSON_Delete(req);

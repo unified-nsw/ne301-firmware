@@ -11,10 +11,10 @@ import {
 import { toast } from 'sonner';
 import sitesentry, { type LabelSize, type PowerOverride, type SiteSentrySettings } from '@/services/api/sitesentry';
 import {
-  POWER_OPTIONS, POWER_HELP, SIZE_OPTIONS, LIVE_VIEW_HELP, CLIPS_HELP, powerReading, labelNote, checkinStatus, clipsStatus,
+  POWER_OPTIONS, POWER_HELP, SOLAR_HELP, SIZE_OPTIONS, LIVE_VIEW_HELP, CLIPS_HELP, powerReading, labelNote, checkinStatus, clipsStatus,
 } from './sitesentry-text';
 
-const CLIPS_REFUSED = 'Could not change clips. Clips need mains power: if this camera has no battery, set Power source to Mains first.';
+const CLIPS_REFUSED = 'Could not change clips. Clips need mains or solar power: if this camera has no battery, set Power source to Mains first.';
 
 export default function SiteSentrySettingsTab() {
   const [data, setData] = useState<SiteSentrySettings | null>(null);
@@ -168,6 +168,7 @@ export default function SiteSentrySettingsTab() {
         </Select>
       </div>
       <p className="text-sm text-text-secondary -mt-2">{POWER_HELP}</p>
+      <p className="text-sm text-text-secondary">{SOLAR_HELP}</p>
       <p className="text-sm text-text-secondary">
         The camera reads: {powerReading(power.detected)}. It is acting on: {powerReading(power.effective)}.
       </p>

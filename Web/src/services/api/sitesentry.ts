@@ -1,7 +1,7 @@
 // SiteSentry fork: the photo label (OSD) and the power source override (CHANGES.md)
 import request from "../request";
 
-export type PowerOverride = 'auto' | 'mains' | 'battery';
+export type PowerOverride = 'auto' | 'mains' | 'battery' | 'solar';
 export type LabelSize = 'small' | 'medium' | 'large';
 
 export interface SiteSentrySettings {
@@ -45,14 +45,18 @@ export interface SiteSentrySettings {
     recorded: number;
     uploaded: number;
     last: string;
-    /** the camera acts on mains power (clips need it) */
+    /** the camera acts on mains or solar power (clips need one of them) */
     mains: boolean;
     detect: boolean;
+    /** 9005, solar: clips paused while the battery is low (below 30%, again at 40%) */
+    low_battery?: boolean;
+    /** 9005, solar: the battery level the pause follows */
+    battery_pct?: number;
   };
   power: {
     override: PowerOverride;
     detected: 'mains' | 'battery' | 'unknown';
-    effective: 'mains' | 'battery' | 'unknown';
+    effective: 'mains' | 'battery' | 'solar' | 'unknown';
   };
 }
 

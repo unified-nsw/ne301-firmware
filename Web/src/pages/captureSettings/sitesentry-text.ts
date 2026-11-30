@@ -5,6 +5,7 @@ export const POWER_OPTIONS: { value: PowerOverride; label: string }[] = [
   { value: 'auto', label: 'Automatic' },
   { value: 'mains', label: 'Mains or USB power' },
   { value: 'battery', label: 'Battery' },
+  { value: 'solar', label: 'Solar panel and battery' },
 ];
 
 export const SIZE_OPTIONS: { value: LabelSize; label: string }[] = [
@@ -17,9 +18,12 @@ export const LIVE_VIEW_HELP = 'Shows the same label on the live view, so you can
 
 export const POWER_HELP = 'Choose Mains if this camera has no battery or is always plugged in. Choosing Mains on a battery camera will drain the battery.';
 
-export function powerReading(p: SiteSentrySettings['power']['detected']): string {
+export const SOLAR_HELP = 'Choose Solar for a camera with a solar panel and a battery. Detect mode and alarm clips keep running at night, the battery level is sent to the SiteSentry portal, and check-ins happen less often to save power. Clips pause when the battery drops below 30% and start again at 40%.';
+
+export function powerReading(p: SiteSentrySettings['power']['effective']): string {
   if (p === 'mains') return 'Mains or USB power';
   if (p === 'battery') return 'Battery';
+  if (p === 'solar') return 'Solar panel and battery';
   return 'Not known';
 }
 
@@ -61,7 +65,7 @@ export function checkinStatus(c: SiteSentrySettings['checkin']): string {
   return `${regular} ${last}`;
 }
 
-export const CLIPS_HELP = 'Records a short video clip of each detection and sends it to the SiteSentry portal after the photos. Needs mains power.';
+export const CLIPS_HELP = 'Records a short video clip of each detection and sends it to the SiteSentry portal after the photos. Needs mains or solar power.';
 
 /** The clip status line under the Alarm clips switch. */
 export function clipsStatus(c: NonNullable<SiteSentrySettings['clips']>): string {
@@ -70,7 +74,11 @@ export function clipsStatus(c: NonNullable<SiteSentrySettings['clips']>): string
     if (c.waiting > 0) return `Clips are off. ${c.waiting} ${c.waiting === 1 ? 'clip is' : 'clips are'} still waiting to upload.`;
     return 'Clips are off.';
   }
-  if (!c.mains) return 'Clips are paused: the camera is not on mains power.';
+  if (!c.mains) return 'Clips are paused: the camera is not on mains or solar power.';
+  if (c.low_battery) {
+    const level = typeof c.battery_pct === 'number' ? ` (${c.battery_pct}%)` : '';
+    return `Clips are paused: the battery is low${level}. They start again when it reaches 40%. Detect mode carries on.`;
+  }
   if (!c.detect) return `${length} Detect mode is off, so no clips are recorded (the SiteSentry portal turns it on).`;
   let state = c.ready ? 'Ready.' : 'Waiting for the site to be armed.';
   if (c.recording) state = 'Recording a clip now.';
