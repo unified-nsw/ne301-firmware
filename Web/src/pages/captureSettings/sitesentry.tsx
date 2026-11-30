@@ -1,0 +1,122 @@
+// SiteSentry fork: the photo label (OSD) burned into every photo, and the power source
+// override, for an installer on site (docs/SITESENTRY.md)
+import { useEffect, useState } from 'react';
+import { Label } from '@/components/ui/label';
+import { Separator } from '@/components/ui/separator';
+import { Switch } from '@/components/ui/switch';
+import { Button } from '@/components/ui/button';
+import {
+  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+} from '@/components/ui/select';
+import { toast } from 'sonner';
+import sitesentry, { type PowerOverride, type SiteSentrySettings } from '@/services/api/sitesentry';
+import { POWER_OPTIONS, POWER_HELP, powerReading, labelNote } from './sitesentry-text';
+
+export default function SiteSentrySettingsTab() {
+  const [data, setData] = useState<SiteSentrySettings | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    setFailed(false);
+    try {
+      const res = await sitesentry.getSettings();
+      setData(res.data);
+    } catch {
+      setFailed(true);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => { load(); }, []);
+
+  const save = async (call: () => Promise<{ data: SiteSentrySettings }>) => {
+    setSaving(true);
+    try {
+      const res = await call();
+      setData(res.data);
+      toast.success('Saved');
+    } catch {
+      toast.error('Could not save. Check the connection to the camera and try again.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loading && !data) {
+    return <p className="text-sm text-text-secondary py-4">Loading the SiteSentry settings...</p>;
+  }
+  if (failed || !data) {
+    return (
+      <div className="py-4 flex flex-col gap-3">
+        <p className="text-sm">Could not load the SiteSentry settings.</p>
+        <Button variant="outline" className="w-fit" onClick={load}>Try again</Button>
+      </div>
+    );
+  }
+
+  const { osd, power } = data;
+  return (
+    <div className="flex flex-col gap-4 py-2">
+      <div className="flex justify-between items-center gap-4">
+        <Label htmlFor="ss-osd">Photo label</Label>
+        <Switch
+          id="ss-osd"
+          checked={osd.enabled}
+          disabled={saving}
+          onCheckedChange={(v) => save(() => sitesentry.setOsdEnabled(v))}
+        />
+      </div>
+      <p className="text-sm text-text-secondary -mt-2">
+        A bar along the bottom of every photo with the site, the camera and the time it was taken.
+      </p>
+      {osd.enabled && (
+        <div
+          className="flex items-center gap-3 rounded px-3 py-2 text-white text-xs sm:text-sm font-bold overflow-hidden whitespace-nowrap"
+          style={{ background: '#0F1F3D' }}
+          aria-label="Preview of the photo label"
+        >
+          {osd.preview.brand && (
+            <span className="flex items-center gap-1 shrink-0">
+              <img src="/brand/unified-u.png" alt="" className="h-4 w-auto" />
+              {osd.preview.brand}
+            </span>
+          )}
+          <span className="flex-1 text-center truncate">{osd.preview.middle}</span>
+          {osd.preview.time && <span className="shrink-0">{osd.preview.time}</span>}
+        </div>
+      )}
+      <p className="text-sm text-text-secondary">{labelNote(osd)} Changes apply to the next photo.</p>
+      <div>
+        <Button variant="outline" size="sm" onClick={load} disabled={loading}>Refresh preview</Button>
+      </div>
+
+      <Separator />
+
+      <div className="flex justify-between items-center gap-4">
+        <Label>Power source</Label>
+        <Select
+          value={power.override}
+          disabled={saving}
+          onValueChange={(v) => save(() => sitesentry.setPowerOverride(v as PowerOverride))}
+        >
+          <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 w-fit">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {POWER_OPTIONS.map((o) => (
+              <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <p className="text-sm text-text-secondary -mt-2">{POWER_HELP}</p>
+      <p className="text-sm text-text-secondary">
+        The camera reads: {powerReading(power.detected)}. It is acting on: {powerReading(power.effective)}.
+      </p>
+    </div>
+  );
+}

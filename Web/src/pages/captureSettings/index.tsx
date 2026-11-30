@@ -2,6 +2,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import CaptureConfig from './config';
 import CaptureRecords from './records';
+import SiteSentrySettingsTab from './sitesentry';   // SiteSentry fork
 import { useLingui } from '@lingui/react';
 
 export default function CaptureSettings() {
@@ -18,12 +19,16 @@ export default function CaptureSettings() {
               <TabsTrigger value="records">
                 {i18n._('sys.capture_settings.records_tab')}
               </TabsTrigger>
+              <TabsTrigger value="sitesentry">SiteSentry</TabsTrigger>
             </TabsList>
             <TabsContent value="config">
               <CaptureConfig />
             </TabsContent>
             <TabsContent value="records">
               <CaptureRecords />
+            </TabsContent>
+            <TabsContent value="sitesentry">
+              <SiteSentrySettingsTab />
             </TabsContent>
           </Tabs>
         </CardContent>
