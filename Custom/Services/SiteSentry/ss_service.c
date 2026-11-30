@@ -25,6 +25,7 @@
 #include "ss_arming.h"
 #include "ss_health.h"
 #include "ss_osd_glue.h"
+#include "ss_checkin.h"
 #include "webhook_service.h"
 #include "debug.h"
 #include "cmsis_os2.h"
@@ -53,7 +54,6 @@
 #define SS_CLOCK_VALID_FROM 1704067200ULL
 
 /* check-ins (patch 6; intervals in ss_proto.h) */
-#define SS_CHECKIN_BACKOFF_MAX_S      300
 #define SS_CHECKIN_TIMEOUT_MS         30000
 
 /* detect loop: after failures, look less often (up to once a minute) */
@@ -102,7 +102,11 @@ typedef struct {
     /* check-ins and live snapshots (Lucas, 2026-11-30) */
     ss_checkin_cfg_t checkin;
     cJSON *checkin_json;
-    volatile aicam_bool_t checkin_now;   /* report_health: send one as soon as possible */
+    volatile aicam_bool_t checkin_now;   /* report_health, Check in now, a web page change: send one now */
+    volatile uint64_t checkin_last_ms;   /* uptime of the last check-in sent (0: none), for the web page */
+    volatile aicam_bool_t checkin_last_ok;
+    volatile uint32_t checkin_interval_s;   /* the interval in force, for the web page */
+    volatile aicam_bool_t checkin_wanted;
     uint64_t live_until_ms;              /* uptime when the live view stops (0: off) */
     uint32_t live_interval_ms;
 
@@ -546,8 +550,8 @@ static void do_reboot(const ss_command_t *c)
 typedef struct {
     uint64_t next_probe_ms;
     uint32_t probe_failures;
-    uint64_t next_checkin_ms;
-    uint32_t checkin_failures;
+    uint64_t started_ms;
+    ss_checkin_state_t checkin;
     uint64_t next_armed_ms;
     uint64_t next_live_ms;
     aicam_bool_t warned_power;
@@ -632,32 +636,39 @@ static void detect_step(loop_t *L, uint64_t now, const ss_detect_cfg_t *d, int a
     }
 }
 
-static void checkin_step(loop_t *L, uint64_t now, aicam_bool_t enabled, const ss_checkin_cfg_t *cfg)
+/* Bench fix (9003): the due time is worked out on every pass from the interval in force now
+ * (ss_checkin.c), so a change of power source, override or set_checkin_interval applies at
+ * once. 9002 stored an absolute time computed with the interval of the moment: a camera that
+ * started on battery (1800 s) and was then set to Mains did not check in again for 30 minutes
+ * or, with battery_s 86400, for a day. */
+static void checkin_step(loop_t *L, uint64_t now, aicam_bool_t wanted, const ss_checkin_cfg_t *cfg)
 {
-    aicam_bool_t asked = g_ss.checkin_now;   /* report_health: also on a battery camera's wake */
-    if (!asked && (!enabled || g_ss.guard_tripped || !stays_awake() || now < L->next_checkin_ms)) return;
-    if (!webhook_service_is_enabled()) return;
-    uint32_t interval_s = ss_power_checkin_interval_s(power_now(now), cfg->mains_s, cfg->battery_s);
-    /* any upload answered 2xx is as good as a check-in: it carried the acks and brought the
-     * commands. Wait a full interval after the last one. */
-    uint64_t last = g_ss.last_contact_ms;
-    if (!asked && last && now - last < (uint64_t)interval_s * 1000u) {
-        L->next_checkin_ms = last + (uint64_t)interval_s * 1000u;
-        return;
-    }
+    ss_checkin_in_t in = {
+        .wanted = wanted ? true : false,
+        .asked = g_ss.checkin_now ? true : false,   /* report_health, Check in now, a web page change */
+        .webhook_enabled = webhook_service_is_enabled() ? true : false,
+        .guard_tripped = g_ss.guard_tripped ? true : false,
+        .stays_awake = stays_awake() ? true : false,
+        .power = power_now(now),
+        .mains_s = cfg->mains_s,
+        .battery_s = cfg->battery_s,
+        .last_contact_ms = g_ss.last_contact_ms,
+        .started_ms = L->started_ms,
+    };
+    uint32_t interval_s = 0;
+    bool due = ss_checkin_due(&L->checkin, &in, now, &interval_s);
+    g_ss.checkin_interval_s = interval_s;
+    g_ss.checkin_wanted = (in.wanted && !in.guard_tripped && in.stays_awake) ? AICAM_TRUE : AICAM_FALSE;
+    if (!due) return;
     g_ss.checkin_now = AICAM_FALSE;
     aicam_result_t r = webhook_service_push_checkin_wait(SS_CHECKIN_TIMEOUT_MS);
     uint64_t after = rtc_get_uptime_ms();
-    if (r == AICAM_OK) {
-        L->checkin_failures = 0;
-        L->next_checkin_ms = after + (uint64_t)interval_s * 1000u;
-    } else {
-        /* no answer: try again later, less and less often (up to every 5 minutes) */
-        if (L->checkin_failures < 16) L->checkin_failures++;
-        uint64_t wait_s = (uint64_t)interval_s << (L->checkin_failures < 6 ? L->checkin_failures : 6);
-        if (wait_s > SS_CHECKIN_BACKOFF_MAX_S) wait_s = SS_CHECKIN_BACKOFF_MAX_S;
-        if (wait_s < interval_s) wait_s = interval_s;
-        L->next_checkin_ms = after + wait_s * 1000u;
+    ss_checkin_sent(&L->checkin, r == AICAM_OK, after);
+    g_ss.checkin_last_ok = (r == AICAM_OK) ? AICAM_TRUE : AICAM_FALSE;
+    g_ss.checkin_last_ms = after ? after : 1;
+    if (r != AICAM_OK && (L->checkin.failures == 1 || L->checkin.failures == 6)) {
+        LOG_SVC_WARN("SiteSentry: check-in not answered (%d), trying again in %lu s", r,
+                     (unsigned long)ss_checkin_wait_s(interval_s, L->checkin.failures));
     }
 }
 
@@ -742,7 +753,7 @@ static void ss_task(void *arg)
     loop_t L;
     memset(&L, 0, sizeof(L));
     /* first check-in shortly after start, once the network has had time to come up */
-    L.next_checkin_ms = rtc_get_uptime_ms() + 15000u;
+    L.started_ms = rtc_get_uptime_ms();
 
     while (g_ss.running) {
         ss_command_t *c = NULL;
@@ -762,9 +773,10 @@ static void ss_task(void *arg)
             d = g_ss.detect;
             ck = g_ss.checkin;
             /* DECISION: check-ins start only when the portal has turned something on, so a camera
-             * that is not yet set up in the portal is not sending a request every 10 seconds */
-            checkins = g_ss.checkin.enabled || g_ss.have_schedule || g_ss.detect.enabled;
-            if (g_ss.checkin_json && !g_ss.checkin.enabled) checkins = AICAM_FALSE;   /* turned off on purpose */
+             * that is not yet set up in the portal is not sending a request every 10 seconds.
+             * Not tied to arming: an Arm press reaches a disarmed camera by a check-in. */
+            checkins = ss_checkins_wanted(g_ss.checkin.enabled, g_ss.checkin_json != NULL,
+                                          g_ss.have_schedule, g_ss.detect.enabled);
             unlock();
         } else {
             continue;
@@ -1064,6 +1076,21 @@ cJSON *ss_settings_json(void)
             cJSON_AddStringToObject(pv, "time", t.time);
         }
     }
+    cJSON *ck = cJSON_AddObjectToObject(root, "checkin");
+    if (ck) {
+        uint64_t last = g_ss.checkin_last_ms;
+        cJSON_AddBoolToObject(ck, "webhook", webhook_service_is_enabled());
+        cJSON_AddBoolToObject(ck, "running", g_ss.checkin_wanted);
+        cJSON_AddNumberToObject(ck, "interval_s", g_ss.checkin_interval_s);
+        cJSON_AddBoolToObject(ck, "pending", g_ss.checkin_now);
+        if (last) {
+            cJSON_AddNumberToObject(ck, "last_s_ago", (double)((rtc_get_uptime_ms() - last) / 1000u));
+            cJSON_AddBoolToObject(ck, "last_ok", g_ss.checkin_last_ok);
+        } else {
+            cJSON_AddNullToObject(ck, "last_s_ago");
+            cJSON_AddNullToObject(ck, "last_ok");
+        }
+    }
     cJSON *p = cJSON_AddObjectToObject(root, "power");
     if (p) {
         ss_power_t detected = ss_health_power_detected();
@@ -1090,6 +1117,7 @@ aicam_result_t ss_settings_set_osd_enabled(aicam_bool_t enabled)
     osd_sync_locked();
     aicam_result_t r = state_save_locked();
     unlock();
+    g_ss.checkin_now = AICAM_TRUE;   /* so the portal sees the change within a second or two */
     LOG_SVC_INFO("SiteSentry: photo label turned %s on the camera's web page", enabled ? "on" : "off");
     return r;
 }
@@ -1101,5 +1129,15 @@ aicam_result_t ss_settings_set_power(ss_power_override_t o)
     set_power_locked(o);
     aicam_result_t r = state_save_locked();
     unlock();
+    g_ss.checkin_now = AICAM_TRUE;   /* so the portal sees the change within a second or two */
     return r;
+}
+
+aicam_result_t ss_settings_checkin_now(void)
+{
+    if (!g_ss.initialized) return AICAM_ERROR_NOT_INITIALIZED;
+    if (!webhook_service_is_enabled()) return AICAM_ERROR_UNAVAILABLE;
+    g_ss.checkin_now = AICAM_TRUE;
+    LOG_SVC_INFO("SiteSentry: check-in asked for on the camera's web page");
+    return AICAM_OK;
 }

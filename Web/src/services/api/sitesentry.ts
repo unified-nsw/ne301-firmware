@@ -15,6 +15,17 @@ export interface SiteSentrySettings {
     /** the text the next photo would carry */
     preview: { brand: string; middle: string; time: string };
   };
+  checkin: {
+    /** the webhook is set up (without it the camera cannot check in) */
+    webhook: boolean;
+    /** regular check-ins are running (the portal turned them on, Full speed, not in safe mode) */
+    running: boolean;
+    interval_s: number;
+    /** a check-in has been asked for and not sent yet */
+    pending: boolean;
+    last_s_ago: number | null;
+    last_ok: boolean | null;
+  };
   power: {
     override: PowerOverride;
     detected: 'mains' | 'battery' | 'unknown';
@@ -28,6 +39,7 @@ const sitesentry = {
     request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { osd_enabled: enabled }),
   setPowerOverride: (power: PowerOverride) =>
     request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { power_override: power }),
+  checkInNow: () => request.post<SiteSentrySettings>('/api/v1/sitesentry/checkin', {}),
 };
 
 export default sitesentry;

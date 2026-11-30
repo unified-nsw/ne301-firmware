@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd samples
+.PHONY: all test clean tls arming proto osd checkin samples
 all: test
-test: arming proto osd tls
+test: arming proto osd checkin tls
 
 $(B):
 	@mkdir -p $(B)
@@ -61,6 +61,13 @@ $(B)/arming_test: arming_test.c tz_fixtures.h $(SS)/ss_arming.c $(SS)/ss_arming.
 
 arming: $(B)/arming_test
 	@$(B)/arming_test
+
+# ---------- check-ins: when the next one is due (bench fix, 9003) ----------
+$(B)/checkin_test: checkin_test.c $(SS)/ss_checkin.c $(SS)/ss_checkin.h $(SS)/ss_power.c $(SS)/ss_power.h | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) checkin_test.c $(SS)/ss_checkin.c $(SS)/ss_power.c -o $@
+
+checkin: $(B)/checkin_test
+	@$(B)/checkin_test
 
 # ---------- the on-screen display (OSD) and the power override ----------
 # -O2 here so the cost printed is close to the camera's own build (-O2 as well)

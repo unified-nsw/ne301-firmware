@@ -24,3 +24,32 @@ export function labelNote(s: SiteSentrySettings['osd']): string {
   }
   return 'The site and camera names come from the SiteSentry portal.';
 }
+
+function ago(s: number): string {
+  if (s < 2) return 'just now';
+  if (s < 120) return `${s} seconds ago`;
+  if (s < 7200) return `${Math.round(s / 60)} minutes ago`;
+  return `${Math.round(s / 3600)} hours ago`;
+}
+
+function every(s: number): string {
+  if (s < 120) return `every ${s} seconds`;
+  if (s < 7200) return `every ${Math.round(s / 60)} minutes`;
+  return `every ${Math.round(s / 3600)} hours`;
+}
+
+/** The check-in status line under "Check in now". */
+export function checkinStatus(c: SiteSentrySettings['checkin']): string {
+  if (!c.webhook) return 'The webhook is not set up, so the camera cannot check in.';
+  const regular = c.running
+    ? `Check-ins run ${every(c.interval_s)}.`
+    : 'Regular check-ins are off (the SiteSentry portal turns them on).';
+  let last = 'No check-in since the camera started.';
+  if (c.pending) last = 'Checking in...';
+  else if (c.last_s_ago !== null) {
+    last = c.last_ok
+      ? `Last check-in ${ago(c.last_s_ago)}: the portal answered.`
+      : `Last check-in ${ago(c.last_s_ago)}: the portal did not answer. Check the network and the webhook address.`;
+  }
+  return `${regular} ${last}`;
+}

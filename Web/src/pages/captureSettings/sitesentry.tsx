@@ -10,7 +10,7 @@ import {
 } from '@/components/ui/select';
 import { toast } from 'sonner';
 import sitesentry, { type PowerOverride, type SiteSentrySettings } from '@/services/api/sitesentry';
-import { POWER_OPTIONS, POWER_HELP, powerReading, labelNote } from './sitesentry-text';
+import { POWER_OPTIONS, POWER_HELP, powerReading, labelNote, checkinStatus } from './sitesentry-text';
 
 export default function SiteSentrySettingsTab() {
   const [data, setData] = useState<SiteSentrySettings | null>(null);
@@ -32,6 +32,29 @@ export default function SiteSentrySettingsTab() {
   };
 
   useEffect(() => { load(); }, []);
+
+  const [checking, setChecking] = useState(false);
+  const refresh = async () => {
+    try {
+      const res = await sitesentry.getSettings();
+      setData(res.data);
+    } catch {
+      /* keep what is shown */
+    }
+  };
+  const checkIn = async () => {
+    setChecking(true);
+    try {
+      const res = await sitesentry.checkInNow();
+      setData(res.data);
+      // the camera sends it within a second or so; read the result back twice
+      setTimeout(refresh, 3000);
+      setTimeout(() => { refresh(); setChecking(false); }, 10000);
+    } catch {
+      toast.error('Could not check in. Check that the webhook is set up and try again.');
+      setChecking(false);
+    }
+  };
 
   const save = async (call: () => Promise<{ data: SiteSentrySettings }>) => {
     setSaving(true);
@@ -58,7 +81,7 @@ export default function SiteSentrySettingsTab() {
     );
   }
 
-  const { osd, power } = data;
+  const { osd, power, checkin } = data;
   return (
     <div className="flex flex-col gap-4 py-2">
       <div className="flex justify-between items-center gap-4">
@@ -116,6 +139,19 @@ export default function SiteSentrySettingsTab() {
       <p className="text-sm text-text-secondary -mt-2">{POWER_HELP}</p>
       <p className="text-sm text-text-secondary">
         The camera reads: {powerReading(power.detected)}. It is acting on: {powerReading(power.effective)}.
+      </p>
+
+      <Separator />
+
+      <div className="flex justify-between items-center gap-4">
+        <Label>Check-ins</Label>
+        <Button variant="outline" size="sm" onClick={checkIn} disabled={checking || !checkin.webhook}>
+          {checking ? 'Checking in...' : 'Check in now'}
+        </Button>
+      </div>
+      <p className="text-sm text-text-secondary -mt-2">
+        A check-in tells the SiteSentry portal the camera is working and collects any settings or
+        commands waiting for it. {checkinStatus(checkin)}
       </p>
     </div>
   );

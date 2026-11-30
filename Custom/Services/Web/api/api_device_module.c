@@ -2270,6 +2270,29 @@ static aicam_result_t sitesentry_settings_handler(http_handler_context_t *ctx) {
     return api_response_success(ctx, str, "OK");
 }
 
+/**
+ * SiteSentry fork: POST /api/v1/sitesentry/checkin - "Check in now" for an installer: the
+ * camera sends a check-in to the portal within a second or so. Answers at once with the
+ * settings (their "checkin" block shows the result once it is back; the page reads it again).
+ */
+static aicam_result_t sitesentry_checkin_handler(http_handler_context_t *ctx) {
+    if (!ctx) return AICAM_ERROR_INVALID_PARAM;
+    if (!web_api_verify_method(ctx, "POST")) {
+        return api_response_error(ctx, API_ERROR_METHOD_NOT_ALLOWED, "Only POST is allowed");
+    }
+    aicam_result_t r = ss_settings_checkin_now();
+    if (r == AICAM_ERROR_UNAVAILABLE) {
+        return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
+                                  "The webhook is not set up, so the camera cannot check in");
+    }
+    if (r != AICAM_OK) return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Could not ask for a check-in");
+    cJSON *json = ss_settings_json();
+    char *str = json ? cJSON_Print(json) : NULL;
+    cJSON_Delete(json);
+    if (!str) return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Serialize failed");
+    return api_response_success(ctx, str, "Check-in requested");
+}
+
 /* ==================== Route Registration ==================== */
 
 /**
@@ -2456,6 +2479,13 @@ static const api_route_t device_module_routes[] = {
         .method = "POST",
         .path = API_PATH_PREFIX "/sitesentry/settings",
         .handler = sitesentry_settings_handler,
+        .require_auth = AICAM_TRUE,
+        .user_data = NULL
+    },
+    {
+        .method = "POST",
+        .path = API_PATH_PREFIX "/sitesentry/checkin",
+        .handler = sitesentry_checkin_handler,
         .require_auth = AICAM_TRUE,
         .user_data = NULL
     }

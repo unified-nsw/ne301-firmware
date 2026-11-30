@@ -84,6 +84,12 @@ cJSON *ss_settings_json(void);
 aicam_result_t ss_settings_set_osd_enabled(aicam_bool_t enabled);
 /** Sets the power source override: auto, mains or battery. */
 aicam_result_t ss_settings_set_power(ss_power_override_t o);
+/**
+ * "Check in now" on the camera's web page: a check-in is sent within a second or so (the
+ * SiteSentry task sends it). AICAM_ERROR_UNAVAILABLE when the webhook is not set up.
+ * Every change made on the web page also asks for one, so the portal sees it promptly.
+ */
+aicam_result_t ss_settings_checkin_now(void);
 
 #ifdef __cplusplus
 }

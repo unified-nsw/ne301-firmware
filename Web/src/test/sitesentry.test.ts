@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { POWER_OPTIONS, POWER_HELP, powerReading, labelNote } from '@/pages/captureSettings/sitesentry-text';
+import { POWER_OPTIONS, POWER_HELP, powerReading, labelNote, checkinStatus } from '@/pages/captureSettings/sitesentry-text';
 
 const osd = {
   enabled: true, configured: false, show_logo: true, show_time: true,
@@ -23,6 +23,16 @@ describe('SiteSentry settings wording', () => {
     expect(labelNote(osd)).toMatch(/device name/);
     expect(labelNote({ ...osd, site_name: 'Test Yard' })).toBe('The site and camera names come from the SiteSentry portal.');
     expect(labelNote({ ...osd, enabled: false })).toBe('Photos are sent without the label.');
+  });
+
+  it('explains the check-in state', () => {
+    const c = { webhook: true, running: true, interval_s: 10, pending: false, last_s_ago: 4, last_ok: true };
+    expect(checkinStatus(c)).toBe('Check-ins run every 10 seconds. Last check-in 4 seconds ago: the portal answered.');
+    expect(checkinStatus({ ...c, interval_s: 1800, last_s_ago: null, last_ok: null }))
+      .toBe('Check-ins run every 30 minutes. No check-in since the camera started.');
+    expect(checkinStatus({ ...c, running: false, pending: true })).toMatch(/^Regular check-ins are off .* Checking in\.\.\.$/);
+    expect(checkinStatus({ ...c, last_ok: false, last_s_ago: 300 })).toMatch(/5 minutes ago: the portal did not answer/);
+    expect(checkinStatus({ ...c, webhook: false })).toBe('The webhook is not set up, so the camera cannot check in.');
   });
 
   it('never uses em dashes or en dashes', () => {
