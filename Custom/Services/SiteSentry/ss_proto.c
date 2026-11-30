@@ -74,6 +74,7 @@ static ss_cmd_type_t type_of(const char *t)
     if (strcmp(t, "set_osd") == 0) return SS_CMD_SET_OSD;
     if (strcmp(t, "set_power") == 0) return SS_CMD_SET_POWER;
     if (strcmp(t, "set_clips") == 0) return SS_CMD_SET_CLIPS;
+    if (strcmp(t, "live_stream") == 0) return SS_CMD_LIVE_STREAM;
     return SS_CMD_UNKNOWN;
 }
 
@@ -141,6 +142,9 @@ bool ss_parse_command(const cJSON *obj, ss_command_t *c)
         break;
     case SS_CMD_SET_CLIPS:
         if (!ss_parse_clips(obj, &c->u.clips, c->reason, sizeof(c->reason))) c->valid = false;
+        break;
+    case SS_CMD_LIVE_STREAM:
+        if (!ss_parse_live_stream(obj, &c->u.live_stream, c->reason, sizeof(c->reason))) c->valid = false;
         break;
     default:
         refuse(c, "unknown command");

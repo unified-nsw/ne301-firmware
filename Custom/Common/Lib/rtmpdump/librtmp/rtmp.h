@@ -138,6 +138,21 @@ extern "C"
     void *sb_ssl;
   } RTMPSockBuf;
 
+  /* SiteSentry fork (us-v4.3.1-6): rtmps:// through the firmware's own mbedTLS. librtmp's own
+   * TLS support needs PolarSSL, GnuTLS or OpenSSL and is compiled out here (NO_CRYPTO). With
+   * these set, RTMP_Connect1 runs tls_connect() on the open TCP socket for an rtmps:// URL,
+   * and RTMPSockBuf_Fill, _Send and _Close use tls_read, tls_write and tls_close while sb_ssl
+   * is set (not plain connect, read, write, close: lwIP defines those names as macros).
+   * Without them rtmps:// is refused as before. See Custom/Services/SiteSentry/ss_rtmps.h. */
+  typedef struct RTMP_TLSOps
+  {
+    void *(*tls_connect)(int fd, const char *host, int timeout_s);  /* NULL on failure */
+    int (*tls_read)(void *s, char *buf, int len);    /* -1 with errno EAGAIN on a time-out */
+    int (*tls_write)(void *s, const char *buf, int len);
+    void (*tls_close)(void *s);
+  } RTMP_TLSOps;
+  void RTMP_SetTLSOps(const RTMP_TLSOps *ops);
+
   void RTMPPacket_Reset(RTMPPacket *p);
   void RTMPPacket_Dump(RTMPPacket *p);
   int RTMPPacket_Alloc(RTMPPacket *p, uint32_t nSize);

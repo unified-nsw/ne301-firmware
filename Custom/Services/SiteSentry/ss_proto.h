@@ -27,6 +27,7 @@
 #include "ss_arming.h"
 #include "ss_osd.h"
 #include "ss_power.h"
+#include "ss_live.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,6 +55,7 @@ typedef enum {
     SS_CMD_SET_OSD,              /* Lucas 2026-11-30: the bar the camera burns into every photo */
     SS_CMD_SET_POWER,            /* Lucas 2026-11-30: power source override (auto, mains, battery; solar 9005) */
     SS_CMD_SET_CLIPS,            /* Lucas 2026-11-30: a short video clip with each detect burst */
+    SS_CMD_LIVE_STREAM,          /* us-v4.3.1-6: live video (RTMP) only while someone watches (ss_live.h) */
 } ss_cmd_type_t;
 
 /* ---------- patch 5: the site's arming schedule on the camera ---------- */
@@ -192,6 +194,7 @@ typedef struct {
         ss_osd_cfg_t osd;
         ss_power_override_t power;
         ss_clips_cfg_t clips;
+        ss_live_stream_cmd_t live_stream;   /* holds the stream key: wiped after use */
     } u;
 } ss_command_t;
 

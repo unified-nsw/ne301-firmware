@@ -336,6 +336,15 @@ RTMP_Free(RTMP *r)
   hal_mem_free(r);
 }
 
+/* SiteSentry fork (us-v4.3.1-6): see RTMP_TLSOps in rtmp.h */
+static const RTMP_TLSOps *s_tls_ops = NULL;
+
+void
+RTMP_SetTLSOps(const RTMP_TLSOps *ops)
+{
+  s_tls_ops = ops;
+}
+
 void
 RTMP_Init(RTMP *r)
 {
@@ -1005,10 +1014,24 @@ RTMP_Connect1(RTMP *r, RTMPPacket *cp)
 	  return FALSE;
 	}
 #else
-      RTMP_Log(RTMP_LOGERROR, "%s, no SSL/TLS support", __FUNCTION__);
-      RTMP_Close(r);
-      return FALSE;
-
+      /* SiteSentry fork: TLS through the firmware's mbedTLS when the ops are set */
+      char host[256];
+      int hl = r->Link.hostname.av_len < (int)sizeof(host) - 1 ? r->Link.hostname.av_len : (int)sizeof(host) - 1;
+      if (!s_tls_ops || hl <= 0)
+	{
+	  RTMP_Log(RTMP_LOGERROR, "%s, no SSL/TLS support", __FUNCTION__);
+	  RTMP_Close(r);
+	  return FALSE;
+	}
+      memcpy(host, r->Link.hostname.av_val, hl);
+      host[hl] = '\0';
+      r->m_sb.sb_ssl = s_tls_ops->tls_connect(r->m_sb.sb_socket, host, r->Link.timeout);
+      if (!r->m_sb.sb_ssl)
+	{
+	  RTMP_Log(RTMP_LOGERROR, "%s, TLS_Connect failed", __FUNCTION__);
+	  RTMP_Close(r);
+	  return FALSE;
+	}
 #endif
     }
   if (r->Link.protocol & RTMP_FEATURE_HTTP)
@@ -4287,6 +4310,12 @@ RTMPSockBuf_Fill(RTMPSockBuf *sb)
 	  nBytes = TLS_read(sb->sb_ssl, sb->sb_start + sb->sb_size, nBytes);
 	}
       else
+#else
+      if (sb->sb_ssl && s_tls_ops)	/* SiteSentry fork */
+	{
+	  nBytes = s_tls_ops->tls_read(sb->sb_ssl, sb->sb_start + sb->sb_size, nBytes);
+	}
+      else
 #endif
 	{
 	  nBytes = recv(sb->sb_socket, sb->sb_start + sb->sb_size, nBytes, 0);
@@ -4330,6 +4359,12 @@ RTMPSockBuf_Send(RTMPSockBuf *sb, const char *buf, int len)
       rc = TLS_write(sb->sb_ssl, buf, len);
     }
   else
+#else
+  if (sb->sb_ssl && s_tls_ops)	/* SiteSentry fork */
+    {
+      rc = s_tls_ops->tls_write(sb->sb_ssl, buf, len);
+    }
+  else
 #endif
     {
       rc = send(sb->sb_socket, buf, len, 0);
@@ -4348,6 +4383,11 @@ RTMPSockBuf_Close(RTMPSockBuf *sb)
       sb->sb_ssl = NULL;
     }
 #endif
+  if (sb->sb_ssl && s_tls_ops)	/* SiteSentry fork */
+    {
+      s_tls_ops->tls_close(sb->sb_ssl);
+    }
+  sb->sb_ssl = NULL;
   if (sb->sb_socket != -1) {
     closesocket(sb->sb_socket);
     sb->sb_socket = -1;

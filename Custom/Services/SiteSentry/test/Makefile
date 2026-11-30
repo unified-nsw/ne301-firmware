@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps
 all: test
-test: arming proto osd osdsites checkin clip clipmp4 tls
+test: arming proto osd osdsites checkin clip clipmp4 live tls rtmps
 
 $(B):
 	@mkdir -p $(B)
@@ -45,9 +45,29 @@ tls: $(B)/tls_test $(B)/certs/ok
 	@openssl s_server -accept $(PORT) -cert $(B)/certs/srv.pem -key $(B)/certs/srv.key -quiet -naccept 5 >/dev/null 2>&1 & \
 	  sleep 1; $(B)/tls_test $(B)/certs/ca.pem $(B)/certs/other.pem $(PORT); r=$$?; kill %1 2>/dev/null; exit $$r
 
+# ---------- rtmps:// for live video (us-v4.3.1-6) ----------
+# librtmp with the fork's TLS hook, CamThink's publisher and ss_rtmps.c, as on the camera; only
+# the memory and tick calls come from host_shim/. rtmps_e2e.sh runs it against openssl s_server
+# and against ffmpeg as an RTMP and RTMPS server (skipped without ffmpeg).
+RTMPD     := $(ROOT)/Custom/Common/Lib/rtmpdump
+RTMP_SRCS := $(addprefix $(RTMPD)/librtmp/,rtmp.c amf.c log.c parseurl.c hashswf.c)
+RTMP_OBJS := $(patsubst $(RTMPD)/librtmp/%.c,$(B)/rtmp/%.o,$(RTMP_SRCS))
+
+$(B)/rtmp/%.o: $(RTMPD)/librtmp/%.c $(RTMPD)/librtmp/rtmp.h | $(B)
+	@mkdir -p $(B)/rtmp
+	@$(CC) -std=gnu11 -O1 -w -Ihost_shim -include host_shim/Hal/mem.h -I$(RTMPD) -I$(RTMPD)/librtmp -c $< -o $@
+
+$(B)/rtmps_test: rtmps_test.c $(SS)/ss_rtmps.c $(SS)/ss_rtmps.h $(ROOT)/Custom/Hal/Network/rtmp_push_client/rtmp_publisher.c $(RTMP_OBJS) $(MBED_OBJS)
+	@$(CC) $(CFLAGS) -DSS_HOST_TEST -Ihost_shim -I$(SS) -I$(MBED)/include -I$(RTMPD) -I$(RTMPD)/librtmp \
+	  -I$(ROOT)/Custom/Hal/Network/rtmp_push_client rtmps_test.c $(SS)/ss_rtmps.c \
+	  $(ROOT)/Custom/Hal/Network/rtmp_push_client/rtmp_publisher.c $(RTMP_OBJS) $(MBED_OBJS) -o $@
+
+rtmps: $(B)/rtmps_test
+	@sh rtmps_e2e.sh $(B)/rtmps_test $(B)/rtmps
+
 # ---------- patch 2: reply commands and acks ----------
-PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(CJSON_DIR)/cJSON.c
-PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h
+PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(SS)/ss_live.c $(CJSON_DIR)/cJSON.c
+PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h $(SS)/ss_live.h
 
 $(B)/proto_test: proto_test.c $(PROTO_DEPS) | $(B)
 	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) proto_test.c $(PROTO_SRCS) -lm -o $@
@@ -82,6 +102,13 @@ clip: $(B)/clip_test
 # clips from a real H.264 stream, checked with ffprobe and decoded with ffmpeg (skipped without them)
 clipmp4: $(B)/clip_test
 	@sh clip_mp4.sh $(B)/clip_test $(B)/clip
+
+# ---------- live video on demand (live_stream, us-v4.3.1-6) ----------
+$(B)/live_test: live_test.c $(PROTO_DEPS) | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) live_test.c $(PROTO_SRCS) -lm -o $@
+
+live: $(B)/live_test
+	@$(B)/live_test
 
 # ---------- the on-screen display (OSD) and the power override ----------
 # -O2 here so the cost printed is close to the camera's own build (-O2 as well)
