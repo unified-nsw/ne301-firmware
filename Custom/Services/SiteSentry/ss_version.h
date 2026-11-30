@@ -9,6 +9,6 @@
 #ifndef SS_VERSION_H
 #define SS_VERSION_H
 
-#define SITESENTRY_FW_VERSION "us-v4.3.1-2"
+#define SITESENTRY_FW_VERSION "us-v4.3.1-3"
 
 #endif /* SS_VERSION_H */
