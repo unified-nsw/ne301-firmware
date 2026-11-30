@@ -120,6 +120,7 @@ static const osMessageQueueAttr_t ss_queue_attr = {
 };
 
 static void ss_task(void *arg);
+static aicam_bool_t stays_awake(void);
 
 static aicam_bool_t lock(void)
 {
@@ -400,6 +401,10 @@ static void do_live(const ss_command_t *c)
         record(c->id, AICAM_FALSE, "the camera is on battery power, live view needs mains power");
         return;
     }
+    if (!stays_awake()) {
+        record(c->id, AICAM_FALSE, "the camera is in low power mode, set Power mode to Full speed");
+        return;
+    }
     if (lock()) {
         g_ss.live_interval_ms = (uint32_t)c->u.live.interval_s * 1000u;
         g_ss.live_until_ms = rtc_get_uptime_ms() + (uint64_t)c->u.live.duration_s * 1000u;
@@ -481,9 +486,18 @@ static ss_power_t power_now(uint64_t now)
     return g_ss.power;
 }
 
+/* DECISION: the detect loop, regular check-ins and live snapshots run only while the camera is
+ * set to stay awake (Power mode "Full speed"). In "Low power" mode the camera sleeps as soon as
+ * its wake-up task is done, and starting a capture as it goes to sleep is not something stock
+ * firmware ever does, so the fork does not either. A mains camera is set to Full speed on site. */
+static aicam_bool_t stays_awake(void)
+{
+    return system_service_get_current_power_mode() == POWER_MODE_FULL_SPEED;
+}
+
 static void detect_step(loop_t *L, uint64_t now, const ss_detect_cfg_t *d, int armed)
 {
-    if (!d->enabled || g_ss.guard_tripped) return;
+    if (!d->enabled || g_ss.guard_tripped || !stays_awake()) return;
     if (power_now(now) != SS_POWER_MAINS) {
         /* DECISION: detect mode runs the camera and its AI all the time, so only on mains power.
          * On battery (or a power cut) the camera goes back to its normal triggers. */
@@ -543,8 +557,8 @@ static void detect_step(loop_t *L, uint64_t now, const ss_detect_cfg_t *d, int a
 
 static void checkin_step(loop_t *L, uint64_t now, aicam_bool_t enabled, const ss_checkin_cfg_t *cfg)
 {
-    aicam_bool_t asked = g_ss.checkin_now;   /* report_health */
-    if (!asked && (!enabled || g_ss.guard_tripped || now < L->next_checkin_ms)) return;
+    aicam_bool_t asked = g_ss.checkin_now;   /* report_health: also on a battery camera's wake */
+    if (!asked && (!enabled || g_ss.guard_tripped || !stays_awake() || now < L->next_checkin_ms)) return;
     if (!webhook_service_is_enabled()) return;
     uint32_t interval_s = (power_now(now) == SS_POWER_MAINS) ? cfg->mains_s : cfg->battery_s;
     /* any upload answered 2xx is as good as a check-in: it carried the acks and brought the
@@ -581,8 +595,8 @@ static aicam_bool_t live_step(loop_t *L, uint64_t now)
         L->next_live_ms = 0;
         return AICAM_FALSE;
     }
-    if (power_now(now) != SS_POWER_MAINS) {
-        LOG_SVC_INFO("SiteSentry: live snapshots stopped, camera is not on mains power");
+    if (power_now(now) != SS_POWER_MAINS || !stays_awake()) {
+        LOG_SVC_INFO("SiteSentry: live snapshots stopped, camera is not on mains power or not set to stay awake");
         if (lock()) { g_ss.live_until_ms = 0; unlock(); }
         return AICAM_FALSE;
     }
@@ -625,7 +639,7 @@ static void guard_at_start(void)
     if (g_ss.guard_starts >= SS_GUARD_LIMIT) {
         g_ss.guard_tripped = AICAM_TRUE;
         LOG_SVC_ERROR("SiteSentry: restarted %lu times in a row soon after starting; detect mode and check-ins "
-                      "are off until the portal sends set_detect or set_schedule again",
+                      "are off for this start (the portal's next set_detect or set_schedule turns them back on)",
                       (unsigned long)g_ss.guard_starts);
     } else {
         g_ss.guard_starts++;
@@ -743,6 +757,7 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
             if (g_ss.detect.enabled) cJSON_AddBoolToObject(st, "record_while_disarmed", g_ss.detect.record_while_disarmed);
             if (g_ss.guard_tripped) cJSON_AddBoolToObject(st, "safe_mode", AICAM_TRUE);
             if (g_ss.live_until_ms) cJSON_AddBoolToObject(st, "live", AICAM_TRUE);
+            cJSON_AddStringToObject(st, "power_mode", stays_awake() ? "full_speed" : "low_power");
             cJSON_AddItemToObject(root, "sitesentry", st);
         }
     }
