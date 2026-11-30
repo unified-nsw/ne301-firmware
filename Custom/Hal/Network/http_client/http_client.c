@@ -45,6 +45,10 @@ struct http_client {
     http_client_method_t method;
     const char *post_data;
     int post_len;
+    /* SiteSentry fork: a body read in pieces (alarm clips) */
+    http_client_body_reader_t body_reader;
+    void *body_ctx;
+    int body_len;
     char *user_agent;
     char *content_type;
     int timeout_ms;
@@ -331,6 +335,15 @@ int http_client_set_post_data(http_client_handle_t client, const char *data, int
     return 0;
 }
 
+int http_client_set_body_reader(http_client_handle_t client, http_client_body_reader_t reader, void *ctx, int total_len)
+{
+    if (client == NULL || reader == NULL || total_len <= 0) return HTTP_ERR_INVALID_ARG;
+    client->body_reader = reader;
+    client->body_ctx = ctx;
+    client->body_len = total_len;
+    return 0;
+}
+
 int http_client_set_header(http_client_handle_t client, const char *key, const char *value)
 {
     size_t kl, vl;
@@ -358,6 +371,8 @@ static int build_request(http_client_handle_t client, char *buf, int buf_size)
     int content_len = 0;
     if (client->post_data && (client->method == HTTP_METHOD_POST || client->method == HTTP_METHOD_PUT))
         content_len = client->post_len;
+    if (client->body_reader && (client->method == HTTP_METHOD_POST || client->method == HTTP_METHOD_PUT))
+        content_len = client->body_len;   /* SiteSentry fork */
 
     n += snprintf(buf + n, buf_size - n, "%s %s " HTTP_PROTOCOL CRLF, meth, client->path);
     n += snprintf(buf + n, buf_size - n, "Host: %s" CRLF, client->host);
@@ -458,6 +473,30 @@ int http_client_perform(http_client_handle_t client)
             sent += (size_t)r;
         }
         LOG_DRV_DEBUG("HTTP client: body sent %d bytes", client->post_len);
+    } else if (client->body_reader && (client->method == HTTP_METHOD_POST || client->method == HTTP_METHOD_PUT)) {
+        /* SiteSentry fork: the body in pieces from the reader (a clip file) */
+        const int chunk = 8192;
+        uint8_t *piece = (uint8_t *)hal_mem_alloc_large((size_t)chunk);
+        int sent = 0;
+        r = piece ? 0 : -1;
+        while (piece && sent < client->body_len) {
+            int want = client->body_len - sent;
+            if (want > chunk) want = chunk;
+            int got = client->body_reader(client->body_ctx, piece, want);
+            if (got <= 0 || got > want) { r = -1; break; }
+            r = ms_network_send(client->network, piece, (uint32_t)got, to_ms);
+            if (r != got) { r = -1; break; }
+            sent += got;
+        }
+        if (piece) hal_mem_free(piece);
+        if (r < 0) {
+            ms_network_close(client->network);
+            ms_network_deinit(client->network);
+            client->network = NULL;
+            LOG_DRV_ERROR("HTTP client: send body failed (sent %d of %d)", sent, client->body_len);
+            return HTTP_ERR_SEND;
+        }
+        LOG_DRV_DEBUG("HTTP client: body sent %d bytes", sent);
     }
 
     /* Read status line */

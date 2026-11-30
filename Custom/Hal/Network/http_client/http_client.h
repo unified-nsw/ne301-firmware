@@ -84,6 +84,19 @@ int http_client_set_method(http_client_handle_t client, http_client_method_t met
 int http_client_set_post_data(http_client_handle_t client, const char *data, int len);
 
 /**
+ * @brief SiteSentry fork (alarm clips): a request body read in pieces, so a file of several MB
+ *        is sent without holding it in memory. Returns the bytes put in buf (at most len), or a
+ *        negative number to stop the request.
+ */
+typedef int (*http_client_body_reader_t)(void *ctx, uint8_t *buf, int len);
+
+/**
+ * @brief SiteSentry fork: send total_len bytes from reader as the body (POST or PUT), in place
+ *        of post_data. Content-Length is total_len.
+ */
+int http_client_set_body_reader(http_client_handle_t client, http_client_body_reader_t reader, void *ctx, int total_len);
+
+/**
  * @brief Set request header (key: value). Call before perform.
  */
 int http_client_set_header(http_client_handle_t client, const char *key, const char *value);

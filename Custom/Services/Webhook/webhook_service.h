@@ -63,6 +63,14 @@ aicam_result_t webhook_service_push_capture_wait(
 aicam_result_t webhook_service_push_checkin_wait(uint32_t timeout_ms);
 
 /**
+ * @brief SiteSentry fork, alarm clips: the TLS settings for the clip upload (an HTTPS PUT straight
+ *        to Storage). The same checks as the webhook (patch 3: the chain must lead to a trusted
+ *        root and the certificate must be for the URL's host), always with the built-in roots:
+ *        a custom CA loaded for the portal's own host would not cover Storage's.
+ */
+void webhook_service_clip_tls(void *network_tls_config);
+
+/**
  * @brief Send a test push with a minimal payload
  */
 aicam_result_t webhook_service_test_push(void);

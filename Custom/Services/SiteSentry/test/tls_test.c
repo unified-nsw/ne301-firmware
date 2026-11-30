@@ -87,23 +87,25 @@ int main(int argc, char **argv)
         int ret = mbedtls_x509_crt_parse(&crt, (const unsigned char *)bundle, strlen(bundle) + 1);
         CHECK(ret == 0, "every certificate in WEBHOOK_CA_BUNDLE parses (ms_network_init needs 0)");
         int n = 0; for (mbedtls_x509_crt *c = &crt; c && c->raw.len; c = c->next) n++;
-        CHECK(n == 4, "the bundle holds 4 roots (ISRG X1, ISRG X2, GlobalSign R3, DigiCert G2)");
+        CHECK(n == 6, "the bundle holds 6 roots (ISRG X1, ISRG X2, GlobalSign R3, DigiCert G2, GTS R1, GTS R4)");
         /* each root is byte for byte the published certificate (SHA-256 fingerprints from
-         * letsencrypt.org, GlobalSign and DigiCert). The stock ISRG Root X1 copy failed this. */
-        static const char *want[4] = {
+         * letsencrypt.org, GlobalSign, DigiCert and pki.goog). The stock ISRG Root X1 copy failed this. */
+        static const char *want[6] = {
             "96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6", /* ISRG Root X1 */
             "69729b8e15a86efc177a57afb7171dfc64add28c2fca8cf1507e34453ccb1470", /* ISRG Root X2 */
             "cbb522d7b7f127ad6a0113865bdf1cd4102e7d0759af635a7cf4720dc963c53b", /* GlobalSign R3 */
             "cb3ccbb76031e5e0138f8dd39a23f9de47ffc35e43c1144cea27d46a5ab1cb5f", /* DigiCert G2 */
+            "d947432abde7b7fa90fc2e6b59101b1280e0e1c7e4e40fa3c6887fff57a7f4cf", /* GTS Root R1 (clips) */
+            "349dfa4058c5e263123b398ae795573c4e1313c83fe68f93556cd5e8031b3c7d", /* GTS Root R4 (clips) */
         };
         int i = 0, all = 1;
-        for (mbedtls_x509_crt *c = &crt; c && c->raw.len && i < 4; c = c->next, i++) {
+        for (mbedtls_x509_crt *c = &crt; c && c->raw.len && i < 6; c = c->next, i++) {
             unsigned char h[32]; char hex[65];
             mbedtls_sha256(c->raw.p, c->raw.len, h, 0);
             for (int k = 0; k < 32; k++) sprintf(hex + 2 * k, "%02x", h[k]);
             if (strcmp(hex, want[i]) != 0) { printf("        root %d fingerprint %s\n", i, hex); all = 0; }
         }
-        CHECK(all && i == 4, "each root matches its published SHA-256 fingerprint");
+        CHECK(all && i == 6, "each root matches its published SHA-256 fingerprint");
         mbedtls_x509_crt_free(&crt);
     }
 
