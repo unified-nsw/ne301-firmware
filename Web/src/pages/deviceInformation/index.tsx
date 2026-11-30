@@ -258,6 +258,12 @@ export default function DeviceInformation() {
                 <Label>{i18n._('sys.device_information.communication')}</Label>
                 <p className="text-text-primary text-sm">{formatDeviceInfo?.communication_type ?? '--'}</p>
               </div>
+              {/* SiteSentry fork: credit CamThink (licence notices are kept) */}
+              <Separator />
+              <div className="flex justify-between">
+                <Label>Firmware</Label>
+                <p className="text-text-primary text-sm text-right">SiteSentry, firmware by CamThink</p>
+              </div>
             </>
           )}
         </CardContent>

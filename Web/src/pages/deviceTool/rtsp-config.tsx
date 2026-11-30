@@ -400,7 +400,7 @@ export default function RtspConfig() {
               {saving ? (
                 <div className="w-full h-full flex items-center justify-center">
                   <div
-                    className="w-4 h-4 rounded-full border-2 border-[#f24a00] border-t-transparent animate-spin"
+                    className="w-4 h-4 rounded-full border-2 border-[#0F1F3D] border-t-transparent animate-spin"
                     aria-label="loading"
                   />
                 </div>

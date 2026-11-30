@@ -4,12 +4,16 @@
 @custom-variant dark (&:is(.dark *));
 
 @theme {
-  --color-neutral: #090e17;
+  /* SiteSentry fork: navy for buttons and selection (was #090e17) */
+  --color-neutral: #0F1F3D;
   --color-neutral-foreground: #ffffff;
   /* Font colors */
   --color-text-primary: #272e3b;
   --color-text-secondary: #6b7785;
   --color-text-tertiary: #ffffff;
+  /* SiteSentry fork: brand colours. Red is only for the logo. */
+  --color-ss-navy: #0F1F3D;
+  --color-ss-red: #E8192C;
 }
 :root {
   --background-primary: rgb(23, 23, 23);
@@ -20,7 +24,7 @@
   --card-foreground: #272e3b;
   --popover: rgb(255, 255, 255);
   --popover-foreground: rgb(23, 23, 23);
-  --primary: #f24a00;
+  --primary: #0F1F3D;
   --primary-foreground: rgb(251, 251, 251);
   --secondary: rgb(247, 247, 247);
   --secondary-foreground: rgb(52, 52, 52);

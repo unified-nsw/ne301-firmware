@@ -94,7 +94,10 @@ export default function Login() {
   return (
     <div className="h-full w-full flex items-center justify-center bg-gray-100">
       <Card className="md:w-sm w-full mx-4 mb-16">
-        <CardHeader className="flex flex-row items-center justify-center">
+        {/* SiteSentry fork: Unified Security logo and "SiteSentry camera" above the stock title */}
+        <CardHeader className="flex flex-col items-center justify-center gap-3">
+          <img src="/brand/sitesentry-logo.png" alt="SiteSentry" className="h-10 w-auto" />
+          <p className="text-sm font-semibold text-[#0F1F3D]">SiteSentry camera</p>
           <CardTitle className="text-text-primary text-2xl font-bold">{i18n._('sys.login.login_title')}</CardTitle>
         </CardHeader>
         <CardContent>
@@ -159,6 +162,8 @@ export default function Login() {
           >
             {isLoading ? `${i18n._('common.loading')}...` : i18n._('common.login')}
           </Button>
+          {/* SiteSentry fork: keep CamThink's credit (licence notices are kept) */}
+          <p className="pt-2 text-xs text-text-secondary text-center">Unified Security. Firmware by CamThink.</p>
         </CardFooter>
       </Card>
     </div>

@@ -84,11 +84,11 @@ export default function Layout() {
           <div className="flex justify-between h-16">
             {/* Left: Logo and device information */}
             <div className="flex items-center space-x-6">
-              {/* Cam Think Logo */}
+              {/* SiteSentry fork: Unified Security U logo with "SiteSentry" (was the CamThink logo) */}
               <div className="flex items-center">
-                <div className="relative h-full">
-                  <Link to="/device-tool">
-                    <SvgIcon className="w-25 h-14" icon="CamthinkLogo" />
+                <div className="relative h-full flex items-center">
+                  <Link to="/device-tool" className="flex items-center" aria-label="SiteSentry camera">
+                    <img src="/brand/sitesentry-logo.png" alt="SiteSentry" className="h-7 w-auto" />
                   </Link>
                 </div>
               </div>

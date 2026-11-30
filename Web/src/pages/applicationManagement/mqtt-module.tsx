@@ -615,7 +615,7 @@ export default function MqttModule() {
                         <Button variant="primary" disabled={connectLoading} className="w-20 mt-4" onClick={() => (mqttConfig.status.connected ? disconnectMqtt() : connectMqtt())}>
                             {connectLoading ? (
                                 <div className="w-full h-full flex items-center justify-center">
-                                    <div className="w-4 h-4 rounded-full border-2 border-[#f24a00] border-t-transparent animate-spin" aria-label="loading" />
+                                    <div className="w-4 h-4 rounded-full border-2 border-[#0F1F3D] border-t-transparent animate-spin" aria-label="loading" />
 
                                 </div>
                             ) : (

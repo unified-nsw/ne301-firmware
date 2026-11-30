@@ -441,7 +441,7 @@ export default function CellularNetworkPage() {
                             <Button variant="primary" disabled={connectLoading} onClick={() => (cellularStatus?.status === 'Connected' ? disconnectCellular() : connectCellular())}>
                                 {connectLoading ? (
                                     <div className="w-full h-full flex items-center justify-center">
-                                        <div className="w-4 h-4 rounded-full border-2 border-[#f24a00] border-t-transparent animate-spin" aria-label="loading" />
+                                        <div className="w-4 h-4 rounded-full border-2 border-[#0F1F3D] border-t-transparent animate-spin" aria-label="loading" />
                                     </div>
                                 ) : (
                                     cellularStatus?.status === 'Connected' ? i18n._('common.disconnect') : i18n._('common.connect')

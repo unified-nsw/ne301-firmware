@@ -451,7 +451,7 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
         </Label>
         <div className="flex rounded-md border border-gray-200 overflow-hidden">
           <button
-            className={`px-3 py-1.5 text-xs font-medium ${triggerConfig.timer_trigger?.interval_mode !== 'scheduled' ? 'bg-[#f24a00] text-white' : 'bg-white text-gray-500'}`}
+            className={`px-3 py-1.5 text-xs font-medium ${triggerConfig.timer_trigger?.interval_mode !== 'scheduled' ? 'bg-[#0F1F3D] text-white' : 'bg-white text-gray-500'}`}
             onClick={() => {
               setSavedNextCaptureAt(null);
               setTriggerConfig({
@@ -466,7 +466,7 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
             {i18n._('sys.device_tool.normal_interval')}
           </button>
           <button
-            className={`px-3 py-1.5 text-xs font-medium ${triggerConfig.timer_trigger?.interval_mode === 'scheduled' ? 'bg-[#f24a00] text-white' : 'bg-white text-gray-500'}`}
+            className={`px-3 py-1.5 text-xs font-medium ${triggerConfig.timer_trigger?.interval_mode === 'scheduled' ? 'bg-[#0F1F3D] text-white' : 'bg-white text-gray-500'}`}
             onClick={() => {
               setSavedNextCaptureAt(null);
               setTriggerConfig({
@@ -960,7 +960,7 @@ export default function TriggerConfig({ childeRef }: TriggerConfigProps) {
                         {savePirTriggerLoading ? (
                           <div className="w-full h-full flex items-center justify-center">
                             <div
-                              className="w-4 h-4 rounded-full border-2 border-[#f24a00] border-t-transparent animate-spin"
+                              className="w-4 h-4 rounded-full border-2 border-[#0F1F3D] border-t-transparent animate-spin"
                               aria-label="loading"
                             />
                           </div>

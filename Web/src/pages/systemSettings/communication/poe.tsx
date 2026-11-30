@@ -327,14 +327,14 @@ export default function PoeNetworkPage() {
                         <div className="flex gap-2">
                             <Button variant="outline" disabled={saveLoading} onClick={handleSavePoe}> {saveLoading ? (
                                 <div className="w-full h-full flex items-center justify-center">
-                                    <div className="w-4 h-4 rounded-full border-2 border-[#f24a00] border-t-transparent animate-spin" aria-label="loading" />
+                                    <div className="w-4 h-4 rounded-full border-2 border-[#0F1F3D] border-t-transparent animate-spin" aria-label="loading" />
                                 </div>
                             ) : i18n._('common.save')}
                             </Button>
                             <Button variant="primary" disabled={connectPoeLoading} onClick={() => (poeStatus?.status === 'Connected' ? handleDisconnectPoe() : handleConnectPoe())}>
                                 {connectPoeLoading ? (
                                     <div className="w-full h-full flex items-center justify-center">
-                                        <div className="w-4 h-4 rounded-full border-2 border-[#f24a00] border-t-transparent animate-spin" aria-label="loading" />
+                                        <div className="w-4 h-4 rounded-full border-2 border-[#0F1F3D] border-t-transparent animate-spin" aria-label="loading" />
                                     </div>
                                 ) : (
                                     poeStatus?.status === 'Connected' ? i18n._('common.disconnect') : i18n._('common.connect')

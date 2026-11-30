@@ -48,7 +48,7 @@ const SimpleAndroidSwitch = React.forwardRef<HTMLButtonElement, SimpleAndroidSwi
       borderRadius: '12px',
       border: '2px solid transparent',
       transition: 'all 200ms ease-in-out',
-      backgroundColor: isChecked ? '#f24a00' : '#d1d5db',
+      backgroundColor: isChecked ? '#0F1F3D' : '#d1d5db',
       opacity: disabled ? 0.5 : 1,
       outline: 'none',
       ...(props as React.CSSProperties)
