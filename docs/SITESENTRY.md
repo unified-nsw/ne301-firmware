@@ -5,10 +5,11 @@ camera alert portal. This page says what the fork changes, every new setting and
 the exact JSON the camera now sends, how to build it, how to load it onto the bench camera, how
 to recover a camera that will not start, and how to test it on the bench.
 
-**Nothing here has run on a camera yet.** Everything was compiled with CamThink's own toolchain
-and the parts that do not need hardware were tested on a computer. The bench camera is the
-first real test, and every item in the bench test plan below must pass before a second camera
-gets this firmware.
+**Only one camera runs this firmware: the bench camera** (build 4.3.1.9001 since 30 Nov; build
+9002 adds the photo label and the power source setting and has not run on a camera yet).
+Everything was compiled with CamThink's own toolchain and the parts that do not need hardware
+were tested on a computer. Every item in the bench test plan below must pass before a second
+camera gets this firmware.
 
 Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (building),
 `docs/PORTAL-CHANGES.md` (what the portal must change to match).
@@ -22,13 +23,15 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 5. [Patch 5: the schedule on the camera](#patch-5-the-schedule-on-the-camera)
 6. [Patch 6: detect mode](#patch-6-detect-mode)
 7. [Check-ins, report_health and live snapshots](#check-ins-report_health-and-live-snapshots)
-8. [What the camera stores](#what-the-camera-stores)
-9. [Building](#building)
-10. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-11. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-12. [Bench test plan](#bench-test-plan)
-13. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-14. [Licence](#licence)
+8. [The photo label (OSD)](#the-photo-label-osd)
+9. [The power source setting](#the-power-source-setting)
+10. [What the camera stores](#what-the-camera-stores)
+11. [Building](#building)
+12. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+13. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+14. [Bench test plan](#bench-test-plan)
+15. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+16. [Licence](#licence)
 
 ## What the fork does
 
@@ -43,6 +46,8 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 | 6 | Detect mode: upload a burst only when the site is armed and a person or vehicle is seen; check-ins with no photo | Built, compiled (the gate and rules host tested) |
 | Lucas, 30 Nov | `report_health`, `set_checkin_interval`, `live_snapshots` | Built, compiled, host tested (parsing) |
 | Branding | The camera's own web pages say SiteSentry, with the Unified Security logo | Built, screenshots taken |
+| Lucas, 30 Nov | Photo label (OSD) burned into every photo by the camera; `set_osd`; a SiteSentry tab on the camera's Capture settings page | Built (9002), compiled, host tested, sample images checked |
+| Lucas, 30 Nov | Power source setting (`set_power`, web page): auto, mains or battery | Built (9002), compiled, host tested |
 
 The code is in `Custom/Services/SiteSentry/` (new files) with small, marked hooks in the webhook
 service, the capture path (`system_service.c`), the upload queue and the service list.
@@ -64,7 +69,11 @@ service, the capture path (`system_service.c`), the upload queue and the service
 - **A failed upload is retried** instead of being marked sent.
 - **The portal's reply is read.** Stock firmware ignored the body; the fork acts on commands in
   it (only the allowlist below).
-- **The web pages are rebranded**; nothing in them behaves differently.
+- **The web pages are rebranded**, and Capture settings has a SiteSentry tab (photo label and
+  power source).
+- **Every photo carries the photo label** (build 9002): a bar along the bottom with the logo,
+  the device name (until the portal sends the site and camera names) and the time. Lucas
+  decided the camera draws it, so it is on by default; `set_osd` or the web page turns it off.
 
 No detect loop, no check-ins and no live view run until the portal turns them on.
 
@@ -103,6 +112,8 @@ Rules the camera keeps:
 | `report_health` | none | Sends a check-in with fresh health straight away (carrying this command's ack) | never |
 | `set_checkin_interval` | `enabled` (default true), `mains_s` 5 to 3600 (10), `battery_s` 300 to 86400 (1800) | Sets how often the camera checks in | a value outside its range |
 | `live_snapshots` | `interval_s` 1 to 10 (2), `duration_s` 0 to 120 (60); 0 stops a running one | Uploads a frame every `interval_s` for `duration_s` | the camera is on battery, or in Low power mode |
+| `set_osd` | `enabled` (true), `site_name` (""), `camera_name` (""), `show_logo` (true), `show_time` (true) | Sets the photo label, see [below](#the-photo-label-osd). Each `set_osd` replaces the whole label setting | a switch that is not true or false; a name that is not text or is over 200 bytes |
+| `set_power` | `power`: `"auto"`, `"mains"` or `"battery"` (required) | Sets the power source the camera acts on, see [below](#the-power-source-setting) | any other value |
 
 Examples, as the portal would send them:
 
@@ -115,7 +126,9 @@ Examples, as the portal would send them:
   { "id": "c-5", "type": "set_detect", "enabled": true, "record_while_disarmed": false },
   { "id": "c-6", "type": "report_health" },
   { "id": "c-7", "type": "set_checkin_interval", "mains_s": 10, "battery_s": 1800 },
-  { "id": "c-8", "type": "live_snapshots", "interval_s": 2, "duration_s": 60 }
+  { "id": "c-8", "type": "live_snapshots", "interval_s": 2, "duration_s": 60 },
+  { "id": "c-9", "type": "set_osd", "site_name": "Test Yard", "camera_name": "Sim Camera" },
+  { "id": "c-10", "type": "set_power", "power": "mains" }
 ] }
 ```
 
@@ -198,9 +211,11 @@ Each field is left out when the hardware cannot report it. Never zero-filled.
 
 | Field | From | Notes |
 |---|---|---|
-| `power_source` | U0 "USB in" flag, then the battery ADC | `mains` when external power is present (USB-C or the DC input). The board cannot tell a mains adaptor from a solar regulator on that input. `battery` otherwise |
-| `battery_pct` | battery ADC | Only on battery. CamThink's straight line from 3.6 V (0%) to 6.0 V (100%) |
-| `battery_mv` | battery ADC (new ioctl returning the value already measured) | Only on battery; held between 3600 and 6000 by the driver |
+| `power_source` | the power source the camera acts on | `power_detected`, unless `power_override` says `mains` or `battery` |
+| `power_detected` | U0 "USB in" flag, then the battery ADC | `mains` when external power is present (USB-C or the DC input). The board cannot tell a mains adaptor from a solar regulator on that input. `battery` otherwise, including a camera with no batteries fed through the battery module's input (Lucas's bench camera). Left out when it cannot be read |
+| `power_override` | `set_power` or the web page | `auto` (the hardware decides), `mains` or `battery`. Always sent (9002 on) |
+| `battery_pct` | battery ADC | Only when the hardware reads a battery and the override is not `mains`. CamThink's straight line from 3.6 V (0%) to 6.0 V (100%) |
+| `battery_mv` | battery ADC (new ioctl returning the value already measured) | As `battery_pct`; held between 3600 and 6000 by the driver |
 | `network` | the active link | `lte`, `3g`, `2g`, `5g`, `cellular` (type not known), `wifi`, `halow`, `ethernet` |
 | `rssi_dbm` | the 4G interface while up, or the Wi-Fi link | Left out for Ethernet and when not reported |
 | `csq` | the modem, from its last refresh (when the link came up) | 0 to 31, cellular only |
@@ -212,8 +227,8 @@ Each field is left out when the hardware cannot report it. Never zero-filled.
 
 Sent only once the portal has turned something on. `armed` (true, false, or null with no
 schedule), `schedule` (`none`, `ok`, `expired`, `clock_not_set`), `detect`,
-`record_while_disarmed`, `power_mode` (`full_speed` or `low_power`), and `live` and
-`safe_mode` when they apply. For staff screens and the ingest log; nothing depends on it.
+`record_while_disarmed`, `power_mode` (`full_speed` or `low_power`), `osd` (the photo label is
+on; 9002 on), and `live` and `safe_mode` when they apply. For staff screens and the ingest log; nothing depends on it.
 
 ## Patch 5: the schedule on the camera
 
@@ -388,6 +403,110 @@ power mode. The detect loop waits while it runs. Frames are the camera's normal 
 smaller; the camera's JPEG size is set inside CamThink's capture code and changing it is a
 separate, riskier patch.
 
+## The photo label (OSD)
+
+**Lucas, 30 Nov:** the overlay is drawn by the camera, not added by the portal. Every photo the
+camera encodes carries a bar along the bottom:
+
+- **Left:** the red U logo and "SiteSentry".
+- **Middle:** "Site name, Camera name" (just one when only one is set). Until the portal sends
+  them, the camera's device name (Device information) stands in, for example `NE301-278C51`.
+- **Right:** the date and time the photo was taken, in the site's time, with seconds:
+  `Mon 30 Nov 2026 10:31:45`. The site's time comes from the offset rules in `set_schedule`
+  (so daylight saving changes on the right second). With no schedule, the camera's own time
+  zone (System settings; whole hours on the NE301). If the camera's clock was never set (before
+  2024), it prints `Time not set` rather than a wrong date. DECISION: the offset rules are used
+  even after their `valid_until` has passed (the last known offset beats the camera's own
+  zone); arming is what fails safe on expiry.
+
+Look: a band of 75% navy (#0F1F3D) over the picture, white bold text, the logo in brand red
+(#E8192C). Text is about 5% of the photo's height: 36 px at 1280x720, 54 px at 1920x1080,
+72 px at 2688x1520; the bar is 48, 72 and 96 px (6 to 7% of the height). The picture is not
+moved or cropped: the bar covers its bottom rows, so `width`, `height` and the AI boxes in the
+upload metadata are unchanged. A long middle is cut to fit with "..."; on a narrow photo the
+middle goes first, then the logo, then the time.
+
+**Where it is drawn.** On the raw frame (RGB565, DCMIPP pipe 1), just before the JPEG encoder
+reads it, in each of the three places a photo is encoded:
+
+| Path | Used for | File |
+|---|---|---|
+| `device_service_camera_capture()` | every capture on an awake camera: web, portal `capture`, button, GPIO, detect looks and bursts, live snapshots, the timer while awake | `Custom/Services/Device/device_service.c` |
+| `device_service_camera_capture_fast()` | a timed or PIR wake when the quick snapshot is not running | same file |
+| the quick snapshot thread | a timed, PIR or button wake from sleep (battery cameras) | `Custom/Hal/Quick_Bootstrap/quick_snapshot.c` |
+
+So the stored photo, the uploaded JPEG, the copy with AI boxes (which is made from the same
+frame) and MQTT uploads all carry it. The quick snapshot runs before the services start, so the
+settings and the site's offset rules are also kept in a small binary copy, `/sitesentry_osd.bin`
+(written only when they change, read without parsing); a missing or damaged copy means the
+defaults.
+
+**The AI never sees the bar.** The AI reads DCMIPP pipe 2, a separate 256 x 256 buffer the ISP
+fills from the same sensor frame; the bar is drawn into pipe 1 only. In the stock order the
+JPEG is encoded before the AI runs, but on another buffer, so nothing needed reordering: the AI
+input is the clean frame whatever the order. Detection boxes stay in the clean frame's
+coordinates and the portal draws them on top as before.
+
+**The live stream.** The capture locks its frame before drawing (only possible when it is the
+frame's sole user), so the camera's own live stream does not pick up a frame with the bar. When
+the stream already shares that frame, the bar is still drawn (the photo must carry it) and the
+stream may show it for one frame. DECISION.
+
+**Cost.** One pass over the bar's rows (two pixels per 32-bit word, shifts and masks only) plus
+the text and logo pixels. Measured on the build computer with the camera's code
+(`osd_test`): 0.14 ms at 1280x720, 0.16 ms at 1920x1080, 0.27 ms at 2688x1520. The camera's
+Cortex-M55 at 800 MHz, writing to PSRAM, is estimated at 10 to 20 times slower: about 2 to
+5 ms a photo, against about 1 second between detect looks and tens of milliseconds for the JPEG
+encode and the AI. The camera logs the real time for the first photo after a start ("SiteSentry
+OSD: drawn on 1280x720 in N ms") and for any photo that takes 20 ms or more.
+
+**Font.** Bitmaps rendered once on a computer from Inter Bold (SIL Open Font License 1.1, text
+in `Custom/Services/SiteSentry/OSD-FONT-LICENCE.txt`) by `test/gen_osd_assets.py`, at two
+sizes (27 and 36 px), 2 bits per pixel, characters 32 to 126, scaled by whole numbers. No font
+renderer on the camera. A character the font cannot draw is shown as `?` (one per character).
+Names are trimmed and cut at 40 characters with "...". Bitmaps and code add about 44 KB to the
+App.
+
+**Control.**
+
+```json
+{ "id": "o-1", "type": "set_osd", "enabled": true, "site_name": "Test Yard",
+  "camera_name": "Sim Camera", "show_logo": true, "show_time": true }
+```
+
+- Every field is optional; a field left out takes its default (`enabled` true, `show_logo` true,
+  `show_time` true, names empty). Each `set_osd` replaces the whole setting.
+- `show_logo` false leaves out the logo and the word SiteSentry (DECISION: the brand block goes
+  together), which gives the names more room.
+- Names are UTF-8; anything over 200 bytes is refused, otherwise they are made drawable and cut
+  as above, never refused for their content.
+- Kept in `/sitesentry.json` (`"osd"`), so it survives a restart or a sleep.
+- **On the camera:** Capture settings, tab **SiteSentry**: "Photo label" on or off, with a
+  preview of the text the next photo will carry. Changing it there keeps the names the portal
+  sent. API: `GET /api/v1/sitesentry/settings`, `POST` with `{ "osd_enabled": true|false }`.
+
+## The power source setting
+
+**Lucas, 30 Nov (bench):** an NE301 with no batteries, powered by a USB-C cable into the
+**battery module's** input (not the main board's USB-C), reads as `battery`: the U0 "USB in"
+flag is off and the battery ADC still gives a level. So detect mode, check-ins every 10 seconds
+and live snapshots stayed off. The hardware cannot tell, so there is a setting.
+
+- `power_override`: `auto` (default: the hardware decides, as before), `mains` or `battery`.
+- Set by the reply command `{ "type": "set_power", "power": "auto" | "mains" | "battery" }`, or on
+  the camera's web page: Capture settings, SiteSentry, **Power source**: Automatic / Mains or
+  USB power / Battery, with "Choose Mains if this camera has no battery or is always plugged in.
+  Choosing Mains on a battery camera will drain the battery." under it.
+- Everything that depends on the power source follows the effective value: detect mode, the
+  check-in interval (`mains_s` or `battery_s`), live snapshots and the start-up guard. The rules
+  are in `ss_power.c` and tested for every hardware reading and every override.
+- Health keeps both: `power_source` (effective), `power_detected` (hardware), `power_override`.
+  With the override on `mains` no `battery_pct` or `battery_mv` is sent (with no batteries they
+  mean nothing).
+- Kept in `/sitesentry.json` (`"power"`). It takes effect at once (no restart).
+- Setting `mains` on a camera that really runs on its battery keeps it awake and looking, and
+  drains the battery. Power mode on the camera must still be "Full speed" for detect mode.
+
 ## What the camera stores
 
 One file on the camera's internal flash, `/sitesentry.json`, written only when something
@@ -399,12 +518,17 @@ changes (a command arrives or is reported), never on a timer:
   "schedule": { "hours_enabled": true, "days": [ "..." ], "pressed": { "...": "..." }, "tz": { "...": "..." } },
   "detect": { "enabled": true, "record_while_disarmed": false },
   "checkin": { "mains_s": 10, "battery_s": 1800 },
+  "osd": { "enabled": true, "site_name": "Test Yard", "camera_name": "Sim Camera" },
+  "power": { "power": "mains" },
   "guard_starts": 0 }
 ```
 
-`schedule`, `detect` and `checkin` are the command payloads as received, read again with the
+`schedule`, `detect`, `checkin`, `osd` and `power` are the command payloads as received, read again with the
 same code at start-up. A damaged file is treated as empty (stock behaviour). Deleting it from
-the web page's file browser resets the camera's SiteSentry settings. No secrets are stored in
+the web page's file browser resets the camera's SiteSentry settings (delete
+`/sitesentry_osd.bin` too, or a wake from sleep keeps the old photo label until the next
+upload). `/sitesentry_osd.bin` is a copy of the photo label setting and the site's offset rules
+for the wake-from-sleep path (above). No secrets are stored in
 it, and none are compiled into the firmware: the webhook URL and the camera's secret are set
 per camera on its Webhook page, as on stock firmware.
 
@@ -414,14 +538,16 @@ See `docs/SITESENTRY-BUILD.md`. In short, from the repository root:
 
 ```bash
 docker run --rm -v "$(pwd)":/workspace camthink/ne301-dev@sha256:ca9d23863cb09d571380ee94f140f440be3015c084c161a0863274595620b59a \
-  bash -c "make pkg VERSION_BUILD=9001"
+  bash -c "make pkg VERSION_BUILD=9002"
 make -C Custom/Services/SiteSentry/test      # host-side tests: arming rule, commands, TLS
 ```
 
 The files Lucas needs are in `build/`:
 
-- `ne301_App_signed_v4.3.1.9001_pkg.bin`: the firmware (App).
-- `ne301_Web_v1.5.0.9001_pkg.bin`: the rebranded web pages, which can be loaded on their own.
+- `ne301_App_signed_v4.3.1.9002_pkg.bin`: the firmware (App), release `us-v4.3.1-2`.
+- `ne301_Web_v1.5.0.9002_pkg.bin`: the rebranded web pages with the SiteSentry tab. Load it with
+  9002: the 9001 App does not have the SiteSentry settings API, so the tab would show "Could not
+  load the SiteSentry settings" (nothing else breaks).
 
 Never load the FSBL, the Wi-Fi package, the model or `pkg-bundle` from this repository: they
 are unchanged from CamThink's release, and the bundle writes every partition with no way back.
@@ -445,11 +571,11 @@ Before you start:
 1. Connect the computer to the camera's Wi-Fi hotspot (or its network) and open its web page.
    Sign in.
 2. Go to **System Settings**, then **Firmware Upgrade**, then click **Import Firmware**.
-3. Click the **APP File** area and choose `ne301_App_signed_v4.3.1.9001_pkg.bin`.
+3. Click the **APP File** area and choose `ne301_App_signed_v4.3.1.9002_pkg.bin`.
 4. Wait for the upload to finish, then click **Confirm Burn**.
 5. The camera restarts by itself. After 5 to 15 seconds, reconnect to it and sign in again.
-6. **Device Information** should show Software Version `4.3.1.9001`. (The firmware's own name,
-   `us-v4.3.1-1`, is what it reports to the portal.)
+6. **Device Information** should show Software Version `4.3.1.9002`. (The firmware's own name,
+   `us-v4.3.1-2`, is what it reports to the portal.)
 
 The new App goes into the camera's other firmware slot. If it fails to start several times in a
 row, the camera goes back to the previous App by itself. That only covers a fault early in
@@ -458,7 +584,7 @@ start-up; anything later needs the ST-Link (see Recovery).
 **The web pages on their own** (optional; the App works with either):
 
 1. Same page: **System Settings, Firmware Upgrade, Import Firmware**.
-2. Choose `ne301_Web_v1.5.0.9001_pkg.bin` (the dialog takes it as the web package) and confirm.
+2. Choose `ne301_Web_v1.5.0.9002_pkg.bin` (the dialog takes it as the web package) and confirm.
 3. Reload the page: the login page now shows the SiteSentry logo and "SiteSentry camera".
    CamThink's own web package (`ne301_Web_v1.5.0.8_pkg.bin`) puts the stock pages back the same way.
 
@@ -513,7 +639,7 @@ ingest log. Stop at the first failure.
 **B. Stock behaviour unchanged with nothing configured** (load the App and web package)
 
 2. The camera starts, the web page loads and you can sign in. Device Information shows
-   `4.3.1.9001` and "SiteSentry, firmware by CamThink".
+   `4.3.1.9002` and "SiteSentry, firmware by CamThink".
 3. Every stock setting is still there (Wi-Fi, Webhook, timer, AI, power mode).
 4. Take a photo from the web page: it reaches the portal, with `ai_result` filled in (stock
    sent null in instant mode), a long `image_id`, and a `health` block.
@@ -541,7 +667,7 @@ ingest log. Stop at the first failure.
 **E. Health fields (patch 1)**
 
 14. On mains: `power_source` `mains`, no battery fields, `network` and `rssi_dbm` match the
-    camera's Network page, `fw_version` `us-v4.3.1-1`, `sd_status` right for the card, `uptime_s`
+    camera's Network page, `fw_version` `us-v4.3.1-2`, `sd_status` right for the card, `uptime_s`
     counting up.
 15. On battery (unplug external power, wait for a timed or button wake): `power_source`
     `battery`, `battery_pct` and `battery_mv` plausible against the camera's own battery reading.
@@ -615,6 +741,37 @@ ingest log. Stop at the first failure.
 46. With detect mode on, power-cycle the camera 3 times within a few minutes: on the fourth start
     uploads show `safe_mode` true and detect mode is off. Send `set_detect` again: it comes back.
 
+**L. Photo label (9002)**
+
+47. Take a photo from the web page: the bar is on it, with the U logo, SiteSentry, the device
+    name and the right local time with seconds. The camera log shows "SiteSentry OSD: drawn on
+    1280x720 in N ms": note N (expected under 10).
+48. The person's feet at the bottom of the picture: the AI result still finds the person (the AI
+    reads the clean frame), and the box in the portal sits where the person is.
+49. Send `set_osd` with the real site and camera names: the next photo shows them. A name with an
+    accent (for example "Café") shows `Caf?`. A 60 character name ends in "...".
+50. Every capture type carries the bar: web, portal `capture`, a detect burst, a live snapshot,
+    the daily photo; on a battery camera, a timed wake and a button wake (the quick snapshot).
+51. With a schedule set, the time matches the site's clock; without one, the camera's own time
+    zone. A camera whose clock is not set yet (no network time since it lost all power) prints
+    "Time not set".
+52. Capture settings, SiteSentry tab: the preview matches the photo; turning the label off
+    takes it off the next photo; a restart keeps the choice.
+53. Detect mode for an hour: the look rate and the AI time (`inference_time_ms`) are the same as
+    on 9001.
+
+**M. Power source setting (9002)**
+
+54. The bench camera (no batteries, USB-C into the battery module): uploads say
+    `power_source` `battery`, `power_detected` `battery`, `power_override` `auto`.
+55. Capture settings, SiteSentry, Power source: Mains or USB power. The next upload says
+    `power_source` `mains`, `power_detected` `battery`, `power_override` `mains`, and has no
+    `battery_pct` or `battery_mv`. With a schedule or detect mode on (Full speed): check-ins every
+    10 seconds start, detect mode runs, `live_snapshots` is accepted.
+56. Restart the camera: the setting is kept. Send `set_power` `auto` from the portal: back to
+    battery behaviour (check-ins at the battery interval, live view refused).
+57. `set_power` `solar`: refused, "power must be auto, mains or battery".
+
 Not tested on the bench for now (not built): the SD archive and `upload_original`, battery
 check-ins on a timed wake, the NE303 PIR gate.
 
@@ -638,7 +795,10 @@ check-ins on a timed wake, the NE303 PIR gate.
   command).
 - **Burst photos are not exactly 1 second apart** in instant upload mode (see patch 6).
 - **The live view is snapshots**, not video. Real video needs a media server (a later phase).
-- **The App is 3.9 MB of a 4 MB slot** (about 200 KB left), so later patches must stay small.
+- **The App is 3.94 MB** (9002: 3,937,692 bytes) of the 4,193,280 bytes it may use (the 4 MB
+  slot less a 1 KB header): about 250 KB left, so later patches must stay small.
+- **The photo label is drawn only on RGB565 frames** (every capture path today). A build with
+  CamThink's ISP tuning tool (ARGB8888 frames) logs "frame is not RGB565, not drawn".
 - **CamThink's `aws_capture.c` and `http_client_test.c`** carry the same corrupt ISRG Root X1
   copy. They are not used by SiteSentry and are left as they are.
 

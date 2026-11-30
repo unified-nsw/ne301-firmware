@@ -1,4 +1,4 @@
-# Portal changes needed for SiteSentry firmware us-v4.3.1-1
+# Portal changes needed for SiteSentry firmware us-v4.3.1-2
 
 For the SiteSentry portal team. The firmware fork (`docs/SITESENTRY.md` has the full detail and
 every payload) adds things the portal does not handle yet. Until these are made, a fork camera
@@ -71,7 +71,13 @@ evidence regardless); the event's outcome must keep "events only move up", as it
   `cellular`, `wifi`, `halow`, `ethernet`. Both are optional; today's parser keeps `network` as
   text and ignores `csq` (add it to `CameraHealth` if the Cameras page should show it).
 - `health.power_source` is `mains` or `battery` (never `solar`: the board cannot tell a solar
-  regulator from a mains adaptor on its power input). Battery fields are sent only on battery.
+  regulator from a mains adaptor on its power input). From us-v4.3.1-2 it is the **effective**
+  source, after the installer's override (section 10). Battery fields are sent only when the
+  hardware reads a battery and the override is not `mains`.
+- New in us-v4.3.1-2: `health.power_detected` (`mains` or `battery`, what the hardware reads;
+  left out when unreadable) and `health.power_override` (`auto`, `mains` or `battery`, always
+  sent). Store both beside `power_source` and show them to staff (section 10).
+- New in us-v4.3.1-2: `sitesentry.osd` (true when the photo label is on).
 - `failed_command_ids` entries are always `{ "id", "reason" }` objects.
 - New optional top-level `sitesentry` object: `armed` (true, false or null), `schedule`
   (`none`, `ok`, `expired`, `clock_not_set`), `detect`, `record_while_disarmed`, `power_mode`
@@ -97,6 +103,8 @@ the same limits (safety rule 6). Defaults in brackets apply when a field is left
 | `report_health` | none | | Staff ("Refresh health" on the camera page) |
 | `set_checkin_interval` | `enabled` (true), `mains_s` (10), `battery_s` (1800) | `mains_s` 5 to 3600, `battery_s` 300 to 86400 | Staff |
 | `live_snapshots` | `interval_s` (2), `duration_s` (60) | `interval_s` 1 to 10, `duration_s` 0 to 120 (0 stops) | Staff and client admins, from a "Live view" button |
+| `set_osd` | `enabled` (true), `site_name` (""), `camera_name` (""), `show_logo` (true), `show_time` (true) | names: text, at most 200 bytes (the camera keeps 40 characters); the switches: true or false | Queued by the server (section 9) |
+| `set_power` | `power` (required) | `auto`, `mains` or `battery` | Staff (section 10) |
 
 Existing commands are unchanged (`capture` 1 to 3, `set_check_time` HH:MM, `set_confidence`
 0.30 to 0.90, `reboot`). `upload_original` is answered failed, "not supported yet", until
@@ -176,3 +184,58 @@ to a host or CDN whose certificates chain to another root, add that root to the 
 first**, or every fork camera stops uploading (it keeps its photos and sends them once it can
 verify the server again). Cameras must be given the portal's host name in the Webhook URL, never
 an IP address.
+
+## 9. OSD (the photo label, us-v4.3.1-2)
+
+Lucas, 2026-11-30: the camera burns the label into every photo; the portal does not add one.
+The bar along the bottom shows the logo and SiteSentry, "Site name, Camera name", and the
+site's date and time with seconds. Until the camera receives `set_osd` it shows its device name
+(for example `NE301-278C51`) in the middle, so **the portal must send the real names**.
+
+```json
+{ "id": "<new uuid>", "type": "set_osd", "enabled": true,
+  "site_name": "Test Yard", "camera_name": "Sim Camera", "show_logo": true, "show_time": true }
+```
+
+- **When to queue it**, for every camera reporting a fork `fw_version` of `us-v4.3.1-2` or later:
+  when the camera is added to a site, when the camera or its site is renamed, when the camera is
+  moved to another site, and on first contact (the first upload from a camera with no
+  acknowledged `set_osd`, or one whose upload says `sitesentry.osd` differs from what the portal
+  wants). As with `set_schedule`, expire older queued `set_osd` rows for that camera when a newer
+  one is queued.
+- Send the names as the portal shows them (UTF-8). The camera draws ASCII only: other characters
+  show as `?`, and names are cut at 40 characters with "...". Suggest keeping site and camera
+  names short and plain, and warn on the edit form when a name has characters outside ASCII.
+- The time on the label uses the `set_schedule` offset rules, so keep sending `set_schedule` as in
+  section 5 even for a site with business hours off; with no schedule the camera uses its own
+  whole-hour time zone, which is wrong for Lord Howe and during daylight saving if set by hand.
+- `enabled: false` turns the label off (for example if a client asks). An installer can also turn
+  it off on the camera; uploads then say `sitesentry.osd: false`. Show that on the staff camera
+  page rather than silently turning it back on.
+- The photo keeps its size and the AI boxes stay in the same coordinates: the bar is drawn over
+  the bottom rows of the picture (about 7% of the height). Nothing changes in how the portal
+  draws boxes. The portal should no longer draw its own caption on photos from these cameras.
+- Audit each queued `set_osd` (safety rule 8), created by the system.
+
+## 10. Power source override (`set_power`, us-v4.3.1-2)
+
+Some cameras report the wrong power source: an NE301 with no batteries fed by USB-C through the
+battery module reads as `battery`, so detect mode, check-ins and live view stay off. The camera
+now takes an override: `auto` (the hardware decides), `mains` or `battery`.
+
+```json
+{ "id": "<new uuid>", "type": "set_power", "power": "mains" }
+```
+
+- Staff control on the camera page: "Power source: Automatic / Mains or USB power / Battery",
+  with "Choose Mains if this camera has no battery or is always plugged in. Choosing Mains on a
+  battery camera will drain the battery." under it. The installer can also set it on the camera.
+- Health now carries `power_source` (effective, use this for every rule), `power_detected` and
+  `power_override`. Show "Battery (set to Mains by an installer)" style wording when they differ.
+  With the override on `mains`, no `battery_pct` or `battery_mv` arrive: do not raise a low
+  battery warning from an old reading, and do not count them as missing.
+- Suggested staff warning: `power_override: "mains"` while `power_detected: "battery"` and the
+  last `battery_pct` was falling (a battery camera set to mains will run flat).
+- The Live view button rule (section 6) and the detect-mode warnings (section 7) use
+  `power_source` as before; it is now the effective value.
+- Audit each queued `set_power`.

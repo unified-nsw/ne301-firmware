@@ -106,6 +106,36 @@ checks, 121 command checks and 8 TLS checks, all passing. The web app's own unit
 without an Annex-B start code"); that test fails the same way on upstream and is not touched by
 the fork.
 
+## SiteSentry build: us-v4.3.1-2 (2026-11-30)
+
+Branch `sitesentry` at commit `765feaa` (the last code change; the commits after it are
+documentation only), built the same way from a clean tree with `make clean` then
+`make pkg VERSION_BUILD=9002`. No warnings (the App is built with `-Werror`). Adds the photo
+label (OSD), `set_osd`, the power source override (`set_power`) and the SiteSentry tab on the
+camera's Capture settings page.
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9002_pkg.bin` (load this) | 3939744 | `dd4bce44389f81502b78da7f257c35b1400ccc88846248d36f2fbd9c59068aa4` |
+| `ne301_Web_v1.5.0.9002_pkg.bin` (load this with the 9002 App) | 328826 | `7fe7dc8170a6af0b9e4bc1790ceb963ea05a95f5bfd00310fc5788bf2429ded1` |
+| `ne301_App.bin` | 3937684 | `73d67bb8529770804aa7edef0992599706d76dd6728c523e24463f9b5aeca314` |
+| `ne301_Web.bin` | 327802 | `359ad7080edd2acdf4399d815153eecc46af138922829bb4e11501ac7990318d` |
+
+The App grew by 44,280 bytes over 9001 (about 32 KB of font and logo bitmaps, the rest code).
+It may use 4,193,280 bytes (the 4 MB slot less the 1 KB image header), so 255,596 bytes
+(about 250 KB) are left. `Script/verify_ota_package.py` passes on both packages. Note: the
+package header keeps only the low byte of the build number, so the tool prints the App as
+`4.3.1.42` (9001 printed `4.3.1.41`); the description carries the full `4.3.1.9002`, and
+Device information shows `4.3.1.9002`.
+
+Host-side tests at the same commit: 211 arming checks, 121 command checks, 232 OSD and power
+checks and 8 TLS checks, all passing. Web app unit tests (`npx vitest run` in `Web/`): 62 pass,
+1 fails (the same `h264Player.test.ts` failure as upstream).
+
+Sample photos with the label, drawn by the camera's own code on the build computer:
+`make -C Custom/Services/SiteSentry/test samples PHOTO=<a photo> OUT=<folder>` (needs Python 3
+with Pillow and numpy).
+
 ## Signing, and whether our builds boot
 
 Short answer: **yes, a build from this repository should boot on a CamThink NE301**, because
