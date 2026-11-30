@@ -67,6 +67,7 @@ typedef enum {
 
     MISC_CMD_ADC_GET_PERCENT = MISC_CMD_BASE + 0x30,       // Get ADC percent
     MISC_CMD_USB_GET_STATUS, // Get USB status
+    MISC_CMD_ADC_GET_VOLTAGE, // SiteSentry fork: battery voltage in mV (uint32_t), as last measured
 
     MISC_CMD_IO_GET_GROUP_INFO = MISC_CMD_BASE + 0x40,
     MISC_CMD_IO_SET_MODE,

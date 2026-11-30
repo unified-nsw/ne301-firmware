@@ -175,6 +175,16 @@ static int misc_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsigne
                     ret = AICAM_ERROR_NOT_FOUND;
                 }
                 break;
+            case MISC_CMD_ADC_GET_VOLTAGE:
+                /* SiteSentry fork: the battery voltage the battery task last measured (mV,
+                 * held between 3600 and 6000 by battery_get_value; below 1800 means no battery) */
+                if(strcmp(misc->dev->name, BATTERY_DEVICE_NAME) == 0){
+                    battery_data_t *data = (battery_data_t *)misc->data;
+                    *(uint32_t *)ubuf = data->voltage;
+                }else{
+                    ret = AICAM_ERROR_NOT_FOUND;
+                }
+                break;
             default:
                 ret = AICAM_ERROR_NOT_SUPPORTED;
                 break;

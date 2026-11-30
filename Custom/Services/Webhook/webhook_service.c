@@ -19,6 +19,7 @@
 #include "cJSON.h"
 #include "device_service.h"
 #include "communication_service.h"
+#include "ss_health.h"   /* SiteSentry fork, patch 1 */
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -723,6 +724,12 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
     } else {
         cJSON_AddItemToObject(root, "ai_result", cJSON_CreateNull());
     }
+
+    /* SiteSentry fork, patch 1: battery, power, signal, firmware, SD card and uptime, at the
+     * top level beside device_info (where the portal reads it). Read at send time, so a retried
+     * upload carries the camera's health now, not when the photo was taken. */
+    cJSON *health = ss_health_build();
+    if (health) cJSON_AddItemToObject(root, "health", health);
 
     char *meta_json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
