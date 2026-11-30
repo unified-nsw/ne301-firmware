@@ -217,6 +217,9 @@ C_SOURCES += ../Custom/Services/SiteSentry/ss_osd.c
 C_SOURCES += ../Custom/Services/SiteSentry/ss_osd_glue.c
 C_SOURCES += ../Custom/Services/SiteSentry/ss_power.c
 C_SOURCES += ../Custom/Services/SiteSentry/ss_checkin.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_mp4.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_clip.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_clip_glue.c
 C_SOURCES += ../Custom/Services/Upload/upload_coordinator.c
 C_SOURCES += ../Custom/Services/System/system_service.c
 # video_stream_hub moved to Core/Video

@@ -3851,6 +3851,7 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
 
         mqtt_image_metadata_t metadata = {0};
         mqtt_service_generate_image_id(metadata.image_id, "cam01");
+        ss_capture_named(trigger_type, metadata.image_id);   /* SiteSentry fork: alarm clips */
         metadata.timestamp = rtc_get_timeStamp();
         metadata.format    = MQTT_IMAGE_FORMAT_JPEG;
         metadata.width     = jpeg_enc_param.ImageWidth;

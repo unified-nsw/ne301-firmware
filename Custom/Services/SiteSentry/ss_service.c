@@ -26,6 +26,7 @@
 #include "ss_health.h"
 #include "ss_osd_glue.h"
 #include "ss_checkin.h"
+#include "ss_clip_glue.h"
 #include "webhook_service.h"
 #include "debug.h"
 #include "cmsis_os2.h"
@@ -115,6 +116,11 @@ typedef struct {
     cJSON *osd_json;                     /* set_osd as received (or as the web page changed it) */
     ss_power_override_t power_override;
     cJSON *power_json;
+
+    /* alarm clips (Lucas, 2026-11-30: "playback of events") */
+    ss_clips_cfg_t clips;
+    cJSON *clips_json;
+    volatile aicam_bool_t burst_active;  /* a detect burst's photos are being taken and uploaded */
 } ss_ctx_t;
 
 static ss_ctx_t g_ss;
@@ -170,6 +176,7 @@ static void state_load_locked(void)
      * and the site's offset rules to the capture paths */
     ss_health_set_power_override(g_ss.power_override);
     osd_sync_locked();
+    ss_clip_set_config(&g_ss.clips);
 }
 
 static void state_read_locked(void)
@@ -178,6 +185,7 @@ static void state_read_locked(void)
     ss_detect_defaults(&g_ss.detect);
     ss_checkin_defaults(&g_ss.checkin);
     ss_osd_defaults(&g_ss.osd);
+    ss_clips_defaults(&g_ss.clips);
     g_ss.power_override = SS_POWER_OVERRIDE_AUTO;
 
     struct stat st = {0};
@@ -227,6 +235,12 @@ static void state_read_locked(void)
         if (ss_parse_power(pw, &g_ss.power_override, why, sizeof(why))) g_ss.power_json = pw;
         else { g_ss.power_override = SS_POWER_OVERRIDE_AUTO; cJSON_Delete(pw); }
     }
+    cJSON *clips = cJSON_DetachItemFromObjectCaseSensitive(root, "clips");
+    if (clips) {
+        char why[SS_REASON_LEN];
+        if (ss_parse_clips(clips, &g_ss.clips, why, sizeof(why))) g_ss.clips_json = clips;
+        else { ss_clips_defaults(&g_ss.clips); cJSON_Delete(clips); }
+    }
     const cJSON *guard = cJSON_GetObjectItemCaseSensitive(root, "guard_starts");
     if (cJSON_IsNumber(guard) && guard->valuedouble >= 0 && guard->valuedouble < 1000) {
         g_ss.guard_starts = (uint32_t)guard->valuedouble;
@@ -245,6 +259,7 @@ static aicam_result_t state_save_locked(void)
     if (g_ss.checkin_json) cJSON_AddItemToObject(root, "checkin", cJSON_Duplicate(g_ss.checkin_json, 1));
     if (g_ss.osd_json) cJSON_AddItemToObject(root, "osd", cJSON_Duplicate(g_ss.osd_json, 1));
     if (g_ss.power_json) cJSON_AddItemToObject(root, "power", cJSON_Duplicate(g_ss.power_json, 1));
+    if (g_ss.clips_json) cJSON_AddItemToObject(root, "clips", cJSON_Duplicate(g_ss.clips_json, 1));
     cJSON_AddNumberToObject(root, "guard_starts", g_ss.guard_starts);
     char *text = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -476,6 +491,38 @@ static void do_set_power(const ss_command_t *c)
     unlock();
 }
 
+/* the clip settings, from set_clips or the web page (mutex held) */
+static void set_clips_locked(const ss_clips_cfg_t *cfg)
+{
+    g_ss.clips = *cfg;
+    if (g_ss.clips_json) cJSON_Delete(g_ss.clips_json);
+    g_ss.clips_json = cJSON_CreateObject();
+    if (g_ss.clips_json) {
+        cJSON_AddBoolToObject(g_ss.clips_json, "enabled", cfg->enabled);
+        cJSON_AddNumberToObject(g_ss.clips_json, "duration_s", cfg->duration_s);
+        cJSON_AddNumberToObject(g_ss.clips_json, "pre_s", cfg->pre_s);
+        cJSON_AddNumberToObject(g_ss.clips_json, "max_mb", cfg->max_mb);
+    }
+    ss_clip_set_config(cfg);
+    LOG_SVC_INFO("SiteSentry: alarm clips %s (%us, %us before, up to %u MB)", cfg->enabled ? "on" : "off",
+                 cfg->duration_s, cfg->pre_s, cfg->max_mb);
+}
+
+static void do_set_clips(const ss_command_t *c)
+{
+    if (c->u.clips.enabled && !ss_power_allows_detect(ss_health_power_source())) {
+        /* DECISION (Lucas, 2026-11-30): clips are for mains cameras for now. A clip keeps the
+         * video stream running while the site is armed; on battery that would flatten it. */
+        record(c->id, AICAM_FALSE, "the camera is on battery power, clips need mains power");
+        return;
+    }
+    if (!lock()) return;
+    state_load_locked();
+    set_clips_locked(&c->u.clips);
+    record_locked(c->id, AICAM_TRUE, NULL);
+    unlock();
+}
+
 static void do_report_health(const ss_command_t *c)
 {
     /* the ack goes in the check-in this asks for, with the fresh health */
@@ -627,6 +674,7 @@ static void detect_step(loop_t *L, uint64_t now, const ss_detect_cfg_t *d, int a
 
     if (r == AICAM_OK && g_ss.gate_hit) {
         LOG_SVC_INFO("SiteSentry: detection (site %s), burst of %u", armed == 0 ? "disarmed" : "armed", d->burst);
+        g_ss.burst_active = AICAM_TRUE;   /* set by the gate already; a clip upload waits for it */
         for (int i = 1; i < d->burst; i++) {
             osDelay(d->burst_gap_ms);
             g_ss.probe = PROBE_BURST;
@@ -634,12 +682,15 @@ static void detect_step(loop_t *L, uint64_t now, const ss_detect_cfg_t *d, int a
             g_ss.probe = PROBE_NONE;
             if (br != AICAM_OK) LOG_SVC_WARN("SiteSentry: burst photo %d failed (%d)", i + 1, br);
         }
+        g_ss.burst_active = AICAM_FALSE;
         L->probe_failures = 0;
         L->next_probe_ms = rtc_get_uptime_ms() + (uint64_t)d->cooldown_s * 1000u;
     } else if (r == AICAM_OK || r == AICAM_ERROR_BUSY) {
+        g_ss.burst_active = AICAM_FALSE;
         L->probe_failures = 0;
         L->next_probe_ms = now + d->interval_ms;
     } else {
+        g_ss.burst_active = AICAM_FALSE;
         /* the camera or the AI failed: look less often, so a fault cannot spin */
         if (L->probe_failures < 16) L->probe_failures++;
         uint64_t wait = (uint64_t)d->interval_ms << (L->probe_failures < 7 ? L->probe_failures : 7);
@@ -784,9 +835,11 @@ static void ss_task(void *arg)
         ss_detect_cfg_t d;
         ss_checkin_cfg_t ck;
         aicam_bool_t checkins = AICAM_FALSE;
+        aicam_bool_t clips = AICAM_FALSE;
         if (lock()) {
             d = g_ss.detect;
             ck = g_ss.checkin;
+            clips = g_ss.clips.enabled;
             /* DECISION: check-ins start only when the portal has turned something on, so a camera
              * that is not yet set up in the portal is not sending a request every 10 seconds.
              * Not tied to arming: an Arm press reaches a disarmed camera by a check-in. */
@@ -803,7 +856,12 @@ static void ss_task(void *arg)
             L.next_armed_ms = now + 1000u;
         }
         /* DECISION: while someone watches live snapshots, the detect loop waits */
-        if (!live_step(&L, now)) detect_step(&L, now, &d, g_ss.armed_cache);
+        aicam_bool_t live = live_step(&L, now);
+        /* alarm clips: the rolling buffer is kept exactly while detect mode is looking */
+        ss_clip_set_standby(clips && !live && d.enabled && !g_ss.guard_tripped && stays_awake() &&
+                            ss_power_allows_detect(power_now(now)) &&
+                            (g_ss.armed_cache != 0 || d.record_while_disarmed));
+        if (!live) detect_step(&L, now, &d, g_ss.armed_cache);
         checkin_step(&L, rtc_get_uptime_ms(), checkins, &ck);
     }
     LOG_SVC_INFO("SiteSentry task exited");
@@ -823,10 +881,29 @@ ss_capture_action_t ss_capture_gate(aicam_capture_trigger_t trigger, const nn_re
         const od_detect_t *det = &nn->od.detects[i];
         if (det->conf >= threshold && ss_is_target_label(det->class_name)) {
             g_ss.gate_hit = AICAM_TRUE;
+            g_ss.burst_active = AICAM_TRUE;
+            /* alarm clips: start recording now; the photos are not held up by it */
+            if (g_ss.clips.enabled) (void)ss_clip_trigger();
             return SS_CAPTURE_UPLOAD;
         }
     }
     return SS_CAPTURE_DROP;
+}
+
+void ss_capture_named(aicam_capture_trigger_t trigger, const char *image_id)
+{
+    /* the first photo of a detect burst: its clip belongs to this photo's event */
+    if (trigger == AICAM_CAPTURE_TRIGGER_DETECT && g_ss.probe == PROBE_LOOK && g_ss.gate_hit) ss_clip_name(image_id);
+}
+
+aicam_bool_t ss_burst_active(void)
+{
+    return g_ss.burst_active;
+}
+
+void ss_service_checkin_soon(void)
+{
+    if (g_ss.initialized && webhook_service_is_enabled()) g_ss.checkin_now = AICAM_TRUE;
 }
 
 aicam_result_t ss_push_direct(const uint8_t *jpeg, uint32_t size, const mqtt_image_metadata_t *meta,
@@ -845,8 +922,11 @@ aicam_result_t ss_push_direct(const uint8_t *jpeg, uint32_t size, const mqtt_ima
 
 void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
 {
-    if (sent) sent->count = 0;
-    if (!root || !lock()) return;
+    if (sent) memset(sent, 0, sizeof(*sent));
+    if (!root) return;
+    /* alarm clips: clips_waiting, clip_done, clips_lost (their own lock) */
+    ss_clip_build_upload(root, sent ? &sent->clips : NULL);
+    if (!lock()) return;
     state_load_locked();
     ss_ledger_add_to_upload(&g_ss.ledger, root, sent);
     /* what the camera is doing, so staff can see it (the portal may ignore it) */
@@ -865,6 +945,7 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
             cJSON_AddBoolToObject(st, "osd", g_ss.osd.enabled);
             cJSON_AddStringToObject(st, "osd_size", ss_osd_size_name(g_ss.osd.size));
             cJSON_AddBoolToObject(st, "osd_live_view", g_ss.osd.enabled && g_ss.osd.live_view);
+            cJSON_AddBoolToObject(st, "clips", g_ss.clips.enabled);
             cJSON_AddItemToObject(root, "sitesentry", st);
         }
     }
@@ -920,6 +1001,8 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
         state_save_locked();
         unlock();
     }
+    /* alarm clips: upload addresses in the reply, and the clips this upload reported as done */
+    ss_clip_upload_done(body, len, sent ? &sent->clips : NULL);
     if (!body || len == 0) return;
 
     ss_command_t *cmds = (ss_command_t *)buffer_calloc(SS_REPLY_MAX_COMMANDS, sizeof(ss_command_t));
@@ -963,6 +1046,7 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
             do_set_osd(c, raw_command(raw_root, c->id));
             break;
         case SS_CMD_SET_POWER: do_set_power(c); break;
+        case SS_CMD_SET_CLIPS: do_set_clips(c); break;
         case SS_CMD_REPORT_HEALTH: do_report_health(c); break;
         case SS_CMD_LIVE_SNAPSHOTS: do_live(c); break;
         case SS_CMD_CAPTURE:
@@ -989,6 +1073,7 @@ aicam_result_t ss_service_init(void *config)
     ss_detect_defaults(&g_ss.detect);
     ss_checkin_defaults(&g_ss.checkin);
     ss_osd_defaults(&g_ss.osd);
+    ss_clips_defaults(&g_ss.clips);
     g_ss.mutex = osMutexNew(NULL);
     g_ss.queue = osMessageQueueNew(SS_QUEUE_COUNT, sizeof(ss_command_t *), &ss_queue_attr);
     if (!g_ss.mutex || !g_ss.queue) {
@@ -1018,6 +1103,14 @@ aicam_result_t ss_service_start(void)
         return AICAM_ERROR;
     }
     g_ss.state = SERVICE_STATE_RUNNING;
+    /* alarm clips: their own task, so a slow upload never holds up detection or check-ins */
+    ss_clip_start();
+    if (lock()) {
+        state_load_locked();
+        ss_clips_cfg_t cfg = g_ss.clips;
+        unlock();
+        ss_clip_set_config(&cfg);
+    }
     LOG_SVC_INFO("SiteSentry service started");
     return AICAM_OK;
 }
@@ -1025,6 +1118,7 @@ aicam_result_t ss_service_start(void)
 aicam_result_t ss_service_stop(void)
 {
     if (!g_ss.running) return AICAM_OK;
+    ss_clip_stop();
     g_ss.running = AICAM_FALSE;
     ss_command_t *stop = NULL;
     osMessageQueuePut(g_ss.queue, &stop, 0, 0);
@@ -1047,6 +1141,7 @@ aicam_result_t ss_service_deinit(void)
     if (g_ss.checkin_json) { cJSON_Delete(g_ss.checkin_json); g_ss.checkin_json = NULL; }
     if (g_ss.osd_json) { cJSON_Delete(g_ss.osd_json); g_ss.osd_json = NULL; }
     if (g_ss.power_json) { cJSON_Delete(g_ss.power_json); g_ss.power_json = NULL; }
+    if (g_ss.clips_json) { cJSON_Delete(g_ss.clips_json); g_ss.clips_json = NULL; }
     g_ss.initialized = AICAM_FALSE;
     g_ss.state = SERVICE_STATE_UNINITIALIZED;
     return AICAM_OK;
@@ -1074,6 +1169,7 @@ cJSON *ss_settings_json(void)
     ss_osd_cfg_t osd = g_ss.osd;
     aicam_bool_t configured = g_ss.osd_json != NULL;
     ss_power_override_t power = g_ss.power_override;
+    aicam_bool_t detect_on = g_ss.detect.enabled;
     unlock();
 
     cJSON *o = cJSON_AddObjectToObject(root, "osd");
@@ -1109,6 +1205,13 @@ cJSON *ss_settings_json(void)
             cJSON_AddNullToObject(ck, "last_s_ago");
             cJSON_AddNullToObject(ck, "last_ok");
         }
+    }
+    cJSON *cl = cJSON_AddObjectToObject(root, "clips");
+    if (cl) {
+        ss_clip_status_json(cl);
+        /* clips need mains power (the effective source, after the override) */
+        cJSON_AddBoolToObject(cl, "mains", ss_power_allows_detect(ss_power_effective(ss_health_power_detected(), power)));
+        cJSON_AddBoolToObject(cl, "detect", detect_on);
     }
     cJSON *p = cJSON_AddObjectToObject(root, "power");
     if (p) {
@@ -1153,6 +1256,20 @@ aicam_result_t ss_settings_set_power(ss_power_override_t o)
     if (!lock()) return AICAM_ERROR;
     state_load_locked();
     set_power_locked(o);
+    aicam_result_t r = state_save_locked();
+    unlock();
+    g_ss.checkin_now = AICAM_TRUE;   /* so the portal sees the change within a second or two */
+    return r;
+}
+
+aicam_result_t ss_settings_set_clips(aicam_bool_t enabled)
+{
+    if (enabled && !ss_power_allows_detect(ss_health_power_source())) return AICAM_ERROR_UNAVAILABLE;
+    if (!lock()) return AICAM_ERROR;
+    state_load_locked();
+    ss_clips_cfg_t cfg = g_ss.clips;   /* keeps the duration, lead-in and size the portal set */
+    cfg.enabled = enabled ? true : false;
+    set_clips_locked(&cfg);
     aicam_result_t r = state_save_locked();
     unlock();
     g_ss.checkin_now = AICAM_TRUE;   /* so the portal sees the change within a second or two */

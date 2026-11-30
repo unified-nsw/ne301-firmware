@@ -60,6 +60,18 @@ typedef enum {
 ss_capture_action_t ss_capture_gate(aicam_capture_trigger_t trigger, const nn_result_t *nn);
 
 /**
+ * Called by system_service once a capture has its image id (after ss_capture_gate). The first
+ * photo of a detect burst names the alarm clip being recorded for it.
+ */
+void ss_capture_named(aicam_capture_trigger_t trigger, const char *image_id);
+
+/** True while a detect burst's photos are being taken and uploaded (a clip upload waits). */
+aicam_bool_t ss_burst_active(void);
+
+/** Asks the SiteSentry task for a check-in within a second or so (a clip is ready or uploaded). */
+void ss_service_checkin_soon(void);
+
+/**
  * Sends a live snapshot straight to the webhook and waits for the answer. It is not stored on
  * the camera and not retried: a live frame that does not arrive is simply replaced by the next.
  * jpeg is not taken over (the caller still frees it).
@@ -88,6 +100,11 @@ cJSON *ss_settings_json(void);
 aicam_result_t ss_settings_set_osd(int enabled, int size, int live_view);
 /** Sets the power source override: auto, mains or battery. */
 aicam_result_t ss_settings_set_power(ss_power_override_t o);
+/**
+ * Alarm clips on or off from the camera's web page (the duration, lead-in and size the portal
+ * set are kept). AICAM_ERROR_UNAVAILABLE when turning them on while the camera is on battery.
+ */
+aicam_result_t ss_settings_set_clips(aicam_bool_t enabled);
 /**
  * "Check in now" on the camera's web page: a check-in is sent within a second or so (the
  * SiteSentry task sends it). AICAM_ERROR_UNAVAILABLE when the webhook is not set up.
