@@ -1,4 +1,4 @@
-# Portal changes needed for SiteSentry firmware us-v4.3.1-3
+# Portal changes needed for SiteSentry firmware us-v4.3.1-4
 
 For the SiteSentry portal team. The firmware fork (`docs/SITESENTRY.md` has the full detail and
 every payload) adds things the portal does not handle yet. Until these are made, a fork camera
@@ -276,3 +276,168 @@ now takes an override: `auto` (the hardware decides), `mains` or `battery`.
 - The Live view button rule (section 6) and the detect-mode warnings (section 7) use
   `power_source` as before; it is now the effective value.
 - Audit each queued `set_power`.
+
+## 11. Alarm clips (`set_clips`, `clip_upload`, `clip_done`, us-v4.3.1-4)
+
+Lucas, 2026-11-30: playback of events. A fork camera in detect mode records a short H.264 clip of
+each burst (about 10 seconds: 2 before the detection, 8 after) and keeps it on its SD card or
+flash. Clips are bigger than Vercel's 4.5 MB request limit, so they never go through
+`/api/ingest/ne301`: **the portal hands the camera a one-time Supabase Storage signed upload URL
+in a reply, the camera PUTs the MP4 straight to Storage, and then reports `clip_done` in a
+normal upload or check-in.** The full camera side, every field and every reason is in
+`docs/SITESENTRY.md` "Alarm clips". Nothing changes for a camera that never gets `set_clips`,
+and today's portal keeps working with a clips camera: it ignores the new fields, the camera keeps
+its clips (up to 8) and gives up on each after 7 days.
+
+### What the camera sends (top level, beside `ack_command_ids`; each only when non-empty, at most 4, newest first)
+
+```json
+"clips_waiting": [
+  { "image_id": "cam01_1795852931_a3f10042", "state": "recording", "ts": 1795852931 },
+  { "image_id": "cam01_1795851000_a3f10031", "state": "ready", "ts": 1795851000, "bytes": 2275127, "duration_ms": 10000 },
+  { "image_id": "cam01_1795849000_a3f10020", "state": "uploading", "ts": 1795849000, "bytes": 2201544, "duration_ms": 10000 }
+],
+"clip_done": [
+  { "id": "<the clip_upload id>", "image_id": "cam01_1795848000_a3f10011", "bytes": 2275127, "duration_ms": 10000,
+    "sha256": "<64 lower-case hex>", "width": 1280, "height": 720, "content_type": "video/mp4" }
+],
+"clips_lost": [ { "image_id": "cam01_1795840000_a3f10002", "reason": "removed to make room for a newer clip" } ]
+```
+
+- `image_id` is the **first photo of the burst**: the clip belongs to that photo's event. The
+  first photo's own upload already lists the clip as `recording`, so the event and the clip
+  arrive together.
+- `state`: `recording` (no file yet), `ready` (**on the camera, needs an upload URL**),
+  `uploading` (the camera holds a URL: send nothing).
+- `ts`: when the burst started, seconds since 1970 (absent when the camera clock is not set).
+- `sitesentry.clips`: true when clips are on.
+- Parse all of these in `src/gateway/ne301/parse.ts` into normalised types (rule 5); all
+  optional, unknown states ignored.
+
+### 1. `set_clips` (staff)
+
+```json
+{ "id": "<new uuid>", "type": "set_clips", "enabled": true, "duration_s": 10, "pre_s": 2, "max_mb": 4 }
+```
+
+| Field | Limits | Default |
+|---|---|---|
+| `enabled` | true or false, required | |
+| `duration_s` | whole number 5 to 15 (the whole clip, lead-in included) | 10 |
+| `pre_s` | whole number 0 to 3 (seconds before the detection) | 2 |
+| `max_mb` | whole number 1 to 8 (a clip's size cap and the camera memory kept for it) | 4 |
+
+- Refused on battery: "the camera is on battery power, clips need mains power". Offer the staff
+  control ("Alarm clips: Off / On") only for a camera reporting `fw_version` `us-v4.3.1-4` or later
+  and `power_source: "mains"`. Validate to the same limits in `src/commands/validate.ts`. Audit it.
+- Off by default on the camera. Suggested: staff turn it on per camera; no client control yet.
+  Lucas to decide whether clips are on for every mains camera.
+
+### 2. Give the camera an upload URL (`clip_upload` in the reply)
+
+For each entry in `clips_waiting` with state `recording` or `ready`, put one `clip_upload` in the
+reply (top level, beside `commands`; one object, or an array when there are several: the camera
+reads two per reply):
+
+```json
+{ "ok": true, "commands": [ ... ],
+  "clip_upload": { "id": "<clip_uploads.id>", "image_id": "cam01_1795852931_a3f10042",
+    "url": "<signedUrl from createSignedUploadUrl>", "headers": { "x-upsert": "true" },
+    "expires_at": 1795860131, "max_bytes": 16777216 } }
+```
+
+- **Path**: next to the burst's first photo, in the private `media` bucket:
+  `cameras/<camera_id>/<yyyy-mm-dd>/<image_id>.mp4`, with the same day rule as
+  `storagePath()` in `src/ingest/ingest.ts` (use `ts`, or the photo's own day). The path does
+  not depend on the event, so the URL can be made in the reply to the first photo itself.
+- **URL**: service role, `storage.from('media').createSignedUploadUrl(path, { upsert: true })`
+  (Supabase signed upload URLs last 2 hours). Send its `signedUrl` exactly; it carries its own
+  token. `upsert` so a retry after a cut-off upload, or after a restart, overwrites.
+- `expires_at`: when the URL stops working, seconds since 1970 (issue time plus 2 hours less a
+  minute). `max_bytes`: 16 MiB (16777216); the camera never makes more than about 8 MB.
+- `headers`: optional, at most 4, never `Host`, `Content-Length`, `Content-Type`, `Connection`,
+  `Transfer-Encoding` or `User-Agent`. `x-upsert: true` matches the URL's upsert option.
+- **Keep a `clip_uploads` row** per URL issued (`id` uuid, `camera_id`, `image_id`,
+  `storage_path`, `issued_at`, `expires_at`, `status` issued/done/lost, `bytes`, `sha256`,
+  `duration_ms`, `reason`), RLS on with no client policies (service role only, rule 4).
+- **Not every 10 seconds**: a camera lists its clips in every check-in.
+  - `recording`: issue a URL the first time; while it is still `recording`, sending the same
+    unexpired `id` and `url` again is harmless (or send nothing).
+  - `ready`: the camera has **no** usable URL (the one it had ran out or was refused). Issue a
+    **new** one, but at most one per clip per 60 seconds: if the last was issued less than 60
+    seconds ago, send nothing this time. Never send a refused or expired URL again (each refusal
+    counts; after 5 the camera gives the clip up).
+  - `uploading`: send nothing.
+  - A retried POST (same idempotency key) gets the same reply body as the first, as today.
+- **Never** put the camera's bearer secret in the URL or headers; the camera never sends it to
+  Storage either.
+
+### 3. Accept `clip_done`
+
+For each `clip_done` entry (repeated until an upload carrying it is answered 2xx):
+
+1. Find the `clip_uploads` row by `id` (and check `image_id` and camera match).
+2. Check the object exists at its path with Storage's size equal to `bytes` (list the folder
+   with `search` on the file name, as `src/retention/supabase-store.ts` does). Optional, stronger:
+   download it and compare `sha256`.
+3. If it is there: insert `event_media` (idempotent): `event_id` = the event holding the photo
+   whose `source_image_id` is `image_id`; `kind = 'clip'`; `storage_path`; `content_type =
+   'video/mp4'`; `bytes`, `width`, `height`, `duration_ms` from `clip_done`; `captured_at` =
+   that photo's `captured_at` (or `ts`); `is_original = true`; **`source_image_id` =
+   `image_id || ':clip'`** (the table's unique key is `(event_id, source_image_id)`, which the
+   photo already holds); `detections` `[]`. Set the `clip_uploads` row `done`. Answer 2xx as
+   usual: **that 2xx is the camera's confirmation**, after which it deletes its copy.
+4. If the object is missing or the wrong size: answer 2xx and put a **new `clip_upload` for the
+   same `image_id` in that same reply**. The camera then does not delete it and uploads again.
+5. If the photo's event does not exist yet (its message is still being processed): keep the
+   row `done` with no `event_media`, and have the pipeline link it when the event appears
+   (look up `clip_uploads` by `camera_id` and `image_id` when processing a detect photo).
+6. Events only move up as before; a clip never changes an event's outcome or sends an alert.
+
+### 4. `clips_lost`, and clips that never come
+
+- For each `clips_lost` entry, set the `clip_uploads` row (if any) `lost` with the reason, delete
+  any object at its path (a cut-off upload), and add a staff-only timeline line to the event:
+  "Clip not available: <reason>". The reasons are plain English (`docs/SITESENTRY.md` lists
+  them).
+- A clip listed `recording` that is never listed again within 5 minutes, with no `clip_done` or
+  `clips_lost`, will not come (the camera restarted while recording): mark it lost, "camera
+  restarted while recording".
+- A clip listed `ready` for days (portal not issuing, Storage refusing) is given up by the camera
+  after 7 days and reported.
+
+### 5. Show it (`src/portal/media-viewer.tsx`, the `clip` case)
+
+- Render `<video controls playsInline muted preload="metadata" poster={first photo}>` with a
+  signed **download** URL for `storage_path`, same expiry rules as photos. The file is a plain
+  fast start MP4 (index first, H.264 baseline or main, 1280x720, about 30 fps, no audio), which
+  Safari and Chrome on phones play and seek in from Storage's range requests. `playsInline` and
+  `muted` let iOS play it inside the sheet.
+- The Activity badge counts the clip as a media item and shows the play icon (already reserved).
+- The clip shows the camera's own label (site, camera, time ticking): no caption from the portal.
+- The share page plays it too; links stop working when the media is deleted (as photos).
+
+### 6. Retention, RLS and sizes
+
+- **Retention exactly as photos**: the nightly job deletes clip objects with the rest of the
+  event's media after `media_retention_days`, sets `deleted_at` and `delete_reason =
+  'retention'`, skips kept events, retries a failed delete. The viewer card for a removed clip:
+  "Clip removed after 60 days, as set for this site."
+- **Who sees it**: the clip is an `event_media` row of the event, so the existing policies apply
+  (staff only for "Below alert level" and "Outside zone" events).
+- **Sizes**: a 10 second clip is about 2.2 MB (1 to 3 MB expected; 15 seconds about 3.3 MB; never
+  over `max_mb`, 8 MB at most). Allow 16 MiB per object; the `media` bucket has no size limit or
+  type list set today (the project's upload limit, 50 MB by default, applies). If a type list is
+  ever set on the bucket, include `video/mp4`. About 2.2 MB of 4G data per alarm.
+- **Certificates**: the camera checks Storage's certificate and host name like the webhook's. It
+  trusts ISRG X1 and X2 (Let's Encrypt), GlobalSign R3, DigiCert G2 and, from us-v4.3.1-4, GTS
+  Root R1 and R4 (Google Trust Services, which Cloudflare uses for Supabase). A custom Storage
+  domain on another root needs a firmware change first.
+
+### 7. Tests for the portal
+
+Parsing the three new fields (with and without them, unknown states); the reply builder (one URL
+per clip, the same URL again within 60 seconds, nothing for `uploading`); `clip_done` with the
+object present (one `event_media` clip row, idempotent on a resend), missing (a new
+`clip_upload` in the same reply), and before the photo's event exists; `clips_lost`; the
+`recording` time-out; `set_clips` limits; RLS on `clip_uploads`; retention deleting a clip.

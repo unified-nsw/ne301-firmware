@@ -5,10 +5,10 @@ camera alert portal. This page says what the fork changes, every new setting and
 the exact JSON the camera now sends, how to build it, how to load it onto the bench camera, how
 to recover a camera that will not start, and how to test it on the bench.
 
-**Only one camera runs this firmware: the bench camera** (build 4.3.1.9002 since 30 Nov, tested
-by Lucas: detection works and the label is on every photo; build 9003, release `us-v4.3.1-3`,
-fixes check-ins after a power source change, makes the label smaller with a size choice and
-draws it on the live view too, and has not run on a camera yet).
+**Only one camera runs this firmware: the bench camera** (build 4.3.1.9002 tested by Lucas on
+30 Nov: detection works and the label is on every photo; build 9003, release `us-v4.3.1-3`, is on
+it now: detect mode on mains with the photo label and check-ins every 10 seconds; build 9004,
+release `us-v4.3.1-4`, adds alarm clips and has not run on a camera yet).
 Everything was compiled with CamThink's own toolchain and the parts that do not need hardware
 were tested on a computer. Every item in the bench test plan below must pass before a second
 camera gets this firmware.
@@ -27,13 +27,14 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 7. [Check-ins, report_health and live snapshots](#check-ins-report_health-and-live-snapshots)
 8. [The photo label (OSD)](#the-photo-label-osd)
 9. [The power source setting](#the-power-source-setting)
-10. [What the camera stores](#what-the-camera-stores)
-11. [Building](#building)
-12. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-13. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-14. [Bench test plan](#bench-test-plan)
-15. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-16. [Licence](#licence)
+10. [Alarm clips](#alarm-clips)
+11. [What the camera stores](#what-the-camera-stores)
+12. [Building](#building)
+13. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+14. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+15. [Bench test plan](#bench-test-plan)
+16. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+17. [Licence](#licence)
 
 ## What the fork does
 
@@ -52,6 +53,7 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 | Lucas, 30 Nov | Power source setting (`set_power`, web page): auto, mains or battery | Built (9002), compiled, host tested |
 | Bench, 30 Nov | Check-ins follow a change of power source, override or interval at once (9002 kept the old interval); a check-in after every web page change; "Check in now" on the web page | Built (9003), compiled, host tested |
 | Lucas, 30 Nov | Smaller photo label (small, medium, large; small by default), the band only behind the text, and the same label on the camera's live video stream (`set_osd` `size` and `live_view`, web page) | Built (9003), compiled, host tested, sample images checked |
+| Lucas, 30 Nov | Alarm clips: a 10 second H.264 clip of each detect burst (2 s before, 8 s after), kept on the SD card or flash, uploaded straight to Storage through a one-time address from the portal (`set_clips`, `clip_upload`, `clips_waiting`, `clip_done`, `clips_lost`; web page switch) | Built (9004), compiled, host tested, MP4s made from a real H.264 stream checked with ffprobe and played in Chrome |
 
 The code is in `Custom/Services/SiteSentry/` (new files) with small, marked hooks in the webhook
 service, the capture path (`system_service.c`), the upload queue and the service list.
@@ -75,6 +77,8 @@ service, the capture path (`system_service.c`), the upload queue and the service
   it (only the allowlist below).
 - **The web pages are rebranded**, and Capture settings has a SiteSentry tab (photo label and
   power source).
+- **Alarm clips are off** (9004) until the portal sends `set_clips`: nothing is recorded, the
+  video stream is not started for them and uploads carry no clip fields.
 - **Every photo carries the photo label** (build 9002, smaller from 9003): along the bottom,
   the logo, the device name (until the portal sends the site and camera names) and the time.
   Lucas decided the camera draws it, so it is on by default; `set_osd` or the web page turns it
@@ -119,6 +123,7 @@ Rules the camera keeps:
 | `live_snapshots` | `interval_s` 1 to 10 (2), `duration_s` 0 to 120 (60); 0 stops a running one | Uploads a frame every `interval_s` for `duration_s` | the camera is on battery, or in Low power mode |
 | `set_osd` | `enabled` (true), `site_name` (""), `camera_name` (""), `show_logo` (true), `show_time` (true), `size` (`small`, `medium`, `large`; 9003), `live_view` (true; 9003) | Sets the photo label, see [below](#the-photo-label-osd). Each `set_osd` replaces the whole label setting, except `size` and `live_view`, which keep the camera's value when left out | a switch that is not true or false; a name that is not text or is over 200 bytes; a size that is not small, medium or large |
 | `set_power` | `power`: `"auto"`, `"mains"` or `"battery"` (required) | Sets the power source the camera acts on, see [below](#the-power-source-setting) | any other value |
+| `set_clips` | `enabled` (required), `duration_s` 5 to 15 (10), `pre_s` 0 to 3 (2), `max_mb` 1 to 8 (4) (9004) | Turns alarm clips on or off, see [below](#alarm-clips). A field left out takes its default | a value outside its range; turning clips on while the camera acts on battery power ("the camera is on battery power, clips need mains power") |
 
 Examples, as the portal would send them:
 
@@ -133,7 +138,8 @@ Examples, as the portal would send them:
   { "id": "c-7", "type": "set_checkin_interval", "mains_s": 10, "battery_s": 1800 },
   { "id": "c-8", "type": "live_snapshots", "interval_s": 2, "duration_s": 60 },
   { "id": "c-9", "type": "set_osd", "site_name": "Test Yard", "camera_name": "Sim Camera" },
-  { "id": "c-10", "type": "set_power", "power": "mains" }
+  { "id": "c-10", "type": "set_power", "power": "mains" },
+  { "id": "c-11", "type": "set_clips", "enabled": true, "duration_s": 10, "pre_s": 2 }
 ] }
 ```
 
@@ -595,6 +601,200 @@ and live snapshots stayed off. The hardware cannot tell, so there is a setting.
 - Setting `mains` on a camera that really runs on its battery keeps it awake and looking, and
   drains the battery. Power mode on the camera must still be "Full speed" for detect mode.
 
+## Alarm clips
+
+**Lucas, 30 Nov:** "playback of events". When the camera raises a detect burst it also records
+a short video clip and sends it after the photos; the portal plays it on the event (DESIGN.md
+"Later phases", "Alarm clips"). Clips are bigger than Vercel's 4.5 MB request limit, so they do
+not go through the webhook: the portal gives the camera a one-time Supabase Storage upload
+address in a reply, and the camera sends the clip straight there.
+
+**Off by default.** `set_clips` (or the camera's SiteSentry tab) turns it on. DECISION (Lucas's
+brief): mains power only for now. Turning clips on is refused while the camera acts on battery
+(after the power override), and recording pauses whenever detect mode pauses (battery, Low power
+mode, safe mode, live snapshots running). Clips are only made by detect mode bursts, not by the
+daily photo, the button or a portal `capture`.
+
+### What is recorded
+
+- **The live view's own stream.** The camera has one H.264 encoder, and the live view (web page,
+  RTSP, RTMP) already uses it, with the photo label drawn on (9003). The clip task subscribes to
+  the same stream (the video hub, as a "record" subscriber), so a clip shows exactly what the
+  live view shows, label and ticking time included. Nothing about the stream changes.
+- **Resolution and size.** 1280x720 at 30 frames a second, CamThink's own rate control
+  (variable bit rate, aiming at about 1.8 Mbit/s, a key frame every second). That makes a 10
+  second clip about 2.2 MB (2.17 MB measured on the build computer from a stream with the same
+  settings; 15 seconds was 3.3 MB). DECISION: the stream is used as it is. A second encoder does
+  not exist, and lowering the stream's bit rate would make the installer's live view worse; if
+  the bench shows clips well over 3 MB at night (noise costs bits), the bit rate can be lowered
+  later for both together. `max_mb` (default 4) caps a clip: a busier scene gives a shorter clip,
+  never a broken one.
+- **The lead-in.** While detect mode is looking (armed, or "Record during business hours"),
+  the camera keeps the last few seconds of the stream in memory, always from a key frame. When
+  the capture gate sees a person or vehicle (the moment the burst starts), the clip begins at
+  the latest key frame at least `pre_s` (2) seconds earlier and ends `duration_s - pre_s` (8)
+  seconds after the detection. With key frames every second the lead-in is 2 to 3 seconds and
+  the clip 10 to 11 seconds; measured: exactly 10.0 s when the detection falls on a key frame.
+  With `pre_s` 0 the stream is not kept running while the camera waits; the clip starts at the
+  first key frame after the detection (up to a second late) and lasts `duration_s`.
+- **One clip per burst.** A second burst while a clip is still being recorded or written (only
+  possible with `cooldown_s` under about 15) shares the first clip and gets none of its own.
+- **Detection keeps running.** The recorder only copies frames the encoder already makes; the
+  detect loop, the burst and the photos are untouched, and the clip is written and uploaded by
+  its own low priority task.
+
+### The file
+
+A standard MP4, H.264 only, no audio, with the index first ("fast start": `ftyp`, `moov`, then
+`mdat`). DECISION: fast start rather than fragmented MP4: it is the form every phone browser plays
+from a plain `<video>` tag and can seek in as it downloads, and since the whole clip is in memory
+before it is written, the index can go first at no cost. The muxer is our own, about 5 KB of code
+(`ss_mp4.c`): no new library. SPS and PPS (from the clip's first key frame) go into the `avcC`
+box, every frame becomes one sample with 4-byte lengths, frame times come from when each frame
+arrived (90 kHz track clock), and key frames are listed so players can seek. The camera's
+encoder makes I and P frames only, so no reordering is needed.
+
+**Checked on the build computer** (`make -C Custom/Services/SiteSentry/test`): a real H.264
+stream with the camera's settings (1280x720, 30 fps, baseline, one reference frame, an IDR with
+SPS and PPS every second, about 1.8 Mbit/s) goes through the camera's own recorder and muxer at
+30 frames a second; ffprobe reads each MP4 as h264 1280x720 with the right frame count and
+length and the index first, ffmpeg decodes each with no errors, and the default clip's 300
+frames decode to exactly the source's frames. The clips were also played to the end in Chrome
+(headless, from a plain `<video>` tag). Not checked: Safari (needs an Apple device) and output
+from the camera's own encoder (no camera here). Both are in the bench plan.
+
+### Kept on the camera first
+
+The clip is written to the SD card if one is in, else the camera's flash, in `/clips/`:
+`<image id>.mp4` and `<image id>.json` (its record: image id, time, length, size, SHA-256,
+"ready" or "uploaded", the portal's upload id once uploaded, refusals). Both are written to a
+temporary name and renamed, so a power cut leaves a whole clip or none. At every start the camera
+reads them back, removes leftovers, and carries on. The upload address is never written to
+flash (it is a short-lived secret); after a restart the camera simply asks for a new one.
+
+**Limits.** At most 8 clips held; at most 3 on the flash, which must keep 8 MB free for photos;
+the SD card keeps 256 MB free. When a new clip needs room, the oldest clip on that card or flash
+is removed and reported lost ("removed to make room for a newer clip"), as DESIGN.md's SD rule
+(oldest overwritten first); the newest alarm matters most. A clip not uploaded within 7 days
+(camera clock set) is given up and reported. Once the portal has confirmed a clip, the camera
+deletes its files. DECISION: confirmed clips are not kept on the SD card for now; an SD archive
+of clips comes with patch 4.
+
+### Upload
+
+1. **The first photo of the burst says a clip is coming.** Its upload (the same POST that
+   raises the alert) lists the clip as `recording`, named by that photo's `image_id`. The photo
+   is not delayed: recording runs alongside.
+2. **The portal answers with an address**, in the reply to that photo or any later upload or
+   check-in, as a new top-level field beside `commands`:
+
+   ```json
+   { "ok": true, "commands": [],
+     "clip_upload": { "id": "6c0e...", "image_id": "cam01_1795852931_a3f10042",
+       "url": "https://<project>.supabase.co/storage/v1/object/upload/sign/media/cameras/<camera>/2026-11-30/cam01_1795852931_a3f10042.mp4?token=...",
+       "headers": { "x-upsert": "true" }, "expires_at": 1795860131, "max_bytes": 16777216 } }
+   ```
+
+   `clip_upload` may be one object or an array (the camera reads two per reply). `id` and
+   `image_id` are 1 to 63 printable characters; `url` must be `https://`; `headers` (optional) at
+   most 4, each a name of letters, digits and `-` and a printable value, never `Host`,
+   `Content-Length`, `Content-Type`, `Connection`, `Transfer-Encoding` or `User-Agent` (the camera
+   sets those). An entry that breaks these rules is ignored. An address for an image id the
+   camera does not hold is answered in `clips_lost` ("the camera does not have this clip").
+3. **The camera PUTs the file** to `url` with `Content-Type: video/mp4`, the given headers, and
+   nothing else: never the camera's webhook secret. HTTPS with the same checks as the webhook
+   (patch 3: a trusted root and a certificate for the URL's host), always with the built-in
+   roots; GTS Root R1 and R4 (Google Trust Services) were added because Supabase is served
+   through Cloudflare, which issues from Let's Encrypt or Google Trust Services. The file is
+   read from the card 8 KB at a time while it is sent, so a 4 MB clip needs no 4 MB of memory.
+4. **Photos first.** The clip waits while a burst's photos are being taken and uploaded, and
+   pauses mid-upload when a new burst starts (the connection is held open; after 30 seconds it
+   gives up and tries again later). Only one clip uploads at a time, the newest first.
+5. **The result.**
+   - 2xx: done. The next upload or check-in (one is sent within a second or two) carries
+     `clip_done`, repeated until an upload carrying it is answered 2xx. Before reporting, the
+     camera checks the bytes it sent hash to the SHA-256 it recorded when writing the file.
+   - No answer (network down, time-out): the same address is tried again after 15 s, 30 s, 1, 2,
+     4 and then every 5 minutes, until 30 seconds before `expires_at` (by the camera's clock; at
+     least a minute, at most 2 hours; 10 minutes when the clock is not set). Then the camera
+     lists the clip as `ready` again and the portal sends a new address.
+   - Refused (any other status): that address is spent; the clip goes back to `ready` for a new
+     one. After 5 refusals, or a 413 (too big), the clip is given up and reported lost.
+6. **Confirmation.** The 2xx answer to an upload carrying `clip_done` confirms it, and the
+   camera deletes the clip, unless the same reply holds a new `clip_upload` for that clip (the
+   portal could not find it in Storage): then it is uploaded again.
+
+### What uploads and check-ins carry (top level, beside `ack_command_ids`)
+
+Only when there is something to say; at most 4 in each list, newest first.
+
+```json
+"clips_waiting": [
+  { "image_id": "cam01_1795852931_a3f10042", "state": "recording", "ts": 1795852931 },
+  { "image_id": "cam01_1795851000_a3f10031", "state": "ready", "ts": 1795851000, "bytes": 2275127, "duration_ms": 10000 },
+  { "image_id": "cam01_1795849000_a3f10020", "state": "uploading", "ts": 1795849000, "bytes": 2201544, "duration_ms": 10000 }
+],
+"clip_done": [
+  { "id": "6c0e...", "image_id": "cam01_1795848000_a3f10011", "bytes": 2275127, "duration_ms": 10000,
+    "sha256": "5f1c...64 hex...", "width": 1280, "height": 720, "content_type": "video/mp4" }
+],
+"clips_lost": [ { "image_id": "cam01_1795840000_a3f10002", "reason": "removed to make room for a newer clip" } ]
+```
+
+- `recording`: being recorded, no file yet (no size). `ready`: on the camera, **needs an
+  address**. `uploading`: has an address and is being (or will be) sent: send nothing.
+- `ts`: when the burst started (seconds since 1970; left out when the camera's clock is not set).
+- `clip_done.id` is the portal's own `clip_upload.id`.
+- `clips_lost` reasons: "removed to make room for a newer clip", "no room for the clip on the SD
+  card" (or "... on the camera's flash"), "too many clips waiting on the camera", "not uploaded
+  within 7 days", "the server refused the clip 5 times (last 403)", "the server said the clip is
+  too big (413)", "the clip is bigger than the portal allows", "the clip file is missing (SD card
+  removed?)", "the clip file on the camera is damaged", "the camera's video stream did not
+  start", "no video was recorded", "could not save the clip on the SD card (-5)", "the camera does
+  not have this clip". Each is reported until an upload carrying it is answered 2xx.
+- A clip that was `recording` and is never listed again (the camera restarted while recording)
+  will not come; the portal should time it out (`docs/PORTAL-CHANGES.md`).
+- The `sitesentry` block has `clips` (true when clips are on).
+
+### Memory and cost
+
+- While clips are on and detect mode is looking: a rolling buffer of `max_mb` (4 MB) and a 512
+  frame table (8 KB) from the camera's 24 MB PSRAM pool (halved down to 1 MB if the pool cannot
+  spare it; the log says how much it got and how full the pool is). Given back 10 seconds after
+  detect mode stops looking (disarmed, battery, Low power mode). About 61 KB of fixed buffers in
+  PSRAM (the clip list with room for 8 upload addresses, the task stack, write and read buffers).
+- **The video pipeline runs all the time the site is armed** (to keep the lead-in), as it does
+  while someone watches the live view: the sensor stream, the H.264 encoder and CamThink's own
+  AI node, which runs the model on every frame while the stream is up. That is more heat and
+  power than detect mode alone (mains only, so no battery is drained). `pre_s: 0` avoids it: the
+  stream then starts only when a burst starts. Bench step 88 measures it.
+- Code: about 34 KB (the recorder and clip rules 10 KB, the muxer 5 KB, the firmware side 13 KB,
+  the two roots 3 KB).
+- Data: about 2.2 MB of 4G data per alarm, on top of the photos.
+
+### On the camera's web page
+
+Capture settings, SiteSentry, **Alarm clips** on or off ("Records a short video clip of each
+detection and sends it to the SiteSentry portal after the photos. Needs mains power."), with a
+status line: "10 second clips, starting 2 seconds before the detection. Ready. 1 clip is waiting
+to upload. Clip recorded: 10.0 s, 2221 KB, on the SD card." Switching it here keeps the length,
+lead-in and size the portal set, and sends a check-in. Turning it on while the camera acts on
+battery is refused with "Could not change clips. Clips need mains power: if this camera has no
+battery, set Power source to Mains first." API: `POST /api/v1/sitesentry/settings` with
+`{ "clips_enabled": true|false }`; `GET` has a `clips` block (`enabled`, `duration_s`, `pre_s`,
+`max_mb`, `ready`, `recording`, `waiting`, `recorded`, `uploaded`, `last`, `mains`, `detect`).
+
+### The camera's log
+
+- "SiteSentry clips: 4096 KB kept for the rolling buffer (PSRAM pool N KB used of M KB)"
+- "SiteSentry clips: following the live stream" / "stopped following the live stream" /
+  "rolling buffer given back"
+- "SiteSentry clip cam01_...: 300 frames, 10000 ms, 2275127 bytes (full length), profile 66 level
+  51, written to the SD card in N ms"
+- "SiteSentry clip cam01_...: upload address received", "... uploaded (N bytes in N ms)",
+  "... the portal has it, removed from the camera", "... Storage answered 403: ...",
+  "... upload not answered (-3), gave way to a detect burst", "... given up: <reason>"
+
 ## What the camera stores
 
 One file on the camera's internal flash, `/sitesentry.json`, written only when something
@@ -608,10 +808,13 @@ changes (a command arrives or is reported), never on a timer:
   "checkin": { "mains_s": 10, "battery_s": 1800 },
   "osd": { "enabled": true, "site_name": "Test Yard", "camera_name": "Sim Camera", "size": "small", "live_view": true },
   "power": { "power": "mains" },
+  "clips": { "enabled": true, "duration_s": 10, "pre_s": 2, "max_mb": 4 },
   "guard_starts": 0 }
 ```
 
-`schedule`, `detect`, `checkin`, `osd` and `power` are the command payloads as received, read again with the
+Alarm clips (9004) are kept in `/clips/` on the SD card or flash, see [Alarm clips](#alarm-clips).
+
+`schedule`, `detect`, `checkin`, `osd`, `power` and `clips` are the command payloads as received, read again with the
 same code at start-up. A damaged file is treated as empty (stock behaviour). Deleting it from
 the web page's file browser resets the camera's SiteSentry settings (delete
 `/sitesentry_osd.bin` too, or a wake from sleep keeps the old photo label until the next
@@ -626,16 +829,16 @@ See `docs/SITESENTRY-BUILD.md`. In short, from the repository root:
 
 ```bash
 docker run --rm -v "$(pwd)":/workspace camthink/ne301-dev@sha256:ca9d23863cb09d571380ee94f140f440be3015c084c161a0863274595620b59a \
-  bash -c "make pkg VERSION_BUILD=9003"
-make -C Custom/Services/SiteSentry/test      # host-side tests: arming, commands, label, check-ins, TLS
+  bash -c "make pkg VERSION_BUILD=9004"
+make -C Custom/Services/SiteSentry/test      # host-side tests: arming, commands, label, check-ins, clips, TLS
 ```
 
 The files Lucas needs are in `build/`:
 
-- `ne301_App_signed_v4.3.1.9003_pkg.bin`: the firmware (App), release `us-v4.3.1-3`.
-- `ne301_Web_v1.5.0.9003_pkg.bin`: the rebranded web pages with the SiteSentry tab. **Load it
-  with the 9003 App**: the 9003 tab has Label size, Show label on live view and Check in now,
-  which the 9002 App does not answer (the 9002 web package on a 9003 App works, without them).
+- `ne301_App_signed_v4.3.1.9004_pkg.bin`: the firmware (App), release `us-v4.3.1-4`.
+- `ne301_Web_v1.5.0.9004_pkg.bin`: the rebranded web pages with the SiteSentry tab. **Load it
+  with the 9004 App**: the 9004 tab adds Alarm clips, which a 9003 App does not show (the 9003
+  web package on a 9004 App works, without the clips switch).
 
 Never load the FSBL, the Wi-Fi package, the model or `pkg-bundle` from this repository: they
 are unchanged from CamThink's release, and the bundle writes every partition with no way back.
@@ -659,20 +862,20 @@ Before you start:
 1. Connect the computer to the camera's Wi-Fi hotspot (or its network) and open its web page.
    Sign in.
 2. Go to **System Settings**, then **Firmware Upgrade**, then click **Import Firmware**.
-3. Click the **APP File** area and choose `ne301_App_signed_v4.3.1.9003_pkg.bin`.
+3. Click the **APP File** area and choose `ne301_App_signed_v4.3.1.9004_pkg.bin`.
 4. Wait for the upload to finish, then click **Confirm Burn**.
 5. The camera restarts by itself. After 5 to 15 seconds, reconnect to it and sign in again.
-6. **Device Information** should show Software Version `4.3.1.9003`. (The firmware's own name,
-   `us-v4.3.1-3`, is what it reports to the portal.)
+6. **Device Information** should show Software Version `4.3.1.9004`. (The firmware's own name,
+   `us-v4.3.1-4`, is what it reports to the portal.)
 
 The new App goes into the camera's other firmware slot. If it fails to start several times in a
 row, the camera goes back to the previous App by itself. That only covers a fault early in
 start-up; anything later needs the ST-Link (see Recovery).
 
-**The web pages** (load them after the App; the 9003 SiteSentry tab needs the 9003 App):
+**The web pages** (load them after the App; the 9004 SiteSentry tab needs the 9004 App):
 
 1. Same page: **System Settings, Firmware Upgrade, Import Firmware**.
-2. Choose `ne301_Web_v1.5.0.9003_pkg.bin` (the dialog takes it as the web package) and confirm.
+2. Choose `ne301_Web_v1.5.0.9004_pkg.bin` (the dialog takes it as the web package) and confirm.
 3. Reload the page: the login page now shows the SiteSentry logo and "SiteSentry camera".
    CamThink's own web package (`ne301_Web_v1.5.0.8_pkg.bin`) puts the stock pages back the same way.
 
@@ -727,7 +930,7 @@ ingest log. Stop at the first failure.
 **B. Stock behaviour unchanged with nothing configured** (load the App and web package)
 
 2. The camera starts, the web page loads and you can sign in. Device Information shows
-   `4.3.1.9003` and "SiteSentry, firmware by CamThink".
+   `4.3.1.9004` and "SiteSentry, firmware by CamThink".
 3. Every stock setting is still there (Wi-Fi, Webhook, timer, AI, power mode).
 4. Take a photo from the web page: it reaches the portal, with `ai_result` filled in (stock
    sent null in instant mode), a long `image_id`, and a `health` block.
@@ -909,6 +1112,64 @@ ingest log. Stop at the first failure.
 72. Any change on the SiteSentry tab (label, size, power source) is followed by a check-in
     within 2 seconds, so the portal shows the new `sitesentry` and `health` values.
 
+**P. Alarm clips (9004)** (bench camera on mains with Power source Mains, Full speed, detect
+mode on, check-ins every 10 seconds; the portal must have the "Alarm clips" changes in
+`docs/PORTAL-CHANGES.md` for steps 76 on; until then do 73 to 75 and 84)
+
+73. Load 9004 (App and Web). With clips off, nothing changes: uploads carry no `clips_waiting`,
+    the log never says "following the live stream", and a walk-past burst arrives as on 9003.
+74. `set_power` `auto` (the bench camera then reads battery), then `set_clips` `enabled` true:
+    refused, "the camera is on battery power, clips need mains power". Set Power source back to
+    Mains, send `set_clips` again: acked. The SiteSentry tab shows Alarm clips on and, once the
+    site is armed, "Ready". The log shows how much memory the rolling buffer took and how full
+    the PSRAM pool is: note both.
+75. Armed, walk past. The first photo arrives as fast as on 9003 (compare the time from walking
+    in to the alert with step 31), and its upload lists the clip as `recording`. Within about
+    10 to 15 seconds a check-in lists it as `ready` with its `bytes` (expected 1 to 3 MB) and
+    `duration_ms` (about 10,000). The log line "SiteSentry clip ...: 300 frames, ... written to the
+    SD card in N ms": note N.
+76. The portal sends `clip_upload`: the log says "upload address received", then "uploaded", the
+    next check-in carries `clip_done` (its `sha256` matches the file in Storage, `bytes` matches
+    Storage's size), and once the portal confirms, "the portal has it, removed from the camera".
+77. **Play it on a phone**: open the event on Lucas's iPhone (Safari) and on an Android phone
+    (Chrome). The clip starts within a couple of seconds over 4G, plays to the end, can be
+    dragged back and forth, shows the photo label with the time ticking, starts about 2 seconds
+    before the moment of the first photo and lasts about 10 seconds. Check at night too.
+78. Detection keeps running: stay in view; the next burst comes after the cooldown as before
+    (step 32), with its own clip. `inference_time_ms` is close to 9003's. Open the camera's live
+    view while armed: it works, and so do clips.
+79. Network drop: unplug the network, walk past, wait 2 minutes, plug it back in. The photos
+    arrive first (as before), then the clip is listed `ready`, gets an address and uploads.
+80. Drop mid-upload: on 4G or a slow link, pull the network while the log shows the clip
+    uploading. "upload not answered", retried after 15 s, 30 s, 1 min ...; back on the network it
+    completes. Leave it off for over 2 hours: the address runs out, the clip is listed `ready`
+    again and the portal sends a new one.
+81. Restart mid-upload: power-cycle the camera while a clip uploads. After the start the log says
+    "1 kept on the SD card from before the restart"; the clip is listed `ready`, gets a new
+    address and uploads; the event ends up with one clip.
+82. Restart after the upload but before the portal confirmed: `clip_done` is sent again after
+    the start, and the portal still shows one clip.
+83. Walk past during a clip upload: the upload pauses (log), the burst's photos arrive as fast
+    as in step 75, then the upload carries on.
+84. **Storage full** without an SD card and with the network unplugged: four bursts (wait out
+    each cooldown). Only 3 clips stay on the flash; the fourth removes the oldest, and once the
+    network is back that one is reported in `clips_lost` ("removed to make room for a newer
+    clip"); the photos are all there. With the flash nearly full of photos, a clip reports "no
+    room for the clip on the camera's flash" and photos still upload.
+85. Take the SD card out while a clip waits: it is reported lost ("the clip file is missing (SD
+    card removed?)"). New clips go to the flash. Put the card back: new clips go to the card.
+86. A wrong certificate: have the portal (or a test reply) send a `clip_upload` URL on
+    `https://wrong.host.badssl.com/`: the upload is refused with the certificate log line and
+    retried; the real address then works. (Check the log line for Supabase's own certificate on
+    the first real upload: if it is ever refused, Storage moved to a root the camera does not
+    carry.)
+87. `set_clips` `pre_s` 0: while armed and waiting, the log says the stream is not followed; a
+    walk-past still makes a clip, starting up to a second after the first photo.
+88. 24 hours armed with clips on (the video pipeline runs all that time): no restarts, free
+    memory steady in the logs, the camera not hot to the touch; compare with step 37. Disarm:
+    within about 10 seconds "stopped following the live stream", then "rolling buffer given back".
+89. `set_clips` `enabled` false while a clip waits: no new clips, the waiting one still uploads.
+
 Not tested on the bench for now (not built): the SD archive and `upload_original`, battery
 check-ins on a timed wake, the NE303 PIR gate.
 
@@ -932,10 +1193,17 @@ check-ins on a timed wake, the NE303 PIR gate.
   command).
 - **Burst photos are not exactly 1 second apart** in instant upload mode (see patch 6).
 - **The live view is snapshots**, not video. Real video needs a media server (a later phase).
-- **The App is 3.99 MB** (9003: 3,992,876 bytes) of the 4,193,280 bytes it may use (the 4 MB
-  slot less a 1 KB header): 200,404 bytes (about 196 KB) left, so later patches must stay
+- **The App is 4.03 MB** (9004: 4,027,068 bytes) of the 4,193,280 bytes it may use (the 4 MB
+  slot less a 1 KB header): 166,212 bytes (about 162 KB) left, so later patches must stay
   small. The label's font bitmaps are 79 KB of that; dropping the 30 and 42 px sizes would give
   back about 41 KB (1080p and 1520p photos would then use scaled 20 or 27 px text).
+- **Alarm clips are mains only** (Lucas's brief); DESIGN.md's "Later phases" line says clips
+  work on battery, which would need the camera to keep the stream running on battery or record
+  from a wake: not built.
+- **Clips need the video pipeline running while armed** (for the 2 second lead-in), with
+  CamThink's AI node running on every frame as during a live view. `pre_s: 0` avoids it.
+- **A clip is not made by the camera's own encoder on the build computer**: the host checks use a
+  stream with the same settings from another encoder. Safari playback is a bench check.
 - **The photo label is drawn only on RGB565 frames** (every capture path and the live stream
   today). A build with
   CamThink's ISP tuning tool (ARGB8888 frames) logs "frame is not RGB565, not drawn".

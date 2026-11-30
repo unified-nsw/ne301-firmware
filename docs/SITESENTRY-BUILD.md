@@ -212,3 +212,35 @@ make -C Custom/Services/SiteSentry/test   # host-side unit tests (needs only gcc
 ```
 
 The host-side tests need no Docker image: any Linux or Mac with `gcc` and `make` runs them.
+
+## SiteSentry build: us-v4.3.1-4 (2026-11-30)
+
+Branch `sitesentry` at commit `353a782` (the release commit; the commits after it are
+documentation only), built the same way from a clean tree with `make clean` then
+`make pkg VERSION_BUILD=9004`, behind the build sandbox's proxy as described above. No warnings
+(the App is built with `-Werror`). Adds alarm clips (`set_clips`, `clip_upload`, `clip_done`,
+the Alarm clips switch on the SiteSentry tab) and the two Google Trust Services roots.
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9004_pkg.bin` (load this) | 4029120 | `3d3cbe497aad4b29739b1c46b39dd1b09b83bef38a0cf288718b2252962990fb` |
+| `ne301_Web_v1.5.0.9004_pkg.bin` (load this with the 9004 App) | 330080 | `b4dea24170af749343a6305caf57a164eefd183fd2c4faa5def60f0b91f8b5e4` |
+| `ne301_App.bin` | 4027068 | `d356a0984a903d2595bbfb284b68767e2ba641dfdab7c40efca04c691daca8db` |
+| `ne301_Web.bin` | 329056 | `af0e4d568e68c6be79e48b9b255ef9f26e8911fc68fc77fe24adea977321adfd` |
+
+The App grew by 34,192 bytes over 9003 (the clip rules about 10 KB, the MP4 muxer 5 KB, the
+camera side 13 KB, the two roots 3 KB, the rest small hooks). It may use 4,193,280 bytes, so
+166,212 bytes (about 162 KB) are left. New fixed buffers in PSRAM: about 61 KB; while clips are
+on and the site armed, the rolling buffer takes `max_mb` (4 MB) from the 24 MB PSRAM pool.
+`Script/verify_ota_package.py` passes on both packages (it prints the App as `4.3.1.44`, the low
+byte of 9004; the description carries the full `4.3.1.9004`).
+
+Host-side tests at the same commit (`make -C Custom/Services/SiteSentry/test`): 211 arming
+checks, 121 command checks, 1277 OSD and power checks, the label call-site check, 43 check-in
+checks, 297 clip checks (301 with the real stream), the real H.264 clip checks (four clips read by
+ffprobe and decoded by ffmpeg with no errors, one compared frame for frame with its source) and
+8 TLS checks (now six roots), all passing. The real H.264 checks need `ffmpeg` and `ffprobe` and
+are skipped without them. The four clips were also played to the end in Google Chrome (headless,
+plain `<video>` tag). Web app (`npx vitest run` in `Web/`): 65 pass, 1 fails (the same
+`h264Player.test.ts` failure as upstream). ESLint and `tsc -b` are clean on the SiteSentry web
+files. Commits made inside the image, with CamThink's commit hooks on.
