@@ -46,6 +46,9 @@ typedef enum {
     SS_CMD_UPLOAD_ORIGINAL,
     SS_CMD_SET_SCHEDULE,         /* patch 5 */
     SS_CMD_SET_DETECT,           /* patch 6 */
+    SS_CMD_REPORT_HEALTH,        /* Lucas 2026-11-30: send a check-in with fresh health now */
+    SS_CMD_SET_CHECKIN_INTERVAL, /* Lucas 2026-11-30: how often to check in */
+    SS_CMD_LIVE_SNAPSHOTS,       /* Lucas 2026-11-30: a frame every few seconds, mains only */
 } ss_cmd_type_t;
 
 /* ---------- patch 5: the site's arming schedule on the camera ---------- */
@@ -82,6 +85,36 @@ typedef struct {
     uint16_t cooldown_s;         /* quiet time after a burst */
 } ss_detect_cfg_t;
 
+/* ---------- check-ins and live snapshots (Lucas, 2026-11-30) ---------- */
+
+#define SS_CHECKIN_MAINS_DEFAULT_S    10
+#define SS_CHECKIN_MAINS_MIN_S        5
+#define SS_CHECKIN_MAINS_MAX_S        3600
+#define SS_CHECKIN_BATTERY_DEFAULT_S  1800
+#define SS_CHECKIN_BATTERY_MIN_S      300
+#define SS_CHECKIN_BATTERY_MAX_S      86400
+
+typedef struct {
+    bool enabled;                /* check-ins on even with no schedule and detect mode off */
+    uint16_t mains_s;            /* on mains power */
+    uint32_t battery_s;          /* on battery, while the camera is awake */
+} ss_checkin_cfg_t;
+
+#define SS_LIVE_INTERVAL_DEFAULT_S    2
+#define SS_LIVE_INTERVAL_MIN_S        1
+#define SS_LIVE_INTERVAL_MAX_S        10
+#define SS_LIVE_DURATION_DEFAULT_S    60
+#define SS_LIVE_DURATION_MAX_S        120
+
+typedef struct {
+    uint8_t interval_s;          /* time between frames */
+    uint8_t duration_s;          /* how long; 0 stops a live view that is running */
+} ss_live_cfg_t;
+
+void ss_checkin_defaults(ss_checkin_cfg_t *c);
+bool ss_parse_checkin(const cJSON *obj, ss_checkin_cfg_t *out, char *reason, size_t reason_len);
+bool ss_parse_live(const cJSON *obj, ss_live_cfg_t *out, char *reason, size_t reason_len);
+
 /** The default detect settings (off). */
 void ss_detect_defaults(ss_detect_cfg_t *d);
 
@@ -102,6 +135,8 @@ typedef struct {
         uint8_t confidence_pct;  /* 30 to 90 */
         ss_schedule_cmd_t schedule;
         ss_detect_cfg_t detect;
+        ss_checkin_cfg_t checkin;
+        ss_live_cfg_t live;
     } u;
 } ss_command_t;
 

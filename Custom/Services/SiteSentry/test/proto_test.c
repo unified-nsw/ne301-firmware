@@ -266,6 +266,34 @@ static void test_detect(void)
     EXPECT(!ss_is_target_label(NULL));
 }
 
+static void test_checkin_live(void)
+{
+    ss_command_t c[SS_REPLY_MAX_COMMANDS];
+    IT("report_health needs no fields");
+    EXPECT(parse("{\"commands\":[{\"id\":\"h\",\"type\":\"report_health\"}]}", c) == 1 && c[0].valid && c[0].type == SS_CMD_REPORT_HEALTH);
+
+    IT("set_checkin_interval: turns check-ins on, defaults 10 s on mains and 30 minutes on battery");
+    EXPECT(parse("{\"commands\":[{\"id\":\"i\",\"type\":\"set_checkin_interval\"}]}", c) == 1 && c[0].valid);
+    EXPECT(c[0].u.checkin.enabled && c[0].u.checkin.mains_s == 10 && c[0].u.checkin.battery_s == 1800);
+    EXPECT(parse("{\"commands\":[{\"id\":\"i\",\"type\":\"set_checkin_interval\",\"mains_s\":60,\"battery_s\":3600}]}", c) == 1 && c[0].valid);
+    EXPECT(c[0].u.checkin.enabled && c[0].u.checkin.mains_s == 60 && c[0].u.checkin.battery_s == 3600);
+    EXPECT(parse("{\"commands\":[{\"id\":\"i\",\"type\":\"set_checkin_interval\",\"enabled\":false}]}", c) == 1 && c[0].valid && !c[0].u.checkin.enabled);
+
+    IT("set_checkin_interval: refuses values outside 5 s to 1 hour (mains) and 5 minutes to a day (battery)");
+    EXPECT(parse("{\"commands\":[{\"id\":\"i\",\"type\":\"set_checkin_interval\",\"mains_s\":4}]}", c) == 1 && !c[0].valid && strcmp(c[0].reason, "mains_s must be 5 to 3600") == 0);
+    EXPECT(parse("{\"commands\":[{\"id\":\"i\",\"type\":\"set_checkin_interval\",\"mains_s\":3601}]}", c) == 1 && !c[0].valid);
+    EXPECT(parse("{\"commands\":[{\"id\":\"i\",\"type\":\"set_checkin_interval\",\"battery_s\":299}]}", c) == 1 && !c[0].valid && strcmp(c[0].reason, "battery_s must be 300 to 86400") == 0);
+    EXPECT(parse("{\"commands\":[{\"id\":\"i\",\"type\":\"set_checkin_interval\",\"mains_s\":10.5}]}", c) == 1 && !c[0].valid);
+
+    IT("live_snapshots: every 2 s for 60 s by default, 1 to 10 s apart, up to 120 s, 0 stops it");
+    EXPECT(parse("{\"commands\":[{\"id\":\"l\",\"type\":\"live_snapshots\"}]}", c) == 1 && c[0].valid && c[0].u.live.interval_s == 2 && c[0].u.live.duration_s == 60);
+    EXPECT(parse("{\"commands\":[{\"id\":\"l\",\"type\":\"live_snapshots\",\"interval_s\":1,\"duration_s\":120}]}", c) == 1 && c[0].valid && c[0].u.live.interval_s == 1 && c[0].u.live.duration_s == 120);
+    EXPECT(parse("{\"commands\":[{\"id\":\"l\",\"type\":\"live_snapshots\",\"duration_s\":0}]}", c) == 1 && c[0].valid && c[0].u.live.duration_s == 0);
+    EXPECT(parse("{\"commands\":[{\"id\":\"l\",\"type\":\"live_snapshots\",\"interval_s\":0}]}", c) == 1 && !c[0].valid && strcmp(c[0].reason, "interval_s must be 1 to 10") == 0);
+    EXPECT(parse("{\"commands\":[{\"id\":\"l\",\"type\":\"live_snapshots\",\"interval_s\":11}]}", c) == 1 && !c[0].valid);
+    EXPECT(parse("{\"commands\":[{\"id\":\"l\",\"type\":\"live_snapshots\",\"duration_s\":121}]}", c) == 1 && !c[0].valid && strcmp(c[0].reason, "duration_s must be 0 to 120") == 0);
+}
+
 int main(void)
 {
     printf("== Reply commands and acks (patch 2), schedule (patch 5), detect mode (patch 6) ==\n");
@@ -274,6 +302,7 @@ int main(void)
     test_ledger();
     test_schedule();
     test_detect();
+    test_checkin_live();
     if (failures) printf("%d of %d command checks FAILED\n", failures, checks);
     else printf("All %d command checks passed\n", checks);
     return failures ? 1 : 0;

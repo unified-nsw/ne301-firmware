@@ -68,6 +68,9 @@ static ss_cmd_type_t type_of(const char *t)
     if (strcmp(t, "upload_original") == 0) return SS_CMD_UPLOAD_ORIGINAL;
     if (strcmp(t, "set_schedule") == 0) return SS_CMD_SET_SCHEDULE;
     if (strcmp(t, "set_detect") == 0) return SS_CMD_SET_DETECT;
+    if (strcmp(t, "report_health") == 0) return SS_CMD_REPORT_HEALTH;
+    if (strcmp(t, "set_checkin_interval") == 0) return SS_CMD_SET_CHECKIN_INTERVAL;
+    if (strcmp(t, "live_snapshots") == 0) return SS_CMD_LIVE_SNAPSHOTS;
     return SS_CMD_UNKNOWN;
 }
 
@@ -118,6 +121,14 @@ bool ss_parse_command(const cJSON *obj, ss_command_t *c)
         break;
     case SS_CMD_SET_DETECT:
         if (!ss_parse_detect(obj, &c->u.detect, c->reason, sizeof(c->reason))) c->valid = false;
+        break;
+    case SS_CMD_REPORT_HEALTH:
+        break;
+    case SS_CMD_SET_CHECKIN_INTERVAL:
+        if (!ss_parse_checkin(obj, &c->u.checkin, c->reason, sizeof(c->reason))) c->valid = false;
+        break;
+    case SS_CMD_LIVE_SNAPSHOTS:
+        if (!ss_parse_live(obj, &c->u.live, c->reason, sizeof(c->reason))) c->valid = false;
         break;
     default:
         refuse(c, "unknown command");
@@ -457,4 +468,50 @@ bool ss_is_target_label(const char *label)
         if (strcmp(label, targets[i]) == 0) return true;
     }
     return false;
+}
+
+/* ---------- check-ins and live snapshots ---------- */
+
+void ss_checkin_defaults(ss_checkin_cfg_t *c)
+{
+    if (!c) return;
+    c->enabled = false;
+    c->mains_s = SS_CHECKIN_MAINS_DEFAULT_S;
+    c->battery_s = SS_CHECKIN_BATTERY_DEFAULT_S;
+}
+
+bool ss_parse_checkin(const cJSON *obj, ss_checkin_cfg_t *out, char *reason, size_t rlen)
+{
+    if (!out) return false;
+    ss_checkin_defaults(out);
+    if (!cJSON_IsObject(obj)) return fail_with(reason, rlen, "check-in settings are not an object");
+    const cJSON *en = cJSON_GetObjectItemCaseSensitive(obj, "enabled");
+    if (en && !cJSON_IsNull(en) && !cJSON_IsBool(en)) return fail_with(reason, rlen, "enabled must be true or false");
+    out->enabled = en ? !cJSON_IsFalse(en) : true;   /* sending the command turns check-ins on unless it says false */
+    long v = out->mains_s;
+    if (!opt_int(obj, "mains_s", SS_CHECKIN_MAINS_MIN_S, SS_CHECKIN_MAINS_MAX_S, &v))
+        return fail_with(reason, rlen, "mains_s must be 5 to 3600");
+    out->mains_s = (uint16_t)v;
+    v = (long)out->battery_s;
+    if (!opt_int(obj, "battery_s", SS_CHECKIN_BATTERY_MIN_S, SS_CHECKIN_BATTERY_MAX_S, &v))
+        return fail_with(reason, rlen, "battery_s must be 300 to 86400");
+    out->battery_s = (uint32_t)v;
+    return true;
+}
+
+bool ss_parse_live(const cJSON *obj, ss_live_cfg_t *out, char *reason, size_t rlen)
+{
+    if (!out) return false;
+    out->interval_s = SS_LIVE_INTERVAL_DEFAULT_S;
+    out->duration_s = SS_LIVE_DURATION_DEFAULT_S;
+    if (!cJSON_IsObject(obj)) return fail_with(reason, rlen, "live settings are not an object");
+    long v = out->interval_s;
+    if (!opt_int(obj, "interval_s", SS_LIVE_INTERVAL_MIN_S, SS_LIVE_INTERVAL_MAX_S, &v))
+        return fail_with(reason, rlen, "interval_s must be 1 to 10");
+    out->interval_s = (uint8_t)v;
+    v = out->duration_s;
+    if (!opt_int(obj, "duration_s", 0, SS_LIVE_DURATION_MAX_S, &v))
+        return fail_with(reason, rlen, "duration_s must be 0 to 120");
+    out->duration_s = (uint8_t)v;
+    return true;
 }

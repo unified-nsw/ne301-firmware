@@ -14,6 +14,7 @@
 #include "cJSON.h"
 #include "ss_proto.h"
 #include "nn.h"
+#include "mqtt_service.h"
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -46,15 +47,25 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
 typedef enum {
     SS_CAPTURE_UPLOAD = 0,   /* go on as stock firmware does */
     SS_CAPTURE_DROP,         /* do not keep or upload this capture */
+    SS_CAPTURE_DIRECT,       /* a live snapshot: send it straight away, do not store or retry it */
 } ss_capture_action_t;
 
 /**
  * Called by system_service for every capture, after the photo and AI result exist and before
  * anything is stored or uploaded. Only a capture made by the detect loop (trigger "detect")
  * can be dropped: one in which the AI saw no person or vehicle at or above the camera's
- * confidence threshold. Every other capture returns SS_CAPTURE_UPLOAD.
+ * confidence threshold. A live snapshot (trigger "live") returns SS_CAPTURE_DIRECT. Every
+ * other capture returns SS_CAPTURE_UPLOAD.
  */
 ss_capture_action_t ss_capture_gate(aicam_capture_trigger_t trigger, const nn_result_t *nn);
+
+/**
+ * Sends a live snapshot straight to the webhook and waits for the answer. It is not stored on
+ * the camera and not retried: a live frame that does not arrive is simply replaced by the next.
+ * jpeg is not taken over (the caller still frees it).
+ */
+aicam_result_t ss_push_direct(const uint8_t *jpeg, uint32_t size, const mqtt_image_metadata_t *meta,
+                              const mqtt_ai_result_t *ai);
 
 #ifdef __cplusplus
 }

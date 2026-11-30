@@ -671,6 +671,7 @@ static const char *trigger_type_str(aicam_capture_trigger_t t)
         case AICAM_CAPTURE_TRIGGER_SCHEDULE: return "schedule";
         case AICAM_CAPTURE_TRIGGER_DETECT:   return "detect";    /* SiteSentry fork */
         case AICAM_CAPTURE_TRIGGER_CHECKIN:  return "checkin";   /* SiteSentry fork */
+        case AICAM_CAPTURE_TRIGGER_LIVE:     return "live";      /* SiteSentry fork */
         default:                             return "unknown";
     }
 }

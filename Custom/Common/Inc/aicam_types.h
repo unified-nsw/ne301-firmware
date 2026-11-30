@@ -286,6 +286,7 @@ typedef enum {
     AICAM_CAPTURE_TRIGGER_SCHEDULE   = 7,  ///< Software scheduler
     AICAM_CAPTURE_TRIGGER_DETECT     = 8,  ///< SiteSentry fork: detect mode (AI saw a person or vehicle)
     AICAM_CAPTURE_TRIGGER_CHECKIN    = 9,  ///< SiteSentry fork: check-in, metadata only (no photo)
+    AICAM_CAPTURE_TRIGGER_LIVE       = 10, ///< SiteSentry fork: live snapshot (sent once, not stored)
     AICAM_CAPTURE_TRIGGER_MAX
 } aicam_capture_trigger_t;
 

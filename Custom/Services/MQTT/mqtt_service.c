@@ -3416,6 +3416,7 @@ static cJSON *create_metadata_json(const mqtt_image_metadata_t *metadata)
         case AICAM_CAPTURE_TRIGGER_SCHEDULE: trigger_str = "schedule"; break;
         case AICAM_CAPTURE_TRIGGER_DETECT:   trigger_str = "detect"; break;    /* SiteSentry fork */
         case AICAM_CAPTURE_TRIGGER_CHECKIN:  trigger_str = "checkin"; break;   /* SiteSentry fork */
+        case AICAM_CAPTURE_TRIGGER_LIVE:     trigger_str = "live"; break;      /* SiteSentry fork */
         default:                             trigger_str = "unknown";  break;
     }
     cJSON_AddStringToObject(meta, "trigger_type", trigger_str);

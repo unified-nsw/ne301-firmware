@@ -3826,7 +3826,8 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
      * vehicle, or that was taken while the site is disarmed. Every other capture (the daily
      * check photo, a button press, the web page, a portal "capture" command) goes on exactly
      * as in stock firmware. */
-    if (ss_capture_gate(trigger_type, (enable_ai && nn_result.is_valid) ? &nn_result : NULL) == SS_CAPTURE_DROP) {
+    ss_capture_action_t ss_action = ss_capture_gate(trigger_type, (enable_ai && nn_result.is_valid) ? &nn_result : NULL);
+    if (ss_action == SS_CAPTURE_DROP) {
         device_service_camera_free_jpeg_buffer(jpeg_buffer);
         jpeg_buffer = NULL;
         g_capture_in_progress = AICAM_FALSE;
@@ -3913,12 +3914,15 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
         }
 
         wakeup_source_type_t ws = system_service_get_wakeup_source_type();
-        aicam_result_t coord_ret = upload_coordinator_enqueue_capture(
-            jpeg_buffer, (uint32_t)jpeg_size,
-            inf_jpeg, inf_jpeg_size,
-            ai_json,
-            ai_result_ptr,
-            &metadata, trigger_type, ws);
+        /* SiteSentry fork: a live snapshot goes straight to the webhook (not stored, not retried) */
+        aicam_result_t coord_ret = (ss_action == SS_CAPTURE_DIRECT)
+            ? ss_push_direct(jpeg_buffer, (uint32_t)jpeg_size, &metadata, ai_result_ptr)
+            : upload_coordinator_enqueue_capture(
+                jpeg_buffer, (uint32_t)jpeg_size,
+                inf_jpeg, inf_jpeg_size,
+                ai_json,
+                ai_result_ptr,
+                &metadata, trigger_type, ws);
 
         /* Free inference JPEG (owned by quick_snapshot/jpegc - use camera free) */
         if (inf_jpeg) {
