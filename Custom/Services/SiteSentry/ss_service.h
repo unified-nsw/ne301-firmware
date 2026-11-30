@@ -98,7 +98,7 @@ cJSON *ss_settings_json(void);
  * settings from the portal are kept.
  */
 aicam_result_t ss_settings_set_osd(int enabled, int size, int live_view);
-/** Sets the power source override: auto, mains or battery. */
+/** Sets the power source override: auto, mains, battery or solar (9005). */
 aicam_result_t ss_settings_set_power(ss_power_override_t o);
 /**
  * Alarm clips on or off from the camera's web page (the duration, lead-in and size the portal

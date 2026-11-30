@@ -787,16 +787,20 @@ static void test_power(void)
     EXPECT(!ss_power_reports_battery(SS_POWER_MAINS, SS_POWER_OVERRIDE_BATTERY));   /* the hardware has no reading */
     EXPECT(ss_power_reports_battery(SS_POWER_BATTERY, SS_POWER_OVERRIDE_BATTERY));
 
-    IT("every gate, for every hardware reading and every override");
-    const ss_power_override_t ov[3] = { SS_POWER_OVERRIDE_AUTO, SS_POWER_OVERRIDE_MAINS, SS_POWER_OVERRIDE_BATTERY };
-    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) {
+    IT("every gate, for every hardware reading and every override (solar from 9005)");
+    const ss_power_override_t ov[4] = { SS_POWER_OVERRIDE_AUTO, SS_POWER_OVERRIDE_MAINS, SS_POWER_OVERRIDE_BATTERY,
+                                        SS_POWER_OVERRIDE_SOLAR };
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 4; j++) {
         ss_power_t e = ss_power_effective(hw[i], ov[j]);
+        bool solar = ov[j] == SS_POWER_OVERRIDE_SOLAR;
         bool mains = (ov[j] == SS_POWER_OVERRIDE_MAINS) || (ov[j] == SS_POWER_OVERRIDE_AUTO && hw[i] == SS_POWER_MAINS);
-        EXPECT(ss_power_allows_detect(e) == mains);
-        EXPECT(ss_power_allows_live(e) == mains);
-        EXPECT(ss_power_counts_starts(e) == mains);
-        EXPECT(ss_power_checkin_interval_s(e, 15, 900) == (mains ? 15u : 900u));
-        EXPECT(ss_power_reports_battery(hw[i], ov[j]) == (hw[i] == SS_POWER_BATTERY && ov[j] != SS_POWER_OVERRIDE_MAINS));
+        EXPECT((e == SS_POWER_SOLAR) == solar);
+        EXPECT(ss_power_allows_detect(e) == (mains || solar));
+        EXPECT(ss_power_allows_live(e) == (mains || solar));
+        EXPECT(ss_power_counts_starts(e) == (mains || solar));
+        EXPECT(ss_power_checkin_interval_s(e, 15, 900) == (mains ? 15u : 900u));   /* solar: the battery interval */
+        EXPECT(ss_power_reports_battery(hw[i], ov[j]) ==
+               (solar || (hw[i] == SS_POWER_BATTERY && ov[j] != SS_POWER_OVERRIDE_MAINS)));
     }
 
     IT("names");
@@ -814,10 +818,132 @@ static void test_power(void)
     EXPECT(c.type == SS_CMD_SET_POWER && c.valid && c.u.power == SS_POWER_OVERRIDE_MAINS);
     EXPECT(parse_osd("{\"id\":\"p-2\",\"type\":\"set_power\",\"power\":\"auto\"}", &c) == 1 && c.valid && c.u.power == SS_POWER_OVERRIDE_AUTO);
     EXPECT(parse_osd("{\"id\":\"p-3\",\"type\":\"set_power\",\"power\":\"battery\"}", &c) == 1 && c.valid && c.u.power == SS_POWER_OVERRIDE_BATTERY);
-    EXPECT(parse_osd("{\"id\":\"p-4\",\"type\":\"set_power\",\"power\":\"solar\"}", &c) == 1 && !c.valid);
-    EXPECT(strcmp(c.reason, "power must be auto, mains or battery") == 0);
+    EXPECT(parse_osd("{\"id\":\"p-4\",\"type\":\"set_power\",\"power\":\"solar\"}", &c) == 1 && c.valid &&
+           c.u.power == SS_POWER_OVERRIDE_SOLAR);   /* refused up to 9004, accepted from 9005 */
+    EXPECT(parse_osd("{\"id\":\"p-7\",\"type\":\"set_power\",\"power\":\"Solar\"}", &c) == 1 && !c.valid);
+    EXPECT(strcmp(c.reason, "power must be auto, mains, battery or solar") == 0);
+    EXPECT(parse_osd("{\"id\":\"p-8\",\"type\":\"set_power\",\"power\":\"wind\"}", &c) == 1 && !c.valid);
     EXPECT(parse_osd("{\"id\":\"p-5\",\"type\":\"set_power\"}", &c) == 1 && !c.valid);
     EXPECT(parse_osd("{\"id\":\"p-6\",\"type\":\"set_power\",\"power\":1}", &c) == 1 && !c.valid);
+}
+
+/* 9005: the solar setting (Lucas, 2026-11-30) */
+static void test_solar(void)
+{
+    IT("solar: names, and the hardware never gives solar on its own");
+    ss_power_override_t o = SS_POWER_OVERRIDE_AUTO;
+    EXPECT(ss_power_override_parse("solar", &o) && o == SS_POWER_OVERRIDE_SOLAR);
+    EXPECT(strcmp(ss_power_override_name(SS_POWER_OVERRIDE_SOLAR), "solar") == 0);
+    EXPECT(strcmp(ss_power_name(SS_POWER_SOLAR), "solar") == 0);
+    EXPECT(!ss_power_override_parse("SOLAR", &o) && !ss_power_override_parse("solar ", &o));
+    EXPECT(ss_power_effective(SS_POWER_SOLAR, SS_POWER_OVERRIDE_AUTO) == SS_POWER_UNKNOWN);
+    EXPECT(ss_power_effective(SS_POWER_SOLAR, SS_POWER_OVERRIDE_MAINS) == SS_POWER_MAINS);
+
+    IT("a solar camera by day (panel charging, hardware says mains) and at night (battery)");
+    const ss_power_t day_night[3] = { SS_POWER_MAINS, SS_POWER_BATTERY, SS_POWER_UNKNOWN };
+    for (int i = 0; i < 3; i++) {
+        ss_power_t e = ss_power_effective(day_night[i], SS_POWER_OVERRIDE_SOLAR);
+        EXPECT(e == SS_POWER_SOLAR);
+        EXPECT(strcmp(ss_power_name(e), "solar") == 0);               /* health.power_source */
+        EXPECT(ss_power_allows_detect(e));                            /* detect mode and clips: on at night */
+        EXPECT(ss_power_allows_live(e));
+        EXPECT(ss_power_counts_starts(e));
+        EXPECT(ss_power_checkin_interval_s(e, 10, 1800) == 1800);     /* the battery interval */
+        EXPECT(ss_power_checkin_interval_s(e, 10, 86400) == 86400);
+        EXPECT(ss_power_reports_battery(day_night[i], SS_POWER_OVERRIDE_SOLAR));
+    }
+    IT("the same camera on auto loses detect mode at night (the reason for solar)");
+    EXPECT(ss_power_allows_detect(ss_power_effective(SS_POWER_MAINS, SS_POWER_OVERRIDE_AUTO)));
+    EXPECT(!ss_power_allows_detect(ss_power_effective(SS_POWER_BATTERY, SS_POWER_OVERRIDE_AUTO)));
+
+    IT("the battery reading: believable levels only");
+    EXPECT(ss_power_battery_reading(0, 3600) == 0);
+    EXPECT(ss_power_battery_reading(55, 4920) == 55);
+    EXPECT(ss_power_battery_reading(100, 6000) == 100);
+    EXPECT(ss_power_battery_reading(255, 900) == -1);     /* the driver found no battery */
+    EXPECT(ss_power_battery_reading(101, 6000) == -1);
+    EXPECT(ss_power_battery_reading(0, 0) == -1);         /* before the driver's first measurement */
+    EXPECT(ss_power_battery_reading(50, 2999) == -1 && ss_power_battery_reading(50, 6501) == -1);
+    EXPECT(ss_power_battery_reading(50, 3000) == 50 && ss_power_battery_reading(50, 6500) == 50);
+
+    IT("low battery: clips pause below 30%, resume at 40%, unchanged in between");
+    EXPECT(SS_SOLAR_CLIPS_PAUSE_BELOW_PCT == 30 && SS_SOLAR_CLIPS_RESUME_AT_PCT == 40);
+    const ss_power_override_t S = SS_POWER_OVERRIDE_SOLAR;
+    EXPECT(!ss_power_clips_low_battery(false, S, 30));
+    EXPECT(ss_power_clips_low_battery(false, S, 29));
+    EXPECT(ss_power_clips_low_battery(false, S, 0));
+    EXPECT(ss_power_clips_low_battery(true, S, 30));
+    EXPECT(ss_power_clips_low_battery(true, S, 39));
+    EXPECT(!ss_power_clips_low_battery(true, S, 40));
+    EXPECT(!ss_power_clips_low_battery(true, S, 100));
+    EXPECT(!ss_power_clips_low_battery(false, S, 35));
+    for (int pct = 0; pct <= 100; pct++) {
+        bool from_running = ss_power_clips_low_battery(false, S, pct);
+        bool from_paused = ss_power_clips_low_battery(true, S, pct);
+        EXPECT(from_running == (pct < 30));
+        EXPECT(from_paused == (pct < 40));
+    }
+
+    IT("a night: the battery falls, clips pause once; the sun comes up, they resume once");
+    const int night[] = { 62, 51, 44, 38, 31, 30, 29, 27, 31, 29, 33, 36, 39, 39, 40, 46, 39, 31, 30 };
+    const bool want[] = { false, false, false, false, false, false, true, true, true, true, true, true, true, true,
+                          false, false, false, false, false };
+    bool paused = false;
+    int changes = 0;
+    for (size_t k = 0; k < sizeof(night) / sizeof(night[0]); k++) {
+        bool next = ss_power_clips_low_battery(paused, S, night[k]);
+        if (next != paused) changes++;
+        paused = next;
+        EXPECT(paused == want[k]);
+    }
+    EXPECT(changes == 2);   /* no flapping around either line */
+
+    IT("an unreadable battery never pauses clips, and lifts a pause");
+    EXPECT(!ss_power_clips_low_battery(false, S, -1));
+    EXPECT(!ss_power_clips_low_battery(true, S, -1));
+    EXPECT(!ss_power_clips_low_battery(true, S, ss_power_battery_reading(255, 0)));
+
+    IT("only solar has the low battery pause");
+    const ss_power_override_t others[3] = { SS_POWER_OVERRIDE_AUTO, SS_POWER_OVERRIDE_MAINS, SS_POWER_OVERRIDE_BATTERY };
+    for (int j = 0; j < 3; j++) {
+        EXPECT(!ss_power_clips_low_battery(false, others[j], 5));
+        EXPECT(!ss_power_clips_low_battery(true, others[j], 5));   /* leaving solar lifts a pause */
+    }
+
+    IT("clips_state for the portal");
+    EXPECT(strcmp(ss_power_clips_state(false, SS_POWER_SOLAR, false), "off") == 0);
+    EXPECT(strcmp(ss_power_clips_state(false, SS_POWER_SOLAR, true), "off") == 0);
+    EXPECT(strcmp(ss_power_clips_state(true, SS_POWER_SOLAR, false), "on") == 0);
+    EXPECT(strcmp(ss_power_clips_state(true, SS_POWER_SOLAR, true), "paused_low_battery") == 0);
+    EXPECT(strcmp(ss_power_clips_state(true, SS_POWER_MAINS, false), "on") == 0);
+    EXPECT(strcmp(ss_power_clips_state(true, SS_POWER_BATTERY, false), "paused_on_battery") == 0);
+    EXPECT(strcmp(ss_power_clips_state(true, SS_POWER_UNKNOWN, false), "paused_on_battery") == 0);
+    EXPECT(strcmp(ss_power_clips_state(true, SS_POWER_BATTERY, true), "paused_on_battery") == 0);
+
+    IT("kept like the other values: the state file's \"power\" object reads back");
+    const char *saved[5] = { "{\"power\":\"solar\"}", "{\"power\":\"mains\"}", "{\"power\":\"battery\"}",
+                             "{\"power\":\"auto\"}", "{\"power\":\"sun\"}" };
+    const ss_power_override_t back[5] = { SS_POWER_OVERRIDE_SOLAR, SS_POWER_OVERRIDE_MAINS, SS_POWER_OVERRIDE_BATTERY,
+                                          SS_POWER_OVERRIDE_AUTO, SS_POWER_OVERRIDE_AUTO };
+    for (int k = 0; k < 5; k++) {
+        cJSON *j = cJSON_Parse(saved[k]);
+        char why[SS_REASON_LEN];
+        ss_power_override_t r = SS_POWER_OVERRIDE_MAINS;
+        bool ok = ss_parse_power(j, &r, why, sizeof(why));
+        EXPECT(ok == (k < 4));
+        EXPECT(r == back[k]);   /* an unknown value falls back to auto, as before */
+        /* written as set_power_locked writes it, read back the same */
+        cJSON *w = cJSON_CreateObject();
+        cJSON_AddStringToObject(w, "power", ss_power_override_name(r));
+        ss_power_override_t r2 = SS_POWER_OVERRIDE_MAINS;
+        EXPECT(ss_parse_power(w, &r2, why, sizeof(why)) && r2 == r);
+        cJSON_Delete(w);
+        cJSON_Delete(j);
+    }
+    IT("the enum values saved before 9005 are unchanged");
+    EXPECT(SS_POWER_OVERRIDE_AUTO == 0 && SS_POWER_OVERRIDE_MAINS == 1 && SS_POWER_OVERRIDE_BATTERY == 2 &&
+           SS_POWER_OVERRIDE_SOLAR == 3);
+    EXPECT(SS_POWER_UNKNOWN == 0 && SS_POWER_BATTERY == 1 && SS_POWER_MAINS == 2 && SS_POWER_SOLAR == 3);
 }
 
 int main(void)
@@ -833,6 +959,7 @@ int main(void)
     test_ai_pipe();
     test_set_osd();
     test_power();
+    test_solar();
     test_cost();
     if (failures) printf("%d of %d OSD and power checks FAILED\n", failures, checks);
     else printf("All %d OSD and power checks passed\n", checks);

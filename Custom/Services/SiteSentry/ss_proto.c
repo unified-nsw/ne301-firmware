@@ -593,7 +593,7 @@ bool ss_parse_power(const cJSON *obj, ss_power_override_t *out, char *reason, si
     const cJSON *p = cJSON_IsObject(obj) ? cJSON_GetObjectItemCaseSensitive(obj, "power") : NULL;
     if (!cJSON_IsString(p) || !ss_power_override_parse(p->valuestring, out)) {
         *out = SS_POWER_OVERRIDE_AUTO;
-        return fail_with(reason, rlen, "power must be auto, mains or battery");
+        return fail_with(reason, rlen, "power must be auto, mains, battery or solar");
     }
     return true;
 }

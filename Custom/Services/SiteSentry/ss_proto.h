@@ -50,9 +50,9 @@ typedef enum {
     SS_CMD_SET_DETECT,           /* patch 6 */
     SS_CMD_REPORT_HEALTH,        /* Lucas 2026-11-30: send a check-in with fresh health now */
     SS_CMD_SET_CHECKIN_INTERVAL, /* Lucas 2026-11-30: how often to check in */
-    SS_CMD_LIVE_SNAPSHOTS,       /* Lucas 2026-11-30: a frame every few seconds, mains only */
+    SS_CMD_LIVE_SNAPSHOTS,       /* Lucas 2026-11-30: a frame every few seconds, mains or solar */
     SS_CMD_SET_OSD,              /* Lucas 2026-11-30: the bar the camera burns into every photo */
-    SS_CMD_SET_POWER,            /* Lucas 2026-11-30: power source override (auto, mains, battery) */
+    SS_CMD_SET_POWER,            /* Lucas 2026-11-30: power source override (auto, mains, battery; solar 9005) */
     SS_CMD_SET_CLIPS,            /* Lucas 2026-11-30: a short video clip with each detect burst */
 } ss_cmd_type_t;
 
@@ -135,7 +135,7 @@ bool ss_parse_osd(const cJSON *obj, ss_osd_cfg_t *out, char *reason, size_t reas
  */
 void ss_osd_keep_unsent(const cJSON *obj, const ss_osd_cfg_t *prev, ss_osd_cfg_t *cfg);
 
-/** Reads a set_power payload: "power": "auto", "mains" or "battery" (required). */
+/** Reads a set_power payload: "power": "auto", "mains", "battery" or "solar" (9005) (required). */
 bool ss_parse_power(const cJSON *obj, ss_power_override_t *out, char *reason, size_t reason_len);
 
 void ss_checkin_defaults(ss_checkin_cfg_t *c);

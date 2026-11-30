@@ -121,6 +121,9 @@ typedef struct {
     ss_clips_cfg_t clips;
     cJSON *clips_json;
     volatile aicam_bool_t burst_active;  /* a detect burst's photos are being taken and uploaded */
+    /* solar (9005): clips pause while the battery is low (ss_power_clips_low_battery) */
+    volatile aicam_bool_t clips_low_battery;
+    volatile int battery_pct;            /* last solar reading, -1 when not read or unreadable */
 } ss_ctx_t;
 
 static ss_ctx_t g_ss;
@@ -512,7 +515,9 @@ static void do_set_clips(const ss_command_t *c)
 {
     if (c->u.clips.enabled && !ss_power_allows_detect(ss_health_power_source())) {
         /* DECISION (Lucas, 2026-11-30): clips are for mains cameras for now. A clip keeps the
-         * video stream running while the site is armed; on battery that would flatten it. */
+         * video stream running while the site is armed; on battery that would flatten it.
+         * 9005: and for solar cameras (Lucas: the lead-in "is fine for solar / mains powered
+         * devices"), with clips paused while the battery is low. */
         record(c->id, AICAM_FALSE, "the camera is on battery power, clips need mains power");
         return;
     }
@@ -619,11 +624,36 @@ typedef struct {
     aicam_bool_t warned_power;
 } loop_t;
 
+/* solar (9005): the low battery pause of alarm clips, looked at with the power source */
+static void clips_battery_step(void)
+{
+    ss_power_override_t o = ss_health_power_override();
+    int pct = (o == SS_POWER_OVERRIDE_SOLAR) ? ss_health_battery_pct() : -1;
+    aicam_bool_t was = g_ss.clips_low_battery;
+    aicam_bool_t paused = ss_power_clips_low_battery(was ? true : false, o, pct) ? AICAM_TRUE : AICAM_FALSE;
+    g_ss.battery_pct = pct;
+    if (paused == was) return;
+    g_ss.clips_low_battery = paused;
+    if (paused) {
+        LOG_SVC_WARN("SiteSentry: solar battery at %d%%, alarm clips paused until it is back to %d%% "
+                     "(detect mode carries on)", pct, SS_SOLAR_CLIPS_RESUME_AT_PCT);
+    } else if (pct >= 0) {
+        LOG_SVC_INFO("SiteSentry: solar battery at %d%%, alarm clips running again", pct);
+    } else {
+        LOG_SVC_INFO("SiteSentry: alarm clips running again (%s)", o == SS_POWER_OVERRIDE_SOLAR ?
+                     "the battery cannot be read" : "power source is not solar");
+    }
+    /* DECISION: tell the portal at once (solar checks in only every battery_s otherwise); the
+     * 30 / 40 gap means this happens a few times a day at most */
+    if (g_ss.clips.enabled) g_ss.checkin_now = AICAM_TRUE;
+}
+
 static ss_power_t power_now(uint64_t now)
 {
     if (g_ss.power_read_at == 0 || now - g_ss.power_read_at >= SS_POWER_REFRESH_MS) {
         g_ss.power = ss_health_power_source();
         g_ss.power_read_at = now ? now : 1;
+        clips_battery_step();
     }
     return g_ss.power;
 }
@@ -642,7 +672,7 @@ static void detect_step(loop_t *L, uint64_t now, const ss_detect_cfg_t *d, int a
     if (!d->enabled || g_ss.guard_tripped || !stays_awake()) return;
     if (!ss_power_allows_detect(power_now(now))) {
         /* DECISION: detect mode runs the camera and its AI all the time, so only on mains power
-         * (as the hardware reports it, or as set_power says).
+         * (as the hardware reports it, or as set_power says), or solar (set_power, 9005).
          * On battery (or a power cut) the camera goes back to its normal triggers. */
         if (!L->warned_power) {
             LOG_SVC_INFO("SiteSentry: detect mode paused, camera is not on mains power");
@@ -857,9 +887,10 @@ static void ss_task(void *arg)
         }
         /* DECISION: while someone watches live snapshots, the detect loop waits */
         aicam_bool_t live = live_step(&L, now);
-        /* alarm clips: the rolling buffer is kept exactly while detect mode is looking */
+        /* alarm clips: the rolling buffer is kept exactly while detect mode is looking, and not
+         * while a solar camera's battery is low (9005; detect mode itself carries on) */
         ss_clip_set_standby(clips && !live && d.enabled && !g_ss.guard_tripped && stays_awake() &&
-                            ss_power_allows_detect(power_now(now)) &&
+                            ss_power_allows_detect(power_now(now)) && !g_ss.clips_low_battery &&
                             (g_ss.armed_cache != 0 || d.record_while_disarmed));
         if (!live) detect_step(&L, now, &d, g_ss.armed_cache);
         checkin_step(&L, rtc_get_uptime_ms(), checkins, &ck);
@@ -882,8 +913,9 @@ ss_capture_action_t ss_capture_gate(aicam_capture_trigger_t trigger, const nn_re
         if (det->conf >= threshold && ss_is_target_label(det->class_name)) {
             g_ss.gate_hit = AICAM_TRUE;
             g_ss.burst_active = AICAM_TRUE;
-            /* alarm clips: start recording now; the photos are not held up by it */
-            if (g_ss.clips.enabled) (void)ss_clip_trigger();
+            /* alarm clips: start recording now; the photos are not held up by it. Not while a
+             * solar camera's battery is low (9005): the burst's photos still go */
+            if (g_ss.clips.enabled && !g_ss.clips_low_battery) (void)ss_clip_trigger();
             return SS_CAPTURE_UPLOAD;
         }
     }
@@ -926,6 +958,7 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
     if (!root) return;
     /* alarm clips: clips_waiting, clip_done, clips_lost (their own lock) */
     ss_clip_build_upload(root, sent ? &sent->clips : NULL);
+    ss_power_t power = ss_health_power_source();   /* for clips_state; asks the hardware, so not under the lock */
     if (!lock()) return;
     state_load_locked();
     ss_ledger_add_to_upload(&g_ss.ledger, root, sent);
@@ -946,6 +979,9 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
             cJSON_AddStringToObject(st, "osd_size", ss_osd_size_name(g_ss.osd.size));
             cJSON_AddBoolToObject(st, "osd_live_view", g_ss.osd.enabled && g_ss.osd.live_view);
             cJSON_AddBoolToObject(st, "clips", g_ss.clips.enabled);
+            /* 9005: "off", "on", "paused_on_battery" or "paused_low_battery" (solar) */
+            cJSON_AddStringToObject(st, "clips_state", ss_power_clips_state(g_ss.clips.enabled, power,
+                                    g_ss.clips_low_battery));
             cJSON_AddItemToObject(root, "sitesentry", st);
         }
     }
@@ -1069,6 +1105,7 @@ aicam_result_t ss_service_init(void *config)
     (void)config;
     memset(&g_ss, 0, sizeof(g_ss));
     g_ss.armed_cache = -1;
+    g_ss.battery_pct = -1;
     g_ss.schedule_state = "none";
     ss_detect_defaults(&g_ss.detect);
     ss_checkin_defaults(&g_ss.checkin);
@@ -1209,9 +1246,12 @@ cJSON *ss_settings_json(void)
     cJSON *cl = cJSON_AddObjectToObject(root, "clips");
     if (cl) {
         ss_clip_status_json(cl);
-        /* clips need mains power (the effective source, after the override) */
+        /* clips need mains or solar power (the effective source, after the override) */
         cJSON_AddBoolToObject(cl, "mains", ss_power_allows_detect(ss_power_effective(ss_health_power_detected(), power)));
         cJSON_AddBoolToObject(cl, "detect", detect_on);
+        /* 9005: solar, paused while the battery is low */
+        cJSON_AddBoolToObject(cl, "low_battery", g_ss.clips_low_battery);
+        if (power == SS_POWER_OVERRIDE_SOLAR && g_ss.battery_pct >= 0) cJSON_AddNumberToObject(cl, "battery_pct", g_ss.battery_pct);
     }
     cJSON *p = cJSON_AddObjectToObject(root, "power");
     if (p) {

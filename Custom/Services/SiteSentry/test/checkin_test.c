@@ -260,7 +260,41 @@ static void test_gates_and_backoff(void)
     in.power = SS_POWER_MAINS;
     ss_checkin_due(&c.st, &in, c.now, &iv);
     EXPECT(iv == 10);
+    in.power = SS_POWER_SOLAR;   /* 9005: solar checks in at the battery interval */
+    ss_checkin_due(&c.st, &in, c.now, &iv);
+    EXPECT(iv == 1800);
     EXPECT(!ss_checkin_due(NULL, &in, c.now, NULL) && !ss_checkin_due(&c.st, NULL, c.now, NULL));
+}
+
+/* 9005: a solar camera (set_power solar) with detect mode on, day and night */
+static void test_solar(void)
+{
+    cam_t c;
+    cam_init(&c);
+    c.detect = true;
+    c.in.power = SS_POWER_SOLAR;           /* as ss_health_power_source() gives it, day or night */
+    IT("solar: one check-in after the start, then every 30 minutes, not every 10 seconds");
+    run(&c, 60000);
+    EXPECT(c.sent == 1);
+    uint64_t t0 = c.sent_at[0];
+    run(&c, (t0 + 1800000) - c.now - 1000);
+    EXPECT(c.sent == 1);
+    run(&c, 2000);
+    EXPECT(c.sent == 2);
+    IT("solar: a clips pause (or resume) asks for a check-in, which goes at once");
+    run(&c, 60000);
+    EXPECT(c.sent == 2);
+    c.in.asked = true;
+    run(&c, 400);
+    EXPECT(c.sent == 3);
+    run(&c, 600000);
+    EXPECT(c.sent == 3);
+    IT("solar to mains: 10 second check-ins start within one interval");
+    c.in.power = SS_POWER_MAINS;
+    run(&c, 10400);
+    EXPECT(c.sent == 4);
+    run(&c, 10000);
+    EXPECT(c.sent == 5);
 }
 
 int main(void)
@@ -270,6 +304,7 @@ int main(void)
     test_interval_change();
     test_detect_and_disarmed();
     test_gates_and_backoff();
+    test_solar();
     if (failures) printf("%d of %d check-in checks FAILED\n", failures, checks);
     else printf("All %d check-in checks passed\n", checks);
     return failures ? 1 : 0;

@@ -70,6 +70,27 @@ ss_power_t ss_health_power_detected(void)
     return p;
 }
 
+/* The battery straight from the battery driver (its task measures every 15 s, USB power in or
+ * not). CamThink's cached device info says 0% while USB power is in, so on solar, where the panel
+ * charging reads as USB power, that cannot be used. */
+static int read_battery(uint32_t *mv_out)
+{
+    if (mv_out) *mv_out = 0;
+    device_t *bat = device_find_pattern(BATTERY_DEVICE_NAME, DEV_TYPE_MISC);
+    uint8_t rate = 255;
+    uint32_t mv = 0;
+    if (!bat || device_ioctl(bat, MISC_CMD_ADC_GET_PERCENT, &rate, 0) != 0 ||
+        device_ioctl(bat, MISC_CMD_ADC_GET_VOLTAGE, (uint8_t *)&mv, 0) != 0) return -1;
+    int pct = ss_power_battery_reading(rate, mv);
+    if (pct >= 0 && mv_out) *mv_out = mv;
+    return pct;
+}
+
+int ss_health_battery_pct(void)
+{
+    return read_battery(NULL);
+}
+
 static void add_power(cJSON *h)
 {
     ss_service_load_state();
@@ -91,7 +112,16 @@ static void add_power(cJSON *h)
     if (eff) cJSON_AddStringToObject(h, "power_source", eff);
     if (ss_power_name(detected)) cJSON_AddStringToObject(h, "power_detected", ss_power_name(detected));
     cJSON_AddStringToObject(h, "power_override", ss_power_override_name(o));
-    if (have && ss_power_reports_battery(detected, o)) {
+    if (o == SS_POWER_OVERRIDE_SOLAR) {
+        /* 9005: the battery level and voltage whether the panel is charging or not; left out
+         * when the battery cannot be read */
+        uint32_t mv = 0;
+        int pct = read_battery(&mv);
+        if (pct >= 0) {
+            cJSON_AddNumberToObject(h, "battery_pct", pct);
+            cJSON_AddNumberToObject(h, "battery_mv", mv);
+        }
+    } else if (have && ss_power_reports_battery(detected, o)) {
         if (info->battery_percent >= 0.0f && info->battery_percent <= 100.0f) {
             cJSON_AddNumberToObject(h, "battery_pct", (int)(info->battery_percent + 0.5f));
         }

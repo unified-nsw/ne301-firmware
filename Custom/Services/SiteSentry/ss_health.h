@@ -29,6 +29,12 @@ ss_power_t ss_health_power_source(void);
 /** The power source as the hardware reports it now (ignores the override). */
 ss_power_t ss_health_power_detected(void);
 
+/**
+ * The battery level 0 to 100 from the battery driver (read even while USB or solar power is in),
+ * or -1 when it cannot be read. Used for solar's low battery protection of alarm clips (9005).
+ */
+int ss_health_battery_pct(void);
+
 /** Sets the override (called by the SiteSentry service when it loads or changes it). */
 void ss_health_set_power_override(ss_power_override_t o);
 ss_power_override_t ss_health_power_override(void);
