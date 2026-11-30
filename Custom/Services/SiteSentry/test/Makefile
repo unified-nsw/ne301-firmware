@@ -1,0 +1,49 @@
+# SiteSentry fork: host-side unit tests. Needs only gcc, make and openssl; no camera, no Docker.
+#   make -C Custom/Services/SiteSentry/test        build and run every test
+# Pure files under test are compiled exactly as they are for the camera, with the host gcc.
+
+ROOT      := ../../../..
+SS        := ..
+MBED      := $(ROOT)/Custom/Common/Lib/MbedTLS
+CJSON_DIR := $(ROOT)/Custom/Common/Lib/cJSON
+B         := build
+CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
+PORT      := 48443
+
+.PHONY: all test clean tls
+all: test
+test: tls
+
+$(B):
+	@mkdir -p $(B)
+
+# ---------- patch 3: TLS host name check ----------
+MBED_SRCS := $(wildcard $(MBED)/library/*.c)
+MBED_OBJS := $(patsubst $(MBED)/library/%.c,$(B)/mbedtls/%.o,$(MBED_SRCS))
+
+$(B)/mbedtls/%.o: $(MBED)/library/%.c | $(B)
+	@mkdir -p $(B)/mbedtls
+	@$(CC) -std=gnu11 -O1 -w -I$(MBED)/include -I$(MBED)/library -c $< -o $@
+
+$(B)/gen_ca.h: $(ROOT)/Custom/Services/Webhook/webhook_service.c | $(B)
+	@sed -n '/^#define WEBHOOK_CA_ISRG_X1/,/^#define WEBHOOK_CA_CERT_MAX_SIZE/p' $< | grep -v WEBHOOK_CA_CERT_MAX_SIZE > $@
+
+$(B)/tls_test: tls_test.c $(B)/gen_ca.h $(MBED_OBJS)
+	@$(CC) $(CFLAGS) -I$(MBED)/include -I$(B) tls_test.c $(MBED_OBJS) -o $@
+
+$(B)/certs/ok: | $(B)
+	@mkdir -p $(B)/certs && cd $(B)/certs && \
+	openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 30 -subj "/CN=SiteSentry test CA" 2>/dev/null && \
+	openssl req -x509 -newkey rsa:2048 -nodes -keyout other.key -out other.pem -days 30 -subj "/CN=Other CA" 2>/dev/null && \
+	openssl req -newkey rsa:2048 -nodes -keyout srv.key -out srv.csr -subj "/CN=good.test" 2>/dev/null && \
+	printf "subjectAltName=DNS:good.test\n" > ext.cnf && \
+	openssl x509 -req -in srv.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out srv.pem -days 30 -extfile ext.cnf 2>/dev/null && \
+	touch ok
+
+tls: $(B)/tls_test $(B)/certs/ok
+	@echo "== TLS host name check (patch 3) =="
+	@openssl s_server -accept $(PORT) -cert $(B)/certs/srv.pem -key $(B)/certs/srv.key -quiet -naccept 5 >/dev/null 2>&1 & \
+	  sleep 1; $(B)/tls_test $(B)/certs/ca.pem $(B)/certs/other.pem $(PORT); r=$$?; kill %1 2>/dev/null; exit $$r
+
+clean:
+	rm -rf $(B)

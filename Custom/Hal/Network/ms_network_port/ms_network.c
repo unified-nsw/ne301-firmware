@@ -464,6 +464,12 @@ int ms_network_connect(ms_network_handle_t network, const char *host, uint16_t p
         while ((ret = mbedtls_ssl_handshake(&network->ssl)) != 0) {
             if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
                 LOG_DRV_ERROR("TLS handshake failed(ret = %d).", ret);
+                /* SiteSentry fork: say why when the server's certificate was refused
+                 * (0x04 = wrong host name, 0x08 = not from a trusted root) */
+                if (ret == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
+                    LOG_DRV_ERROR("TLS server certificate refused for %s (verify flags 0x%x).",
+                                  host, (unsigned int)mbedtls_ssl_get_verify_result(&network->ssl));
+                }
                 ret = NET_ERR_TLS_HANDSHAKE;
                 goto ms_network_connect_end;
             }

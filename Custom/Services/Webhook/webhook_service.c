@@ -39,7 +39,17 @@
 #define WEBHOOK_TIMEOUT_MS      15000
 #define WEBHOOK_BOUNDARY        "----NE301WebhookBoundary"
 
-/* ISRG Root X1 (Let's Encrypt) — https://letsencrypt.org/certs/isrgrootx1.pem */
+/* SiteSentry fork, patch 3: 1 = refuse a server whose certificate is not trusted or not issued
+ * for the webhook URL's host. */
+#ifndef SITESENTRY_WEBHOOK_VERIFY_TLS
+#define SITESENTRY_WEBHOOK_VERIFY_TLS 1
+#endif
+
+/* ISRG Root X1 (Let's Encrypt) - https://letsencrypt.org/certs/isrgrootx1.pem
+ * SiteSentry fork: replaced with the real certificate (SHA-256 fingerprint
+ * 96:BC:EC:06:26:49:76:F3:74:60:77:9A:CF:28:C5:A7:CF:E8:A3:C0:AA:E1:1A:8F:FC:EE:05:C0:BD:DF:08:C6).
+ * The stock copy had two wrong characters in its key, which went unnoticed because stock
+ * firmware never enforced the certificate check (VERIFY_OPTIONAL). */
 #define WEBHOOK_CA_ISRG_X1 \
 "-----BEGIN CERTIFICATE-----\n" \
 "MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw\n" \
@@ -64,13 +74,32 @@
 "ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ\n" \
 "3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK\n" \
 "NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5\n" \
-"ORAzI4JMPJQFslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur\n" \
+"ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur\n" \
 "TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC\n" \
 "jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc\n" \
 "oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq\n" \
-"4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Zi4rF2LN9d11TPA\n" \
+"4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA\n" \
 "mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d\n" \
 "emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=\n" \
+"-----END CERTIFICATE-----\n"
+
+/* SiteSentry fork: ISRG Root X2 (Let's Encrypt ECDSA root) - https://letsencrypt.org/certs/isrg-root-x2.pem
+ * SHA-256 fingerprint 69:72:9B:8E:15:A8:6E:FC:17:7A:57:AF:B7:17:1D:FC:64:AD:D2:8C:2F:CA:8C:F1:50:7E:34:45:3C:CB:14:70.
+ * Added so a site with a Let's Encrypt ECDSA certificate still verifies now that the check is enforced. */
+#define WEBHOOK_CA_ISRG_X2 \
+"-----BEGIN CERTIFICATE-----\n" \
+"MIICGzCCAaGgAwIBAgIQQdKd0XLq7qeAwSxs6S+HUjAKBggqhkjOPQQDAzBPMQsw\n" \
+"CQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2gg\n" \
+"R3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMjAeFw0yMDA5MDQwMDAwMDBaFw00\n" \
+"MDA5MTcxNjAwMDBaME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBT\n" \
+"ZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UEAxMMSVNSRyBSb290IFgyMHYw\n" \
+"EAYHKoZIzj0CAQYFK4EEACIDYgAEzZvVn4CDCuwJSvMWSj5cz3es3mcFDR0HttwW\n" \
+"+1qLFNvicWDEukWVEYmO6gbf9yoWHKS5xcUy4APgHoIYOIvXRdgKam7mAHf7AlF9\n" \
+"ItgKbppbd9/w+kHsOdx1ymgHDB/qo0IwQDAOBgNVHQ8BAf8EBAMCAQYwDwYDVR0T\n" \
+"AQH/BAUwAwEB/zAdBgNVHQ4EFgQUfEKWrt5LSDv6kviejM9ti6lyN5UwCgYIKoZI\n" \
+"zj0EAwMDaAAwZQIwe3lORlCEwkSHRhtFcP9Ymd70/aTSVaYgLXTWNLxBo1BfASdW\n" \
+"tL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1\n" \
+"/q4AaOeMSQ+2b1tbFfLn\n" \
 "-----END CERTIFICATE-----\n"
 
 /* GlobalSign Root CA - R3 */
@@ -122,9 +151,10 @@
 "MrY=\n" \
 "-----END CERTIFICATE-----\n"
 
-/* CA bundle: Let's Encrypt + GlobalSign R3 + DigiCert G2 (mbedTLS parses multiple PEMs) */
+/* CA bundle: Let's Encrypt X1 and X2 + GlobalSign R3 + DigiCert G2 (mbedTLS parses multiple PEMs) */
 #define WEBHOOK_CA_BUNDLE \
     WEBHOOK_CA_ISRG_X1 \
+    WEBHOOK_CA_ISRG_X2 \
     WEBHOOK_CA_GLOBALSIGN_R3 \
     WEBHOOK_CA_DIGICERT_G2
 
@@ -135,7 +165,15 @@ static aicam_result_t webhook_build_tls_config(network_tls_config_t *tls_config,
     if (!tls_config || !custom_ca) return AICAM_ERROR_INVALID_PARAM;
 
     memset(tls_config, 0, sizeof(*tls_config));
-    tls_config->is_verify_hostname = 0;
+    /* SiteSentry fork, patch 3: verify the server. is_verify_hostname = 1 makes ms_network use
+     * MBEDTLS_SSL_VERIFY_REQUIRED: the certificate chain must lead to a trusted root AND the
+     * certificate must be issued for the host in the webhook URL (ms_network_connect already
+     * passes that host to mbedtls_ssl_set_hostname). Stock used 0, which is VERIFY_OPTIONAL:
+     * mbedTLS checked nothing that could stop the upload, so any certificate was accepted.
+     * DECISION: no automatic fall-back to the old behaviour when the check fails, because an
+     * attacker could cause that failure on purpose. A build without the check can be made with
+     * -DSITESENTRY_WEBHOOK_VERIFY_TLS=0 if the bench shows a problem. */
+    tls_config->is_verify_hostname = SITESENTRY_WEBHOOK_VERIFY_TLS ? 1 : 0;
     *custom_ca = NULL;
 
     size_t cert_len = 0;
