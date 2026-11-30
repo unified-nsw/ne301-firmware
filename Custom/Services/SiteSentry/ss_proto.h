@@ -6,7 +6,8 @@
  * build computer (Custom/Services/SiteSentry/test/proto_test.c).
  *
  * The portal answers each upload with   { "ok": true, "commands": [ { "id", "type", ... } ] }
- * (src/gateway/ne301/reply.ts in the portal). The camera:
+ * (src/gateway/ne301/reply.ts in the portal; set_schedule and set_detect are new, see
+ * docs/PORTAL-CHANGES.md). The camera:
  *  - checks every command against its own allowlist and limits (the same as the portal's
  *    src/commands/validate.ts), and never acts on anything else;
  *  - acts on each command id at most once, even when the portal sends it again (it resends a
@@ -23,6 +24,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "cJSON.h"
+#include "ss_arming.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,7 +44,52 @@ typedef enum {
     SS_CMD_SET_CONFIDENCE,
     SS_CMD_REBOOT,
     SS_CMD_UPLOAD_ORIGINAL,
+    SS_CMD_SET_SCHEDULE,         /* patch 5 */
+    SS_CMD_SET_DETECT,           /* patch 6 */
 } ss_cmd_type_t;
+
+/* ---------- patch 5: the site's arming schedule on the camera ---------- */
+
+#define SS_TZ_MIN_OFFSET  (-720)   /* UTC-12:00 */
+#define SS_TZ_MAX_OFFSET  840      /* UTC+14:00 */
+
+typedef struct {
+    bool clear;                  /* true: forget the schedule (the camera goes back to stock behaviour) */
+    ss_schedule_t schedule;      /* hours, switch, latest press, offset rules */
+    int64_t valid_until_ms;      /* after this the offset rules may be out of date */
+} ss_schedule_cmd_t;
+
+/* ---------- patch 6: detection-triggered uploads ---------- */
+
+#define SS_DETECT_INTERVAL_DEFAULT_MS 1000
+#define SS_DETECT_INTERVAL_MIN_MS     500
+#define SS_DETECT_INTERVAL_MAX_MS     10000
+#define SS_DETECT_BURST_DEFAULT       3
+#define SS_DETECT_BURST_MAX           5
+#define SS_DETECT_GAP_DEFAULT_MS      1000
+#define SS_DETECT_GAP_MIN_MS          500
+#define SS_DETECT_GAP_MAX_MS          5000
+#define SS_DETECT_COOLDOWN_DEFAULT_S  30
+#define SS_DETECT_COOLDOWN_MIN_S      5
+#define SS_DETECT_COOLDOWN_MAX_S      600
+
+typedef struct {
+    bool enabled;                /* capture mode "detect": off by default */
+    bool record_while_disarmed;  /* the per-camera "Record during business hours" tick box */
+    uint16_t interval_ms;        /* time between looks (one photo plus one AI run each) */
+    uint8_t burst;               /* photos per detection, the first one included */
+    uint16_t burst_gap_ms;       /* time between photos of a burst */
+    uint16_t cooldown_s;         /* quiet time after a burst */
+} ss_detect_cfg_t;
+
+/** The default detect settings (off). */
+void ss_detect_defaults(ss_detect_cfg_t *d);
+
+/**
+ * True for the stock COCO labels the intruder profile alerts on: person; car, truck, bus,
+ * motorcycle, bicycle (the portal's src/gateway/ne301/classes.ts).
+ */
+bool ss_is_target_label(const char *label);
 
 typedef struct {
     char id[SS_ID_LEN];
@@ -53,8 +100,19 @@ typedef struct {
         uint8_t capture_count;   /* 1 to 3 */
         uint16_t check_minute;   /* minutes after midnight, camera's local time */
         uint8_t confidence_pct;  /* 30 to 90 */
+        ss_schedule_cmd_t schedule;
+        ss_detect_cfg_t detect;
     } u;
 } ss_command_t;
+
+/**
+ * Reads a set_schedule payload (also used to reload the saved copy). Fills *out and returns
+ * true, or returns false with a reason. The payload is documented in docs/SITESENTRY.md.
+ */
+bool ss_parse_schedule(const cJSON *obj, ss_schedule_cmd_t *out, char *reason, size_t reason_len);
+
+/** Reads a set_detect payload (also used to reload the saved copy). */
+bool ss_parse_detect(const cJSON *obj, ss_detect_cfg_t *out, char *reason, size_t reason_len);
 
 /**
  * Reads a reply body. Returns how many commands were written to out (at most max). A body

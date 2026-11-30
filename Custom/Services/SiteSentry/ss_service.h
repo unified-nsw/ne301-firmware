@@ -13,6 +13,7 @@
 #include "service_interfaces.h"
 #include "cJSON.h"
 #include "ss_proto.h"
+#include "nn.h"
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -39,6 +40,21 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent);
  * done here; anything slow is handed to the SiteSentry task.
  */
 void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const ss_sent_t *sent);
+
+/* ---------- patches 5 and 6: detection-triggered uploads ---------- */
+
+typedef enum {
+    SS_CAPTURE_UPLOAD = 0,   /* go on as stock firmware does */
+    SS_CAPTURE_DROP,         /* do not keep or upload this capture */
+} ss_capture_action_t;
+
+/**
+ * Called by system_service for every capture, after the photo and AI result exist and before
+ * anything is stored or uploaded. Only a capture made by the detect loop (trigger "detect")
+ * can be dropped: one in which the AI saw no person or vehicle at or above the camera's
+ * confidence threshold. Every other capture returns SS_CAPTURE_UPLOAD.
+ */
+ss_capture_action_t ss_capture_gate(aicam_capture_trigger_t trigger, const nn_result_t *nn);
 
 #ifdef __cplusplus
 }

@@ -32,6 +32,7 @@
 #include "quick_snapshot.h"
 #include "cJSON.h"
 #include "webhook_service.h"
+#include "ss_service.h"   /* SiteSentry fork */
 #include "upload_coordinator.h"
 #include "wake_scheduler.h"
 #include "api_ota_module.h"
@@ -3806,11 +3807,30 @@ aicam_result_t system_service_capture_and_upload_mqtt(aicam_bool_t enable_ai,
         
         if (ret != AICAM_OK) {
             LOG_SVC_ERROR("[TIMING] Step 1 FAILED: %d (duration: %lu ms)", ret, (unsigned long)step_duration);
+            /* SiteSentry fork: device_service_camera_capture() hands out the JPEG before it runs
+             * the AI, so a failed AI run left the encoder buffer taken. Give it back, or a camera
+             * that captures often (detect mode) would run out of buffers. */
+            if (jpeg_buffer) {
+                device_service_camera_free_jpeg_buffer(jpeg_buffer);
+                jpeg_buffer = NULL;
+            }
             g_capture_in_progress = AICAM_FALSE;
             return ret;
         }
         LOG_SVC_INFO("[TIMING] Step 1 COMPLETED: Image captured - %u bytes, frame_id: %lu (duration: %lu ms)",
                      jpeg_size, (unsigned long)frame_id, (unsigned long)step_duration);
+    }
+
+    /* SiteSentry fork, patches 5 and 6: detection-triggered uploads. Only captures made by the
+     * SiteSentry detect loop (trigger "detect") can be dropped here: one that saw no person or
+     * vehicle, or that was taken while the site is disarmed. Every other capture (the daily
+     * check photo, a button press, the web page, a portal "capture" command) goes on exactly
+     * as in stock firmware. */
+    if (ss_capture_gate(trigger_type, (enable_ai && nn_result.is_valid) ? &nn_result : NULL) == SS_CAPTURE_DROP) {
+        device_service_camera_free_jpeg_buffer(jpeg_buffer);
+        jpeg_buffer = NULL;
+        g_capture_in_progress = AICAM_FALSE;
+        return AICAM_OK;
     }
 
     /* Route ALL modes through upload_coordinator. It handles:

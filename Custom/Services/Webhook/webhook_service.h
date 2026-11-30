@@ -55,6 +55,14 @@ aicam_result_t webhook_service_push_capture_wait(
     uint32_t timeout_ms);
 
 /**
+ * @brief SiteSentry fork, patch 6: send a check-in (the metadata part only, no photo,
+ *        trigger_type "checkin") and wait for its result. It carries health and command acks,
+ *        and its reply brings new commands.
+ * @return AICAM_OK on a 2xx reply
+ */
+aicam_result_t webhook_service_push_checkin_wait(uint32_t timeout_ms);
+
+/**
  * @brief Send a test push with a minimal payload
  */
 aicam_result_t webhook_service_test_push(void);

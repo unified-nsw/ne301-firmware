@@ -21,6 +21,7 @@
 #include "communication_service.h"
 #include "ss_health.h"   /* SiteSentry fork, patch 1 */
 #include "ss_service.h"  /* SiteSentry fork, patch 2 */
+#include "drtc.h"        /* SiteSentry fork: check-in timestamp */
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -398,7 +399,7 @@ aicam_result_t webhook_service_push_capture_wait(
 {
     webhook_waiter_t *w = buffer_calloc(1, sizeof(*w));
     if (!w) {
-        buffer_free(jpeg_data);
+        if (jpeg_data) buffer_free(jpeg_data);
         return AICAM_ERROR_NO_MEMORY;
     }
     w->state = WEBHOOK_WAIT_PENDING;
@@ -407,7 +408,7 @@ aicam_result_t webhook_service_push_capture_wait(
     aicam_result_t r = webhook_enqueue(jpeg_data, jpeg_size, metadata, ai_result, w);
     if (r != AICAM_OK) {
         /* never reached the task: nothing else holds the buffer or the waiter */
-        buffer_free(jpeg_data);
+        if (jpeg_data) buffer_free(jpeg_data);
         buffer_free(w);
         return r;
     }
@@ -429,13 +430,27 @@ aicam_result_t webhook_service_push_capture_wait(
     return AICAM_ERROR;
 }
 
+aicam_result_t webhook_service_push_checkin_wait(uint32_t timeout_ms)
+{
+    /* SiteSentry fork, patch 6: a check-in is an upload with metadata and no photo */
+    mqtt_image_metadata_t meta;
+    memset(&meta, 0, sizeof(meta));
+    mqtt_service_generate_image_id(meta.image_id, "cam01");
+    meta.timestamp = rtc_get_timeStamp();
+    meta.trigger_type = AICAM_CAPTURE_TRIGGER_CHECKIN;
+    return webhook_service_push_capture_wait(NULL, 0, &meta, NULL, timeout_ms);
+}
+
 static aicam_result_t webhook_enqueue(
     const uint8_t *jpeg_data, uint32_t jpeg_size,
     const mqtt_image_metadata_t *metadata,
     const mqtt_ai_result_t *ai_result,
     webhook_waiter_t *waiter)
 {
-    if (!jpeg_data || jpeg_size == 0) {
+    /* SiteSentry fork: a check-in carries no photo */
+    aicam_bool_t checkin = (metadata && metadata->trigger_type == AICAM_CAPTURE_TRIGGER_CHECKIN &&
+                            !jpeg_data && jpeg_size == 0);
+    if (!checkin && (!jpeg_data || jpeg_size == 0)) {
         LOG_SVC_WARN("Webhook push_capture: invalid params (data=%p, size=%lu)",
                      (const void *)jpeg_data, (unsigned long)jpeg_size);
         return AICAM_ERROR_INVALID_PARAM;
@@ -623,8 +638,8 @@ static void webhook_push_task(void *arg)
         LOG_SVC_INFO("Webhook: push done (total=%lu, fail=%lu)",
                      (unsigned long)g_webhook.push_count, (unsigned long)g_webhook.fail_count);
 
-        /* Free the JPEG buffer (caller transferred ownership) */
-        buffer_free(msg->jpeg_data);
+        /* Free the JPEG buffer (caller transferred ownership; a check-in has none) */
+        if (msg->jpeg_data) buffer_free(msg->jpeg_data);
         /* Free the AI result JSON string */
         if (msg->ai_result_json) cJSON_free(msg->ai_result_json);
         /* Free the message struct */
@@ -654,6 +669,8 @@ static const char *trigger_type_str(aicam_capture_trigger_t t)
         case AICAM_CAPTURE_TRIGGER_GPIO:     return "gpio";
         case AICAM_CAPTURE_TRIGGER_BUTTON:   return "button";
         case AICAM_CAPTURE_TRIGGER_SCHEDULE: return "schedule";
+        case AICAM_CAPTURE_TRIGGER_DETECT:   return "detect";    /* SiteSentry fork */
+        case AICAM_CAPTURE_TRIGGER_CHECKIN:  return "checkin";   /* SiteSentry fork */
         default:                             return "unknown";
     }
 }
@@ -717,7 +734,16 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
     cJSON *root = cJSON_CreateObject();
     if (!root) return AICAM_ERROR_NO_MEMORY;
 
-    if (metadata) {
+    if (metadata && !jpeg_data) {
+        /* SiteSentry fork, patch 6: a check-in's metadata (no photo, so no size or format) */
+        cJSON *meta = cJSON_CreateObject();
+        if (meta) {
+            cJSON_AddStringToObject(meta, "image_id", metadata->image_id);
+            cJSON_AddNumberToObject(meta, "timestamp", (double)metadata->timestamp);
+            cJSON_AddStringToObject(meta, "trigger_type", trigger_type_str(metadata->trigger_type));
+            cJSON_AddItemToObject(root, "metadata", meta);
+        }
+    } else if (metadata) {
         cJSON *meta = cJSON_CreateObject();
         if (meta) {
             cJSON_AddStringToObject(meta, "image_id", metadata->image_id);
@@ -795,23 +821,28 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
     cJSON_free(meta_json);
     pos += snprintf((char *)body + pos, body_size - pos, "\r\n");
 
-    /* Image binary part */
-    pos += snprintf((char *)body + pos, body_size - pos,
-        "--%s\r\n"
-        "Content-Disposition: form-data; name=\"image\"; filename=\"capture.jpg\"\r\n"
-        "Content-Type: image/jpeg\r\n\r\n",
-        WEBHOOK_BOUNDARY);
+    if (jpeg_data) {
+        /* Image binary part */
+        pos += snprintf((char *)body + pos, body_size - pos,
+            "--%s\r\n"
+            "Content-Disposition: form-data; name=\"image\"; filename=\"capture.jpg\"\r\n"
+            "Content-Type: image/jpeg\r\n\r\n",
+            WEBHOOK_BOUNDARY);
 
-    if ((uint32_t)pos + jpeg_size + 64 > body_size) {
-        LOG_SVC_ERROR("Webhook: body buffer too small");
-        buffer_free(body);
-        if (ss_sent) buffer_free(ss_sent);
-        return AICAM_ERROR_NO_MEMORY;
+        if ((uint32_t)pos + jpeg_size + 64 > body_size) {
+            LOG_SVC_ERROR("Webhook: body buffer too small");
+            buffer_free(body);
+            if (ss_sent) buffer_free(ss_sent);
+            return AICAM_ERROR_NO_MEMORY;
+        }
+        memcpy(body + pos, jpeg_data, jpeg_size);
+        pos += jpeg_size;
+        pos += snprintf((char *)body + pos, body_size - pos, "\r\n");
     }
-    memcpy(body + pos, jpeg_data, jpeg_size);
-    pos += jpeg_size;
-    pos += snprintf((char *)body + pos, body_size - pos,
-        "\r\n--%s--\r\n", WEBHOOK_BOUNDARY);
+    /* SiteSentry fork: the closing boundary on its own line, so a check-in (metadata part
+     * only) is still well-formed multipart. For an upload with a photo the bytes are exactly
+     * as before. */
+    pos += snprintf((char *)body + pos, body_size - pos, "--%s--\r\n", WEBHOOK_BOUNDARY);
 
     /* Determine if HTTPS */
     aicam_bool_t use_https = (strncmp(cfg.url, "https://", 8) == 0);

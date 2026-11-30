@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls proto
+.PHONY: all test clean tls arming proto
 all: test
-test: proto tls
+test: arming proto tls
 
 $(B):
 	@mkdir -p $(B)
@@ -46,11 +46,18 @@ tls: $(B)/tls_test $(B)/certs/ok
 	  sleep 1; $(B)/tls_test $(B)/certs/ca.pem $(B)/certs/other.pem $(PORT); r=$$?; kill %1 2>/dev/null; exit $$r
 
 # ---------- patch 2: reply commands and acks ----------
-$(B)/proto_test: proto_test.c $(SS)/ss_proto.c $(SS)/ss_proto.h $(CJSON_DIR)/cJSON.c | $(B)
-	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) proto_test.c $(SS)/ss_proto.c $(CJSON_DIR)/cJSON.c -lm -o $@
+$(B)/proto_test: proto_test.c $(SS)/ss_proto.c $(SS)/ss_proto.h $(SS)/ss_arming.c $(SS)/ss_arming.h $(CJSON_DIR)/cJSON.c | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) proto_test.c $(SS)/ss_proto.c $(SS)/ss_arming.c $(CJSON_DIR)/cJSON.c -lm -o $@
 
 proto: $(B)/proto_test
 	@$(B)/proto_test
+
+# ---------- patch 5: the arming rule ----------
+$(B)/arming_test: arming_test.c tz_fixtures.h $(SS)/ss_arming.c $(SS)/ss_arming.h | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) arming_test.c $(SS)/ss_arming.c -o $@
+
+arming: $(B)/arming_test
+	@$(B)/arming_test
 
 clean:
 	rm -rf $(B)

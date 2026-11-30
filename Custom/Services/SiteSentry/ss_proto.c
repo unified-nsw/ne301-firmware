@@ -66,6 +66,8 @@ static ss_cmd_type_t type_of(const char *t)
     if (strcmp(t, "set_confidence") == 0) return SS_CMD_SET_CONFIDENCE;
     if (strcmp(t, "reboot") == 0) return SS_CMD_REBOOT;
     if (strcmp(t, "upload_original") == 0) return SS_CMD_UPLOAD_ORIGINAL;
+    if (strcmp(t, "set_schedule") == 0) return SS_CMD_SET_SCHEDULE;
+    if (strcmp(t, "set_detect") == 0) return SS_CMD_SET_DETECT;
     return SS_CMD_UNKNOWN;
 }
 
@@ -110,6 +112,12 @@ bool ss_parse_command(const cJSON *obj, ss_command_t *c)
     case SS_CMD_UPLOAD_ORIGINAL:
         /* DECISION: needs the SD archive (patch 4), which is not built yet */
         refuse(c, "not supported yet");
+        break;
+    case SS_CMD_SET_SCHEDULE:
+        if (!ss_parse_schedule(obj, &c->u.schedule, c->reason, sizeof(c->reason))) c->valid = false;
+        break;
+    case SS_CMD_SET_DETECT:
+        if (!ss_parse_detect(obj, &c->u.detect, c->reason, sizeof(c->reason))) c->valid = false;
         break;
     default:
         refuse(c, "unknown command");
@@ -291,4 +299,162 @@ void ss_ledger_from_json(ss_ledger_t *l, const cJSON *obj)
     cJSON_ArrayForEach(item, cJSON_GetObjectItemCaseSensitive(obj, "pending")) {
         if (outcome_from(item, &o)) queue_pending(l, &o);
     }
+}
+
+/* ---------- patch 5: set_schedule ---------- */
+
+static bool fail_with(char *reason, size_t len, const char *text)
+{
+    if (reason && len) copy_str(reason, len, text);
+    return false;
+}
+
+/* a whole number held in a JSON number, within [lo, hi] */
+static bool int_in(const cJSON *v, double lo, double hi, long *out)
+{
+    if (!cJSON_IsNumber(v) || !isfinite(v->valuedouble)) return false;
+    double d = v->valuedouble;
+    if (d != floor(d) || d < lo || d > hi) return false;
+    *out = (long)d;
+    return true;
+}
+
+/* seconds since 1970 (fractions allowed) as milliseconds; years 2000 to 2100 only */
+static bool epoch_ms(const cJSON *v, int64_t *out)
+{
+    if (!cJSON_IsNumber(v) || !isfinite(v->valuedouble)) return false;
+    double d = v->valuedouble;
+    if (d < 946684800.0 || d > 4102444800.0) return false;
+    *out = (int64_t)floor(d * 1000.0 + 0.5);
+    return true;
+}
+
+/* "HH:MM" read the portal's way (minutesOfDay): unreadable is -1, which the rule reads as closed */
+static int16_t day_minutes(const cJSON *v)
+{
+    return (int16_t)(cJSON_IsString(v) ? ss_minutes_of_day(v->valuestring) : -1);
+}
+
+bool ss_parse_schedule(const cJSON *obj, ss_schedule_cmd_t *out, char *reason, size_t rlen)
+{
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!cJSON_IsObject(obj)) return fail_with(reason, rlen, "schedule is not an object");
+    if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(obj, "clear"))) {
+        out->clear = true;
+        return true;
+    }
+    ss_schedule_t *s = &out->schedule;
+    for (int d = 0; d < 7; d++) { s->days[d].opens = s->days[d].closes = s->days[d].rearm = -1; }
+
+    const cJSON *he = cJSON_GetObjectItemCaseSensitive(obj, "hours_enabled");
+    if (!cJSON_IsBool(he)) return fail_with(reason, rlen, "hours_enabled must be true or false");
+    s->hours_enabled = cJSON_IsTrue(he);
+
+    const cJSON *days = cJSON_GetObjectItemCaseSensitive(obj, "days");
+    if (!cJSON_IsArray(days) || cJSON_GetArraySize(days) > 7) return fail_with(reason, rlen, "days must be a list of up to 7 days");
+    const cJSON *row;
+    cJSON_ArrayForEach(row, days) {
+        long day;
+        if (!cJSON_IsObject(row) || !int_in(cJSON_GetObjectItemCaseSensitive(row, "day"), 0, 6, &day))
+            return fail_with(reason, rlen, "each day needs a day number 0 (Monday) to 6");
+        if (s->days[day].present) return fail_with(reason, rlen, "a day is listed twice");
+        const cJSON *open = cJSON_GetObjectItemCaseSensitive(row, "open");
+        if (!cJSON_IsBool(open)) return fail_with(reason, rlen, "each day needs open true or false");
+        s->days[day].present = true;
+        s->days[day].is_open = cJSON_IsTrue(open);
+        s->days[day].opens = day_minutes(cJSON_GetObjectItemCaseSensitive(row, "opens"));
+        s->days[day].closes = day_minutes(cJSON_GetObjectItemCaseSensitive(row, "closes"));
+        s->days[day].rearm = day_minutes(cJSON_GetObjectItemCaseSensitive(row, "rearm_at"));
+    }
+
+    const cJSON *pressed = cJSON_GetObjectItemCaseSensitive(obj, "pressed");
+    if (pressed && !cJSON_IsNull(pressed)) {
+        const cJSON *armed = cJSON_GetObjectItemCaseSensitive(pressed, "armed");
+        if (!cJSON_IsObject(pressed) || !cJSON_IsBool(armed) ||
+            !epoch_ms(cJSON_GetObjectItemCaseSensitive(pressed, "at"), &s->press_at_ms))
+            return fail_with(reason, rlen, "pressed needs armed and at (seconds since 1970)");
+        s->has_press = true;
+        s->press_armed = cJSON_IsTrue(armed);
+    }
+
+    const cJSON *tz = cJSON_GetObjectItemCaseSensitive(obj, "tz");
+    const cJSON *offsets = cJSON_IsObject(tz) ? cJSON_GetObjectItemCaseSensitive(tz, "offsets") : NULL;
+    int n = cJSON_IsArray(offsets) ? cJSON_GetArraySize(offsets) : 0;
+    if (n < 1 || n > SS_TZ_RULES_MAX) return fail_with(reason, rlen, "tz.offsets must hold 1 to 32 rules");
+    const cJSON *rule;
+    cJSON_ArrayForEach(rule, offsets) {
+        int64_t from;
+        long off;
+        if (!cJSON_IsObject(rule) || !epoch_ms(cJSON_GetObjectItemCaseSensitive(rule, "from"), &from) ||
+            !int_in(cJSON_GetObjectItemCaseSensitive(rule, "offset_min"), SS_TZ_MIN_OFFSET, SS_TZ_MAX_OFFSET, &off))
+            return fail_with(reason, rlen, "each tz rule needs from (seconds) and offset_min (-720 to 840)");
+        if (s->tz.count > 0 && from <= s->tz.rules[s->tz.count - 1].from_ms)
+            return fail_with(reason, rlen, "tz rules must be in time order");
+        s->tz.rules[s->tz.count].from_ms = from;
+        s->tz.rules[s->tz.count].offset_min = (int16_t)off;
+        s->tz.count++;
+    }
+    if (!epoch_ms(cJSON_GetObjectItemCaseSensitive(tz, "valid_until"), &out->valid_until_ms))
+        return fail_with(reason, rlen, "tz.valid_until must be seconds since 1970");
+    return true;
+}
+
+/* ---------- patch 6: set_detect ---------- */
+
+void ss_detect_defaults(ss_detect_cfg_t *d)
+{
+    if (!d) return;
+    memset(d, 0, sizeof(*d));
+    d->interval_ms = SS_DETECT_INTERVAL_DEFAULT_MS;
+    d->burst = SS_DETECT_BURST_DEFAULT;
+    d->burst_gap_ms = SS_DETECT_GAP_DEFAULT_MS;
+    d->cooldown_s = SS_DETECT_COOLDOWN_DEFAULT_S;
+}
+
+/* an optional whole number: absent keeps the default, present must be in range */
+static bool opt_int(const cJSON *obj, const char *name, long lo, long hi, long *val)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, name);
+    if (!v || cJSON_IsNull(v)) return true;
+    return int_in(v, (double)lo, (double)hi, val);
+}
+
+bool ss_parse_detect(const cJSON *obj, ss_detect_cfg_t *out, char *reason, size_t rlen)
+{
+    if (!out) return false;
+    ss_detect_defaults(out);
+    if (!cJSON_IsObject(obj)) return fail_with(reason, rlen, "detect settings are not an object");
+    const cJSON *en = cJSON_GetObjectItemCaseSensitive(obj, "enabled");
+    if (!cJSON_IsBool(en)) return fail_with(reason, rlen, "enabled must be true or false");
+    out->enabled = cJSON_IsTrue(en);
+    const cJSON *rwd = cJSON_GetObjectItemCaseSensitive(obj, "record_while_disarmed");
+    if (rwd && !cJSON_IsNull(rwd) && !cJSON_IsBool(rwd)) return fail_with(reason, rlen, "record_while_disarmed must be true or false");
+    out->record_while_disarmed = cJSON_IsTrue(rwd);
+    long v = out->interval_ms;
+    if (!opt_int(obj, "interval_ms", SS_DETECT_INTERVAL_MIN_MS, SS_DETECT_INTERVAL_MAX_MS, &v))
+        return fail_with(reason, rlen, "interval_ms must be 500 to 10000");
+    out->interval_ms = (uint16_t)v;
+    v = out->burst;
+    if (!opt_int(obj, "burst", 1, SS_DETECT_BURST_MAX, &v)) return fail_with(reason, rlen, "burst must be 1 to 5");
+    out->burst = (uint8_t)v;
+    v = out->burst_gap_ms;
+    if (!opt_int(obj, "burst_gap_ms", SS_DETECT_GAP_MIN_MS, SS_DETECT_GAP_MAX_MS, &v))
+        return fail_with(reason, rlen, "burst_gap_ms must be 500 to 5000");
+    out->burst_gap_ms = (uint16_t)v;
+    v = out->cooldown_s;
+    if (!opt_int(obj, "cooldown_s", SS_DETECT_COOLDOWN_MIN_S, SS_DETECT_COOLDOWN_MAX_S, &v))
+        return fail_with(reason, rlen, "cooldown_s must be 5 to 600");
+    out->cooldown_s = (uint16_t)v;
+    return true;
+}
+
+bool ss_is_target_label(const char *label)
+{
+    static const char *const targets[] = { "person", "car", "truck", "bus", "motorcycle", "bicycle" };
+    if (!label) return false;
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        if (strcmp(label, targets[i]) == 0) return true;
+    }
+    return false;
 }

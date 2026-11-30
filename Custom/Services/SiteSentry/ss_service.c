@@ -1,20 +1,30 @@
 /**
  * @file ss_service.c
- * @brief SiteSentry fork: reply commands (patch 2) and the camera's SiteSentry state.
+ * @brief SiteSentry fork: the camera side of the SiteSentry portal.
+ *        Patch 2 (reply commands), patch 5 (the site's arming schedule on the camera) and
+ *        patch 6 (detect mode and check-ins). See docs/SITESENTRY.md.
  *
  * Threads:
  *  - the webhook push task calls ss_webhook_build_upload() and ss_webhook_upload_done() for
  *    every POST. Quick commands (settings) are carried out right there, so they are done
  *    before a battery camera goes back to sleep.
- *  - the SiteSentry task carries out the slow ones (taking photos, rebooting), because a
- *    capture uploads through the webhook task and would deadlock if run inside it.
+ *  - the SiteSentry task carries out the slow ones (taking photos, rebooting), runs the detect
+ *    loop and sends check-ins. A capture uploads through the webhook task, so it must never be
+ *    started from inside the webhook task.
+ *  - system_service calls ss_capture_gate() for every capture.
  *
- * State that must survive a reboot or a sleep (the command ledger) is kept in one small JSON
- * file on the camera's internal flash (LittleFS), written only when it changes.
+ * Off by default: until the portal sends set_schedule or set_detect, the camera behaves as
+ * stock firmware (no detect loop, no check-ins, every capture uploaded).
+ *
+ * State that must survive a reboot or a sleep (the command ledger, the schedule, the detect
+ * settings, the start-up guard) is kept in one small JSON file on the camera's internal flash
+ * (LittleFS), written only when it changes.
  */
 #include "ss_service.h"
 #include "ss_proto.h"
+#include "ss_arming.h"
 #include "ss_health.h"
+#include "webhook_service.h"
 #include "debug.h"
 #include "cmsis_os2.h"
 #include "tx_api.h"
@@ -38,6 +48,27 @@
 #define SS_TASK_STACK      (4096 * 4)
 #define SS_QUEUE_COUNT     8
 
+/* the camera's clock is trusted from 2024-01-01 on; before that it was never set */
+#define SS_CLOCK_VALID_FROM 1704067200ULL
+
+/* check-ins (patch 6) */
+#define SS_CHECKIN_MAINS_DEFAULT_S    10
+#define SS_CHECKIN_BATTERY_DEFAULT_S  1800
+#define SS_CHECKIN_BACKOFF_MAX_S      300
+#define SS_CHECKIN_TIMEOUT_MS         30000
+
+/* detect loop: after failures, look less often (up to once a minute) */
+#define SS_PROBE_BACKOFF_MAX_MS       60000
+
+/* start-up guard: SS_GUARD_LIMIT starts in a row that did not stay up SS_GUARD_STABLE_MS turn
+ * the detect loop and check-ins off until the portal sends set_detect or set_schedule again */
+#define SS_GUARD_LIMIT                3
+#define SS_GUARD_STABLE_MS            (10u * 60u * 1000u)
+
+#define SS_POWER_REFRESH_MS           10000
+
+typedef enum { PROBE_NONE = 0, PROBE_LOOK, PROBE_BURST } probe_state_t;
+
 typedef struct {
     aicam_bool_t initialized;
     aicam_bool_t running;
@@ -48,6 +79,26 @@ typedef struct {
     aicam_bool_t loaded;            /* state file read (or found missing) */
     ss_ledger_t ledger;
     char queued[SS_QUEUE_COUNT][SS_ID_LEN];  /* ids handed to the task and not yet done */
+
+    /* patch 5 */
+    aicam_bool_t have_schedule;
+    ss_schedule_cmd_t sched;
+    cJSON *schedule_json;           /* the payload as received, saved and re-read at start-up */
+    volatile int armed_cache;       /* -1 no schedule, 0 disarmed, 1 armed */
+    volatile aicam_bool_t armed_dirty;
+    const char *schedule_state;     /* "none", "ok", "expired", "clock_not_set" */
+
+    /* patch 6 */
+    ss_detect_cfg_t detect;
+    cJSON *detect_json;
+    volatile probe_state_t probe;
+    volatile aicam_bool_t gate_hit;
+    uint32_t guard_starts;          /* unstable starts in a row (saved) */
+    aicam_bool_t guard_tripped;     /* safe mode for this start */
+    aicam_bool_t guard_cleared;
+    ss_power_t power;
+    uint64_t power_read_at;
+    uint64_t last_contact_ms;       /* uptime of the last upload answered 2xx */
 } ss_ctx_t;
 
 static ss_ctx_t g_ss;
@@ -65,13 +116,37 @@ static const osMessageQueueAttr_t ss_queue_attr = {
 
 static void ss_task(void *arg);
 
+static aicam_bool_t lock(void)
+{
+    return g_ss.mutex && osMutexAcquire(g_ss.mutex, osWaitForever) == osOK;
+}
+
+static void unlock(void)
+{
+    osMutexRelease(g_ss.mutex);
+}
+
 /* ---------- state file (call with the mutex held) ---------- */
+
+static void apply_schedule_json_locked(const cJSON *obj)
+{
+    char why[SS_REASON_LEN];
+    ss_schedule_cmd_t parsed;
+    if (obj && ss_parse_schedule(obj, &parsed, why, sizeof(why)) && !parsed.clear) {
+        g_ss.sched = parsed;
+        g_ss.have_schedule = AICAM_TRUE;
+    } else {
+        g_ss.have_schedule = AICAM_FALSE;
+    }
+    g_ss.armed_dirty = AICAM_TRUE;
+}
 
 static void state_load_locked(void)
 {
     if (g_ss.loaded) return;
     g_ss.loaded = AICAM_TRUE;
     ss_ledger_init(&g_ss.ledger);
+    ss_detect_defaults(&g_ss.detect);
 
     struct stat st = {0};
     if (flash_lfs_stat(SS_STATE_PATH, &st) != 0 || st.st_size <= 0 || st.st_size > SS_STATE_MAX_BYTES) {
@@ -89,6 +164,23 @@ static void state_load_locked(void)
         return;
     }
     ss_ledger_from_json(&g_ss.ledger, cJSON_GetObjectItemCaseSensitive(root, "ledger"));
+
+    cJSON *sched = cJSON_DetachItemFromObjectCaseSensitive(root, "schedule");
+    if (sched) {
+        apply_schedule_json_locked(sched);
+        if (g_ss.have_schedule) g_ss.schedule_json = sched;
+        else cJSON_Delete(sched);
+    }
+    cJSON *det = cJSON_DetachItemFromObjectCaseSensitive(root, "detect");
+    if (det) {
+        char why[SS_REASON_LEN];
+        if (ss_parse_detect(det, &g_ss.detect, why, sizeof(why))) g_ss.detect_json = det;
+        else { ss_detect_defaults(&g_ss.detect); cJSON_Delete(det); }
+    }
+    const cJSON *guard = cJSON_GetObjectItemCaseSensitive(root, "guard_starts");
+    if (cJSON_IsNumber(guard) && guard->valuedouble >= 0 && guard->valuedouble < 1000) {
+        g_ss.guard_starts = (uint32_t)guard->valuedouble;
+    }
     cJSON_Delete(root);
 }
 
@@ -98,6 +190,9 @@ static aicam_result_t state_save_locked(void)
     if (!root) return AICAM_ERROR_NO_MEMORY;
     cJSON_AddNumberToObject(root, "v", 1);
     cJSON_AddItemToObject(root, "ledger", ss_ledger_to_json(&g_ss.ledger));
+    if (g_ss.schedule_json) cJSON_AddItemToObject(root, "schedule", cJSON_Duplicate(g_ss.schedule_json, 1));
+    if (g_ss.detect_json) cJSON_AddItemToObject(root, "detect", cJSON_Duplicate(g_ss.detect_json, 1));
+    cJSON_AddNumberToObject(root, "guard_starts", g_ss.guard_starts);
     char *text = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!text) return AICAM_ERROR_NO_MEMORY;
@@ -115,16 +210,6 @@ static aicam_result_t state_save_locked(void)
     cJSON_free(text);
     if (r != AICAM_OK) LOG_SVC_WARN("SiteSentry: could not save state (kept in memory)");
     return r;
-}
-
-static aicam_bool_t lock(void)
-{
-    return g_ss.mutex && osMutexAcquire(g_ss.mutex, osWaitForever) == osOK;
-}
-
-static void unlock(void)
-{
-    osMutexRelease(g_ss.mutex);
 }
 
 /* record an outcome and save it (mutex held) */
@@ -145,6 +230,40 @@ static void record(const char *id, aicam_bool_t ok, const char *reason)
     if (!lock()) return;
     record_locked(id, ok, reason);
     unlock();
+}
+
+/* ---------- patch 5: armed or disarmed now ---------- */
+
+/* -1: no schedule (stock behaviour), 0: disarmed, 1: armed. Task context only (stack). */
+static int compute_armed(void)
+{
+    if (!lock()) return -1;
+    if (!g_ss.have_schedule) {
+        g_ss.schedule_state = "none";
+        unlock();
+        return -1;
+    }
+    ss_schedule_cmd_t s = g_ss.sched;
+    unlock();
+
+    uint64_t ts = rtc_get_timeStamp();
+    int armed;
+    const char *state;
+    if (ts < SS_CLOCK_VALID_FROM) {
+        /* DECISION: the camera's clock was never set, so it cannot know the site's time: armed */
+        armed = 1;
+        state = "clock_not_set";
+    } else if ((int64_t)ts * 1000 > s.valid_until_ms) {
+        /* DECISION: the time zone rules have run out (no set_schedule for weeks): armed, so the
+         * camera keeps uploading rather than trusting an offset that may be an hour wrong */
+        armed = 1;
+        state = "expired";
+    } else {
+        armed = ss_is_armed_at(&s.schedule, (int64_t)ts * 1000) ? 1 : 0;
+        state = "ok";
+    }
+    if (lock()) { g_ss.schedule_state = state; unlock(); }
+    return armed;
 }
 
 /* ---------- carrying out commands ---------- */
@@ -188,6 +307,48 @@ static void do_set_confidence(const ss_command_t *c)
         r = json_config_set_confidence_threshold(c->u.confidence_pct);
     }
     record(c->id, r == AICAM_OK, r == AICAM_OK ? NULL : "could not save the confidence");
+}
+
+/* raw is the command object as received (owned by the caller; duplicated here) */
+static void do_set_schedule(const ss_command_t *c, const cJSON *raw)
+{
+    if (!lock()) return;
+    if (g_ss.schedule_json) { cJSON_Delete(g_ss.schedule_json); g_ss.schedule_json = NULL; }
+    if (c->u.schedule.clear) {
+        g_ss.have_schedule = AICAM_FALSE;
+        LOG_SVC_INFO("SiteSentry: schedule cleared, uploading every capture again");
+    } else {
+        g_ss.sched = c->u.schedule;
+        g_ss.have_schedule = AICAM_TRUE;
+        g_ss.schedule_json = raw ? cJSON_Duplicate(raw, 1) : NULL;
+        if (g_ss.schedule_json) {
+            cJSON_DeleteItemFromObjectCaseSensitive(g_ss.schedule_json, "id");
+            cJSON_DeleteItemFromObjectCaseSensitive(g_ss.schedule_json, "type");
+        }
+    }
+    g_ss.armed_dirty = AICAM_TRUE;
+    /* the portal turned a feature on: give the start-up guard a clean slate */
+    g_ss.guard_tripped = AICAM_FALSE;
+    g_ss.guard_starts = 0;
+    record_locked(c->id, AICAM_TRUE, NULL);
+    unlock();
+}
+
+static void do_set_detect(const ss_command_t *c, const cJSON *raw)
+{
+    if (!lock()) return;
+    g_ss.detect = c->u.detect;
+    if (g_ss.detect_json) cJSON_Delete(g_ss.detect_json);
+    g_ss.detect_json = raw ? cJSON_Duplicate(raw, 1) : NULL;
+    if (g_ss.detect_json) {
+        cJSON_DeleteItemFromObjectCaseSensitive(g_ss.detect_json, "id");
+        cJSON_DeleteItemFromObjectCaseSensitive(g_ss.detect_json, "type");
+    }
+    g_ss.guard_tripped = AICAM_FALSE;
+    g_ss.guard_starts = 0;
+    record_locked(c->id, AICAM_TRUE, NULL);
+    unlock();
+    LOG_SVC_INFO("SiteSentry: detect mode %s", c->u.detect.enabled ? "on" : "off");
 }
 
 static void do_capture(const ss_command_t *c)
@@ -241,22 +402,216 @@ static void do_reboot(const ss_command_t *c)
     HAL_NVIC_SystemReset();
 }
 
+/* ---------- patch 6: the detect loop and check-ins (task context) ---------- */
+
+typedef struct {
+    uint64_t next_probe_ms;
+    uint32_t probe_failures;
+    uint64_t next_checkin_ms;
+    uint32_t checkin_failures;
+    uint64_t next_armed_ms;
+    aicam_bool_t warned_power;
+} loop_t;
+
+static ss_power_t power_now(uint64_t now)
+{
+    if (g_ss.power_read_at == 0 || now - g_ss.power_read_at >= SS_POWER_REFRESH_MS) {
+        g_ss.power = ss_health_power_source();
+        g_ss.power_read_at = now ? now : 1;
+    }
+    return g_ss.power;
+}
+
+static void detect_step(loop_t *L, uint64_t now, const ss_detect_cfg_t *d, int armed)
+{
+    if (!d->enabled || g_ss.guard_tripped) return;
+    if (power_now(now) != SS_POWER_MAINS) {
+        /* DECISION: detect mode runs the camera and its AI all the time, so only on mains power.
+         * On battery (or a power cut) the camera goes back to its normal triggers. */
+        if (!L->warned_power) {
+            LOG_SVC_INFO("SiteSentry: detect mode paused, camera is not on mains power");
+            L->warned_power = AICAM_TRUE;
+        }
+        return;
+    }
+    L->warned_power = AICAM_FALSE;
+    if (now < L->next_probe_ms) return;
+    if (armed == 0 && !d->record_while_disarmed) {
+        /* disarmed: no photo, no AI, no upload. Looked at again every interval, so arming is
+         * picked up within a second or so. */
+        L->next_probe_ms = now + d->interval_ms;
+        return;
+    }
+
+    /* one look: a photo plus an AI run; the gate drops it unless a person or vehicle is seen */
+    g_ss.gate_hit = AICAM_FALSE;
+    g_ss.probe = PROBE_LOOK;
+    system_capture_request_t req = {
+        .enable_ai = AICAM_TRUE,
+        .chunk_size = 0,
+        .store_to_sd = AICAM_TRUE,
+        .fast_fail_mqtt = AICAM_TRUE,
+        .trigger_type = AICAM_CAPTURE_TRIGGER_DETECT,
+    };
+    aicam_result_t r = system_service_capture_request(&req, NULL);
+    g_ss.probe = PROBE_NONE;
+
+    if (r == AICAM_OK && g_ss.gate_hit) {
+        LOG_SVC_INFO("SiteSentry: detection (site %s), burst of %u", armed == 0 ? "disarmed" : "armed", d->burst);
+        for (int i = 1; i < d->burst; i++) {
+            osDelay(d->burst_gap_ms);
+            g_ss.probe = PROBE_BURST;
+            aicam_result_t br = system_service_capture_request(&req, NULL);
+            g_ss.probe = PROBE_NONE;
+            if (br != AICAM_OK) LOG_SVC_WARN("SiteSentry: burst photo %d failed (%d)", i + 1, br);
+        }
+        L->probe_failures = 0;
+        L->next_probe_ms = rtc_get_uptime_ms() + (uint64_t)d->cooldown_s * 1000u;
+    } else if (r == AICAM_OK || r == AICAM_ERROR_BUSY) {
+        L->probe_failures = 0;
+        L->next_probe_ms = now + d->interval_ms;
+    } else {
+        /* the camera or the AI failed: look less often, so a fault cannot spin */
+        if (L->probe_failures < 16) L->probe_failures++;
+        uint64_t wait = (uint64_t)d->interval_ms << (L->probe_failures < 7 ? L->probe_failures : 7);
+        if (wait > SS_PROBE_BACKOFF_MAX_MS) wait = SS_PROBE_BACKOFF_MAX_MS;
+        L->next_probe_ms = now + wait;
+        if (L->probe_failures == 1 || L->probe_failures == 16) {
+            LOG_SVC_WARN("SiteSentry: detect look failed (%d), backing off", r);
+        }
+    }
+}
+
+static void checkin_step(loop_t *L, uint64_t now, aicam_bool_t enabled)
+{
+    if (!enabled || g_ss.guard_tripped || now < L->next_checkin_ms) return;
+    if (!webhook_service_is_enabled()) return;
+    uint32_t interval_s = (power_now(now) == SS_POWER_MAINS) ? SS_CHECKIN_MAINS_DEFAULT_S
+                                                            : SS_CHECKIN_BATTERY_DEFAULT_S;
+    /* any upload answered 2xx is as good as a check-in: it carried the acks and brought the
+     * commands. Wait a full interval after the last one. */
+    uint64_t last = g_ss.last_contact_ms;
+    if (last && now - last < (uint64_t)interval_s * 1000u) {
+        L->next_checkin_ms = last + (uint64_t)interval_s * 1000u;
+        return;
+    }
+    aicam_result_t r = webhook_service_push_checkin_wait(SS_CHECKIN_TIMEOUT_MS);
+    uint64_t after = rtc_get_uptime_ms();
+    if (r == AICAM_OK) {
+        L->checkin_failures = 0;
+        L->next_checkin_ms = after + (uint64_t)interval_s * 1000u;
+    } else {
+        /* no answer: try again later, less and less often (up to every 5 minutes) */
+        if (L->checkin_failures < 16) L->checkin_failures++;
+        uint64_t wait_s = (uint64_t)interval_s << (L->checkin_failures < 6 ? L->checkin_failures : 6);
+        if (wait_s > SS_CHECKIN_BACKOFF_MAX_S) wait_s = SS_CHECKIN_BACKOFF_MAX_S;
+        if (wait_s < interval_s) wait_s = interval_s;
+        L->next_checkin_ms = after + wait_s * 1000u;
+    }
+}
+
+static void guard_step(uint64_t now)
+{
+    if (g_ss.guard_cleared || now < SS_GUARD_STABLE_MS) return;
+    g_ss.guard_cleared = AICAM_TRUE;
+    if (lock()) {
+        if (g_ss.guard_starts != 0) {
+            g_ss.guard_starts = 0;
+            state_save_locked();
+        }
+        unlock();
+    }
+}
+
+static void guard_at_start(void)
+{
+    if (!lock()) return;
+    state_load_locked();
+    aicam_bool_t features = g_ss.have_schedule || g_ss.detect.enabled;
+    unlock();
+    /* counted only for a mains camera with a feature on: a battery camera starts at every wake */
+    if (!features || ss_health_power_source() != SS_POWER_MAINS) return;
+    if (!lock()) return;
+    if (g_ss.guard_starts >= SS_GUARD_LIMIT) {
+        g_ss.guard_tripped = AICAM_TRUE;
+        LOG_SVC_ERROR("SiteSentry: restarted %lu times in a row soon after starting; detect mode and check-ins "
+                      "are off until the portal sends set_detect or set_schedule again",
+                      (unsigned long)g_ss.guard_starts);
+    } else {
+        g_ss.guard_starts++;
+        state_save_locked();
+    }
+    unlock();
+}
+
+static void execute_queued(ss_command_t *c)
+{
+    switch (c->type) {
+    case SS_CMD_CAPTURE: do_capture(c); break;
+    case SS_CMD_REBOOT:  do_reboot(c); break;
+    default:             record(c->id, AICAM_FALSE, "unknown command"); break;
+    }
+}
+
 static void ss_task(void *arg)
 {
     (void)arg;
     LOG_SVC_INFO("SiteSentry task started");
+    guard_at_start();
+    loop_t L;
+    memset(&L, 0, sizeof(L));
+    /* first check-in shortly after start, once the network has had time to come up */
+    L.next_checkin_ms = rtc_get_uptime_ms() + 15000u;
+
     while (g_ss.running) {
         ss_command_t *c = NULL;
-        if (osMessageQueueGet(g_ss.queue, &c, NULL, osWaitForever) != osOK) continue;
-        if (!c) break;   /* stop signal */
-        switch (c->type) {
-        case SS_CMD_CAPTURE: do_capture(c); break;
-        case SS_CMD_REBOOT:  do_reboot(c); break;
-        default:             record(c->id, AICAM_FALSE, "unknown command"); break;
+        if (osMessageQueueGet(g_ss.queue, &c, NULL, 200) == osOK) {
+            if (!c) break;   /* stop signal */
+            execute_queued(c);
+            buffer_free(c);
         }
-        buffer_free(c);
+
+        uint64_t now = rtc_get_uptime_ms();
+        guard_step(now);
+
+        ss_detect_cfg_t d;
+        aicam_bool_t checkins = AICAM_FALSE;
+        if (lock()) {
+            d = g_ss.detect;
+            checkins = g_ss.have_schedule || g_ss.detect.enabled;
+            unlock();
+        } else {
+            continue;
+        }
+
+        if (g_ss.armed_dirty || now >= L.next_armed_ms) {
+            g_ss.armed_dirty = AICAM_FALSE;
+            g_ss.armed_cache = compute_armed();
+            L.next_armed_ms = now + 1000u;
+        }
+        detect_step(&L, now, &d, g_ss.armed_cache);
+        checkin_step(&L, rtc_get_uptime_ms(), checkins);
     }
     LOG_SVC_INFO("SiteSentry task exited");
+}
+
+/* ---------- the capture gate (system_service, capture context) ---------- */
+
+ss_capture_action_t ss_capture_gate(aicam_capture_trigger_t trigger, const nn_result_t *nn)
+{
+    if (trigger != AICAM_CAPTURE_TRIGGER_DETECT) return SS_CAPTURE_UPLOAD;
+    probe_state_t p = g_ss.probe;
+    if (p != PROBE_LOOK) return SS_CAPTURE_UPLOAD;   /* the rest of a burst, or anything unexpected: keep it */
+    if (!nn || !nn->is_valid || nn->type != PP_TYPE_OD || !nn->od.detects) return SS_CAPTURE_DROP;
+    float threshold = (float)ai_get_confidence_threshold() / 100.0f;
+    for (int i = 0; i < nn->od.nb_detect; i++) {
+        const od_detect_t *det = &nn->od.detects[i];
+        if (det->conf >= threshold && ss_is_target_label(det->class_name)) {
+            g_ss.gate_hit = AICAM_TRUE;
+            return SS_CAPTURE_UPLOAD;
+        }
+    }
+    return SS_CAPTURE_DROP;
 }
 
 /* ---------- webhook hooks ---------- */
@@ -267,6 +622,20 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
     if (!root || !lock()) return;
     state_load_locked();
     ss_ledger_add_to_upload(&g_ss.ledger, root, sent);
+    /* what the camera is doing, so staff can see it (the portal may ignore it) */
+    if (g_ss.have_schedule || g_ss.detect.enabled || g_ss.guard_tripped) {
+        cJSON *st = cJSON_CreateObject();
+        if (st) {
+            int armed = g_ss.armed_cache;
+            if (armed < 0) cJSON_AddNullToObject(st, "armed");
+            else cJSON_AddBoolToObject(st, "armed", armed == 1);
+            cJSON_AddStringToObject(st, "schedule", g_ss.have_schedule ? (g_ss.schedule_state ? g_ss.schedule_state : "ok") : "none");
+            cJSON_AddBoolToObject(st, "detect", g_ss.detect.enabled);
+            if (g_ss.detect.enabled) cJSON_AddBoolToObject(st, "record_while_disarmed", g_ss.detect.record_while_disarmed);
+            if (g_ss.guard_tripped) cJSON_AddBoolToObject(st, "safe_mode", AICAM_TRUE);
+            cJSON_AddItemToObject(root, "sitesentry", st);
+        }
+    }
     unlock();
 }
 
@@ -297,9 +666,21 @@ static aicam_bool_t hand_to_task(const ss_command_t *c)
     return ok;
 }
 
+/* the command object with this id in a reply body (NULL if none); points into root */
+static const cJSON *raw_command(const cJSON *root, const char *id)
+{
+    const cJSON *item;
+    cJSON_ArrayForEach(item, cJSON_GetObjectItemCaseSensitive(root, "commands")) {
+        const cJSON *cid = cJSON_GetObjectItemCaseSensitive(item, "id");
+        if (cJSON_IsString(cid) && strcmp(cid->valuestring, id) == 0) return item;
+    }
+    return NULL;
+}
+
 void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const ss_sent_t *sent)
 {
     if (!ok) return;   /* nothing reached the portal: keep every ack for the next upload */
+    g_ss.last_contact_ms = rtc_get_uptime_ms();
 
     if (sent && sent->count > 0 && lock()) {
         state_load_locked();
@@ -312,11 +693,13 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
     ss_command_t *cmds = (ss_command_t *)buffer_calloc(SS_REPLY_MAX_COMMANDS, sizeof(ss_command_t));
     if (!cmds) return;
     int n = ss_parse_reply(body, len, cmds, SS_REPLY_MAX_COMMANDS);
+    cJSON *raw_root = NULL;
     for (int i = 0; i < n; i++) {
         ss_command_t *c = &cmds[i];
         ss_outcome_t before;
         aicam_bool_t seen = AICAM_FALSE, queued = AICAM_FALSE;
         if (lock()) {
+            state_load_locked();
             seen = ss_ledger_done(&g_ss.ledger, c->id, &before);
             if (seen) {
                 /* sent again: the portal missed our ack. Say it again, do not do it again. */
@@ -335,6 +718,12 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
         switch (c->type) {
         case SS_CMD_SET_CHECK_TIME: do_set_check_time(c); break;
         case SS_CMD_SET_CONFIDENCE: do_set_confidence(c); break;
+        case SS_CMD_SET_SCHEDULE:
+        case SS_CMD_SET_DETECT:
+            if (!raw_root) raw_root = cJSON_ParseWithLength(body, len);
+            if (c->type == SS_CMD_SET_SCHEDULE) do_set_schedule(c, raw_command(raw_root, c->id));
+            else do_set_detect(c, raw_command(raw_root, c->id));
+            break;
         case SS_CMD_CAPTURE:
         case SS_CMD_REBOOT:
             if (!hand_to_task(c)) LOG_SVC_WARN("SiteSentry: command %s not queued, will be retried", c->id);
@@ -344,6 +733,7 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
             break;
         }
     }
+    if (raw_root) cJSON_Delete(raw_root);
     buffer_free(cmds);
 }
 
@@ -353,6 +743,9 @@ aicam_result_t ss_service_init(void *config)
 {
     (void)config;
     memset(&g_ss, 0, sizeof(g_ss));
+    g_ss.armed_cache = -1;
+    g_ss.schedule_state = "none";
+    ss_detect_defaults(&g_ss.detect);
     g_ss.mutex = osMutexNew(NULL);
     g_ss.queue = osMessageQueueNew(SS_QUEUE_COUNT, sizeof(ss_command_t *), &ss_queue_attr);
     if (!g_ss.mutex || !g_ss.queue) {
@@ -406,6 +799,8 @@ aicam_result_t ss_service_deinit(void)
     ss_service_stop();
     if (g_ss.queue) { osMessageQueueDelete(g_ss.queue); g_ss.queue = NULL; }
     if (g_ss.mutex) { osMutexDelete(g_ss.mutex); g_ss.mutex = NULL; }
+    if (g_ss.schedule_json) { cJSON_Delete(g_ss.schedule_json); g_ss.schedule_json = NULL; }
+    if (g_ss.detect_json) { cJSON_Delete(g_ss.detect_json); g_ss.detect_json = NULL; }
     g_ss.initialized = AICAM_FALSE;
     g_ss.state = SERVICE_STATE_UNINITIALIZED;
     return AICAM_OK;

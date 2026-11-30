@@ -168,12 +168,112 @@ static void test_ledger(void)
     EXPECT(back.done_count == 1 && ss_ledger_done(&back, "fine", NULL) && back.pending_count == 0);
 }
 
+/* a set_schedule the way the portal sends it: Monday to Friday 8:00am to 5:00pm, re-arm 8:00pm,
+ * Sydney, with the October 2026 change to daylight saving in the rules */
+static const char *SCHEDULE =
+    "{\"commands\":[{\"id\":\"s1\",\"type\":\"set_schedule\",\"hours_enabled\":true,"
+    "\"days\":["
+    "{\"day\":0,\"open\":true,\"opens\":\"08:00\",\"closes\":\"17:00\",\"rearm_at\":\"20:00\"},"
+    "{\"day\":1,\"open\":true,\"opens\":\"08:00\",\"closes\":\"17:00\",\"rearm_at\":\"20:00\"},"
+    "{\"day\":2,\"open\":true,\"opens\":\"08:00\",\"closes\":\"17:00\",\"rearm_at\":\"20:00\"},"
+    "{\"day\":3,\"open\":true,\"opens\":\"08:00\",\"closes\":\"17:00\",\"rearm_at\":\"20:00\"},"
+    "{\"day\":4,\"open\":true,\"opens\":\"08:00\",\"closes\":\"17:00\",\"rearm_at\":\"20:00\"},"
+    "{\"day\":5,\"open\":false,\"opens\":\"08:00\",\"closes\":\"17:00\",\"rearm_at\":\"17:00\"},"
+    "{\"day\":6,\"open\":false,\"opens\":\"08:00\",\"closes\":\"17:00\",\"rearm_at\":null}],"
+    "\"pressed\":{\"armed\":false,\"at\":1791363600},"
+    "\"tz\":{\"zone\":\"Australia/Sydney\",\"offsets\":[{\"from\":1775318400,\"offset_min\":600},{\"from\":1791043200,\"offset_min\":660}],"
+    "\"valid_until\":1806768000}}]}";
+
+static int64_t at(int y, int mo, int d, int h, int mi, int off_min)
+{
+    return ss_days_from_civil(y, mo, d) * SS_DAY_MS + ((int64_t)h * 60 + mi - off_min) * SS_MIN_MS;
+}
+
+static void test_schedule(void)
+{
+    ss_command_t c[SS_REPLY_MAX_COMMANDS];
+    IT("reads a full set_schedule and the camera then arms and disarms by it");
+    EXPECT(parse(SCHEDULE, c) == 1 && c[0].type == SS_CMD_SET_SCHEDULE && c[0].valid);
+    const ss_schedule_t *s = &c[0].u.schedule.schedule;
+    EXPECT(!c[0].u.schedule.clear && s->hours_enabled && s->tz.count == 2 && c[0].u.schedule.valid_until_ms == 1806768000000LL);
+    EXPECT(s->days[0].present && s->days[0].is_open && s->days[0].opens == 480 && s->days[0].closes == 1020 && s->days[0].rearm == 1200);
+    EXPECT(s->days[5].present && !s->days[5].is_open && s->days[5].rearm == 1020 && s->days[6].rearm == -1);
+    EXPECT(s->has_press && !s->press_armed && s->press_at_ms == 1791363600000LL);
+    /* the press: Disarm on Wed 7 Oct 2026 at 8:00pm AEDT, exactly at the re-arm time (the clocks
+     * went forward on Sun 4 Oct, so this also checks the second offset rule is used) */
+    EXPECT(ss_is_armed_at(s, at(2026, 10, 7, 21, 0, 660)) == false);         /* the press wins over the re-arm */
+    EXPECT(ss_is_armed_at(s, at(2026, 10, 8, 7, 59, 660)) == false);         /* still the press overnight */
+    EXPECT(ss_is_armed_at(s, at(2026, 10, 8, 17, 0, 660)) == true);          /* the hours arm it at 5pm */
+    EXPECT(ss_is_armed_at(s, at(2026, 10, 9, 10, 40, 660)) == false);        /* Friday, open */
+    EXPECT(ss_is_armed_at(s, at(2026, 10, 12, 12, 0, 660)) == false);        /* Monday, open */
+    EXPECT(ss_is_armed_at(s, at(2026, 10, 12, 21, 0, 660)) == true);         /* Monday night */
+
+    IT("clear forgets the schedule");
+    EXPECT(parse("{\"commands\":[{\"id\":\"c\",\"type\":\"set_schedule\",\"clear\":true}]}", c) == 1 && c[0].valid && c[0].u.schedule.clear);
+
+    IT("refuses a schedule it cannot read, saying why");
+    struct { const char *json; const char *why; } bad[] = {
+        { "{\"commands\":[{\"id\":\"b\",\"type\":\"set_schedule\",\"days\":[],\"tz\":{\"offsets\":[{\"from\":1775318400,\"offset_min\":600}],\"valid_until\":1806768000}}]}", "hours_enabled must be true or false" },
+        { "{\"commands\":[{\"id\":\"b\",\"type\":\"set_schedule\",\"hours_enabled\":true,\"days\":[{\"day\":7,\"open\":true}],\"tz\":{\"offsets\":[{\"from\":1775318400,\"offset_min\":600}],\"valid_until\":1806768000}}]}", "each day needs a day number 0 (Monday) to 6" },
+        { "{\"commands\":[{\"id\":\"b\",\"type\":\"set_schedule\",\"hours_enabled\":true,\"days\":[{\"day\":1,\"open\":true},{\"day\":1,\"open\":false}],\"tz\":{\"offsets\":[{\"from\":1775318400,\"offset_min\":600}],\"valid_until\":1806768000}}]}", "a day is listed twice" },
+        { "{\"commands\":[{\"id\":\"b\",\"type\":\"set_schedule\",\"hours_enabled\":true,\"days\":[],\"tz\":{\"offsets\":[],\"valid_until\":1806768000}}]}", "tz.offsets must hold 1 to 32 rules" },
+        { "{\"commands\":[{\"id\":\"b\",\"type\":\"set_schedule\",\"hours_enabled\":true,\"days\":[],\"tz\":{\"offsets\":[{\"from\":1775318400,\"offset_min\":900}],\"valid_until\":1806768000}}]}", "each tz rule needs from (seconds) and offset_min (-720 to 840)" },
+        { "{\"commands\":[{\"id\":\"b\",\"type\":\"set_schedule\",\"hours_enabled\":true,\"days\":[],\"tz\":{\"offsets\":[{\"from\":1791043200,\"offset_min\":660},{\"from\":1775318400,\"offset_min\":600}],\"valid_until\":1806768000}}]}", "tz rules must be in time order" },
+        { "{\"commands\":[{\"id\":\"b\",\"type\":\"set_schedule\",\"hours_enabled\":true,\"days\":[],\"tz\":{\"offsets\":[{\"from\":1775318400,\"offset_min\":600}]}}]}", "tz.valid_until must be seconds since 1970" },
+        { "{\"commands\":[{\"id\":\"b\",\"type\":\"set_schedule\",\"hours_enabled\":true,\"days\":[],\"pressed\":{\"armed\":true},\"tz\":{\"offsets\":[{\"from\":1775318400,\"offset_min\":600}],\"valid_until\":1806768000}}]}", "pressed needs armed and at (seconds since 1970)" },
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        int n = parse(bad[i].json, c);
+        EXPECT(n == 1 && !c[0].valid && strcmp(c[0].reason, bad[i].why) == 0);
+        if (n == 1 && strcmp(c[0].reason, bad[i].why) != 0) printf("        got \"%s\"\n", c[0].reason);
+    }
+
+    IT("a day with unreadable times is kept and read as closed (as the portal's rule does)");
+    EXPECT(parse("{\"commands\":[{\"id\":\"u\",\"type\":\"set_schedule\",\"hours_enabled\":true,\"days\":[{\"day\":0,\"open\":true,\"opens\":\"8am\",\"closes\":\"17:00\"}],"
+                 "\"tz\":{\"offsets\":[{\"from\":1775318400,\"offset_min\":600}],\"valid_until\":1806768000}}]}", c) == 1 && c[0].valid);
+    EXPECT(c[0].u.schedule.schedule.days[0].opens == -1);
+    EXPECT(ss_is_armed_at(&c[0].u.schedule.schedule, at(2026, 11, 30, 12, 0, 660)) == true);
+}
+
+static void test_detect(void)
+{
+    ss_command_t c[SS_REPLY_MAX_COMMANDS];
+    IT("set_detect: enabled is required, the rest default to 1 s, 3 photos, 1 s apart, 30 s quiet");
+    EXPECT(parse("{\"commands\":[{\"id\":\"d\",\"type\":\"set_detect\",\"enabled\":true}]}", c) == 1 && c[0].valid);
+    EXPECT(c[0].u.detect.enabled && !c[0].u.detect.record_while_disarmed && c[0].u.detect.interval_ms == 1000 &&
+           c[0].u.detect.burst == 3 && c[0].u.detect.burst_gap_ms == 1000 && c[0].u.detect.cooldown_s == 30);
+    EXPECT(parse("{\"commands\":[{\"id\":\"d\",\"type\":\"set_detect\",\"enabled\":false,\"record_while_disarmed\":true,\"interval_ms\":2000,\"burst\":1,\"burst_gap_ms\":500,\"cooldown_s\":600}]}", c) == 1 && c[0].valid);
+    EXPECT(!c[0].u.detect.enabled && c[0].u.detect.record_while_disarmed && c[0].u.detect.interval_ms == 2000 &&
+           c[0].u.detect.burst == 1 && c[0].u.detect.burst_gap_ms == 500 && c[0].u.detect.cooldown_s == 600);
+
+    IT("set_detect: refuses values outside the safe limits");
+    const char *bad[] = {
+        "{\"commands\":[{\"id\":\"d\",\"type\":\"set_detect\"}]}",
+        "{\"commands\":[{\"id\":\"d\",\"type\":\"set_detect\",\"enabled\":true,\"interval_ms\":100}]}",
+        "{\"commands\":[{\"id\":\"d\",\"type\":\"set_detect\",\"enabled\":true,\"burst\":6}]}",
+        "{\"commands\":[{\"id\":\"d\",\"type\":\"set_detect\",\"enabled\":true,\"burst_gap_ms\":100}]}",
+        "{\"commands\":[{\"id\":\"d\",\"type\":\"set_detect\",\"enabled\":true,\"cooldown_s\":1}]}",
+        "{\"commands\":[{\"id\":\"d\",\"type\":\"set_detect\",\"enabled\":\"yes\"}]}",
+        "{\"commands\":[{\"id\":\"d\",\"type\":\"set_detect\",\"enabled\":true,\"record_while_disarmed\":1}]}",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) EXPECT(parse(bad[i], c) == 1 && !c[0].valid && c[0].reason[0]);
+
+    IT("only person and the vehicle labels count as a detection");
+    const char *yes[] = { "person", "car", "truck", "bus", "motorcycle", "bicycle" };
+    const char *no[] = { "dog", "cat", "bird", "train", "boat", "airplane", "Person", "", "unknown" };
+    for (size_t i = 0; i < 6; i++) EXPECT(ss_is_target_label(yes[i]));
+    for (size_t i = 0; i < sizeof(no) / sizeof(no[0]); i++) EXPECT(!ss_is_target_label(no[i]));
+    EXPECT(!ss_is_target_label(NULL));
+}
+
 int main(void)
 {
-    printf("== Reply commands and acks (patch 2) ==\n");
+    printf("== Reply commands and acks (patch 2), schedule (patch 5), detect mode (patch 6) ==\n");
     test_reply_shapes();
     test_limits();
     test_ledger();
+    test_schedule();
+    test_detect();
     if (failures) printf("%d of %d command checks FAILED\n", failures, checks);
     else printf("All %d command checks passed\n", checks);
     return failures ? 1 : 0;
