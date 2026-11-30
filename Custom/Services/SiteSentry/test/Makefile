@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto
+.PHONY: all test clean tls arming proto osd samples
 all: test
-test: arming proto tls
+test: arming proto osd tls
 
 $(B):
 	@mkdir -p $(B)
@@ -46,8 +46,11 @@ tls: $(B)/tls_test $(B)/certs/ok
 	  sleep 1; $(B)/tls_test $(B)/certs/ca.pem $(B)/certs/other.pem $(PORT); r=$$?; kill %1 2>/dev/null; exit $$r
 
 # ---------- patch 2: reply commands and acks ----------
-$(B)/proto_test: proto_test.c $(SS)/ss_proto.c $(SS)/ss_proto.h $(SS)/ss_arming.c $(SS)/ss_arming.h $(CJSON_DIR)/cJSON.c | $(B)
-	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) proto_test.c $(SS)/ss_proto.c $(SS)/ss_arming.c $(CJSON_DIR)/cJSON.c -lm -o $@
+PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(CJSON_DIR)/cJSON.c
+PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h
+
+$(B)/proto_test: proto_test.c $(PROTO_DEPS) | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) proto_test.c $(PROTO_SRCS) -lm -o $@
 
 proto: $(B)/proto_test
 	@$(B)/proto_test
@@ -58,6 +61,21 @@ $(B)/arming_test: arming_test.c tz_fixtures.h $(SS)/ss_arming.c $(SS)/ss_arming.
 
 arming: $(B)/arming_test
 	@$(B)/arming_test
+
+# ---------- the on-screen display (OSD) and the power override ----------
+# -O2 here so the cost printed is close to the camera's own build (-O2 as well)
+$(B)/osd_test: osd_test.c tz_fixtures.h $(PROTO_DEPS) | $(B)
+	@$(CC) $(CFLAGS) -O2 -I$(SS) -I$(CJSON_DIR) osd_test.c $(PROTO_SRCS) -lm -o $@
+
+osd: $(B)/osd_test
+	@$(B)/osd_test
+
+$(B)/osd_sample: osd_sample.c $(SS)/ss_osd.c $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_arming.c | $(B)
+	@$(CC) $(CFLAGS) -O2 -I$(SS) osd_sample.c $(SS)/ss_osd.c $(SS)/ss_arming.c -o $@
+
+# sample photos with the OSD drawn by the camera's code: make samples PHOTO=x.jpg OUT=dir
+samples: $(B)/osd_sample
+	@python3 osd_samples.py $(PHOTO) $(OUT)
 
 clean:
 	rm -rf $(B)

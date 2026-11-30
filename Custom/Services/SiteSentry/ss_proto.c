@@ -71,6 +71,8 @@ static ss_cmd_type_t type_of(const char *t)
     if (strcmp(t, "report_health") == 0) return SS_CMD_REPORT_HEALTH;
     if (strcmp(t, "set_checkin_interval") == 0) return SS_CMD_SET_CHECKIN_INTERVAL;
     if (strcmp(t, "live_snapshots") == 0) return SS_CMD_LIVE_SNAPSHOTS;
+    if (strcmp(t, "set_osd") == 0) return SS_CMD_SET_OSD;
+    if (strcmp(t, "set_power") == 0) return SS_CMD_SET_POWER;
     return SS_CMD_UNKNOWN;
 }
 
@@ -129,6 +131,12 @@ bool ss_parse_command(const cJSON *obj, ss_command_t *c)
         break;
     case SS_CMD_LIVE_SNAPSHOTS:
         if (!ss_parse_live(obj, &c->u.live, c->reason, sizeof(c->reason))) c->valid = false;
+        break;
+    case SS_CMD_SET_OSD:
+        if (!ss_parse_osd(obj, &c->u.osd, c->reason, sizeof(c->reason))) c->valid = false;
+        break;
+    case SS_CMD_SET_POWER:
+        if (!ss_parse_power(obj, &c->u.power, c->reason, sizeof(c->reason))) c->valid = false;
         break;
     default:
         refuse(c, "unknown command");
@@ -513,5 +521,60 @@ bool ss_parse_live(const cJSON *obj, ss_live_cfg_t *out, char *reason, size_t rl
     if (!opt_int(obj, "duration_s", 0, SS_LIVE_DURATION_MAX_S, &v))
         return fail_with(reason, rlen, "duration_s must be 0 to 120");
     out->duration_s = (uint8_t)v;
+    return true;
+}
+
+/* ---------- the on-screen display and the power override ---------- */
+
+/* an optional true or false: absent or null keeps *val */
+static bool opt_bool(const cJSON *obj, const char *name, bool *val)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, name);
+    if (!v || cJSON_IsNull(v)) return true;
+    if (!cJSON_IsBool(v)) return false;
+    *val = cJSON_IsTrue(v);
+    return true;
+}
+
+static bool opt_name(const cJSON *obj, const char *name, char *out, size_t out_size, char *reason, size_t rlen)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, name);
+    out[0] = '\0';
+    if (!v || cJSON_IsNull(v)) return true;
+    char msg[SS_REASON_LEN];
+    if (!cJSON_IsString(v)) {
+        snprintf(msg, sizeof(msg), "%s must be text", name);
+        return fail_with(reason, rlen, msg);
+    }
+    if (strlen(v->valuestring) > SS_OSD_NAME_MAX_BYTES) {
+        snprintf(msg, sizeof(msg), "%s must be at most %d bytes", name, SS_OSD_NAME_MAX_BYTES);
+        return fail_with(reason, rlen, msg);
+    }
+    ss_osd_sanitize(v->valuestring, out, out_size, SS_OSD_NAME_MAX);
+    return true;
+}
+
+bool ss_parse_osd(const cJSON *obj, ss_osd_cfg_t *out, char *reason, size_t rlen)
+{
+    if (!out) return false;
+    ss_osd_defaults(out);   /* DECISION: a set_osd that leaves enabled out turns the OSD on */
+    if (!cJSON_IsObject(obj)) return fail_with(reason, rlen, "OSD settings are not an object");
+    if (!opt_bool(obj, "enabled", &out->enabled)) return fail_with(reason, rlen, "enabled must be true or false");
+    if (!opt_bool(obj, "show_logo", &out->show_logo)) return fail_with(reason, rlen, "show_logo must be true or false");
+    if (!opt_bool(obj, "show_time", &out->show_time)) return fail_with(reason, rlen, "show_time must be true or false");
+    if (!opt_name(obj, "site_name", out->site_name, sizeof(out->site_name), reason, rlen)) return false;
+    if (!opt_name(obj, "camera_name", out->camera_name, sizeof(out->camera_name), reason, rlen)) return false;
+    return true;
+}
+
+bool ss_parse_power(const cJSON *obj, ss_power_override_t *out, char *reason, size_t rlen)
+{
+    if (!out) return false;
+    *out = SS_POWER_OVERRIDE_AUTO;
+    const cJSON *p = cJSON_IsObject(obj) ? cJSON_GetObjectItemCaseSensitive(obj, "power") : NULL;
+    if (!cJSON_IsString(p) || !ss_power_override_parse(p->valuestring, out)) {
+        *out = SS_POWER_OVERRIDE_AUTO;
+        return fail_with(reason, rlen, "power must be auto, mains or battery");
+    }
     return true;
 }

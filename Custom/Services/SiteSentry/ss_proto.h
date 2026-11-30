@@ -25,6 +25,8 @@
 #include <stddef.h>
 #include "cJSON.h"
 #include "ss_arming.h"
+#include "ss_osd.h"
+#include "ss_power.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -49,6 +51,8 @@ typedef enum {
     SS_CMD_REPORT_HEALTH,        /* Lucas 2026-11-30: send a check-in with fresh health now */
     SS_CMD_SET_CHECKIN_INTERVAL, /* Lucas 2026-11-30: how often to check in */
     SS_CMD_LIVE_SNAPSHOTS,       /* Lucas 2026-11-30: a frame every few seconds, mains only */
+    SS_CMD_SET_OSD,              /* Lucas 2026-11-30: the bar the camera burns into every photo */
+    SS_CMD_SET_POWER,            /* Lucas 2026-11-30: power source override (auto, mains, battery) */
 } ss_cmd_type_t;
 
 /* ---------- patch 5: the site's arming schedule on the camera ---------- */
@@ -111,6 +115,20 @@ typedef struct {
     uint8_t duration_s;          /* how long; 0 stops a live view that is running */
 } ss_live_cfg_t;
 
+/* ---------- the on-screen display and the power override (Lucas, 2026-11-30) ---------- */
+
+#define SS_OSD_NAME_MAX_BYTES 200   /* a name longer than this (in UTF-8 bytes) is refused */
+
+/**
+ * Reads a set_osd payload (also used to reload the saved copy): enabled, show_logo and
+ * show_time (true or false, default true), site_name and camera_name (text, default empty;
+ * made drawable and cut to SS_OSD_NAME_MAX characters).
+ */
+bool ss_parse_osd(const cJSON *obj, ss_osd_cfg_t *out, char *reason, size_t reason_len);
+
+/** Reads a set_power payload: "power": "auto", "mains" or "battery" (required). */
+bool ss_parse_power(const cJSON *obj, ss_power_override_t *out, char *reason, size_t reason_len);
+
 void ss_checkin_defaults(ss_checkin_cfg_t *c);
 bool ss_parse_checkin(const cJSON *obj, ss_checkin_cfg_t *out, char *reason, size_t reason_len);
 bool ss_parse_live(const cJSON *obj, ss_live_cfg_t *out, char *reason, size_t reason_len);
@@ -137,6 +155,8 @@ typedef struct {
         ss_detect_cfg_t detect;
         ss_checkin_cfg_t checkin;
         ss_live_cfg_t live;
+        ss_osd_cfg_t osd;
+        ss_power_override_t power;
     } u;
 } ss_command_t;
 
