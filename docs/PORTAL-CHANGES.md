@@ -1,4 +1,4 @@
-# Portal changes needed for SiteSentry firmware us-v4.3.1-5
+# Portal changes needed for SiteSentry firmware us-v4.3.1-6
 
 For the SiteSentry portal team. The firmware fork (`docs/SITESENTRY.md` has the full detail and
 every payload) adds things the portal does not handle yet. Until these are made, a fork camera
@@ -82,6 +82,7 @@ evidence regardless); the event's outcome must keep "events only move up", as it
 - New in us-v4.3.1-2: `sitesentry.osd` (true when the photo label is on).
 - New in us-v4.3.1-3: `sitesentry.osd_size` (`small`, `medium` or `large`) and
   `sitesentry.osd_live_view` (true when the label is also on the camera's live video stream).
+- New in us-v4.3.1-6: `sitesentry.live_stream` and `sitesentry.live_stream_reason` (section 13).
 - `failed_command_ids` entries are always `{ "id", "reason" }` objects.
 - New optional top-level `sitesentry` object: `armed` (true, false or null), `schedule`
   (`none`, `ok`, `expired`, `clock_not_set`), `detect`, `record_while_disarmed`, `power_mode`
@@ -109,6 +110,7 @@ the same limits (safety rule 6). Defaults in brackets apply when a field is left
 | `live_snapshots` | `interval_s` (2), `duration_s` (60) | `interval_s` 1 to 10, `duration_s` 0 to 120 (0 stops) | Staff and client admins, from a "Live view" button |
 | `set_osd` | `enabled` (true), `site_name` (""), `camera_name` (""), `show_logo` (true), `show_time` (true); from us-v4.3.1-3 `size` and `live_view` (left out: the camera keeps its own) | names: text, at most 200 bytes (the camera keeps 40 characters); the switches: true or false; `size`: `small`, `medium` or `large` | Queued by the server (section 9) |
 | `set_power` | `power` (required) | `auto`, `mains` or `battery`; `solar` from us-v4.3.1-5 only (section 12) | Staff (sections 10 and 12) |
+| `live_stream` | `url`, `key`, `duration_s` (120); or `stop: true` | section 13 (us-v4.3.1-6 only) | Staff and client admins, from a "Live video" button |
 
 Existing commands are unchanged (`capture` 1 to 3, `set_check_time` HH:MM, `set_confidence`
 0.30 to 0.90, `reboot`). `upload_original` is answered failed, "not supported yet", until
@@ -541,3 +543,144 @@ Parsing `power_source` and `power_override` `solar` and `clips_state` (each valu
 unknown); `set_power` `solar` accepted only for `us-v4.3.1-5` or later and audited; the Live
 view and Alarm clips controls offered for `solar`; the detect-mode battery warning not raised
 for `solar`; the clips paused line for `paused_low_battery`.
+
+## 13. Live video on demand (`live_stream`, us-v4.3.1-6)
+
+Lucas, 2026-11-30: the bench camera streamed through its stock RTMP setting to our MediaMTX
+server, `video.unifiedsec.com.au`, and WebRTC playback had about 1 second of delay, but stock RTMP
+streams all the time once switched on. From us-v4.3.1-6 the portal starts the camera's stream only
+while someone watches, to an address it gives each time, and the camera stops it by itself. The
+full camera side is in `docs/SITESENTRY.md`, "Live video on demand (9006)".
+
+### 1. The command (`src/gateway/types.ts`, `src/commands/validate.ts`, `src/gateway/ne301/reply.ts`)
+
+Start (in the reply's `commands`, like every command):
+
+```json
+{ "id": "<new uuid>", "type": "live_stream",
+  "url": "rtmps://video.unifiedsec.com.au:1936/live",
+  "key": "<camera_id>?user=cam&pass=<token>",
+  "duration_s": 120 }
+```
+
+Stop:
+
+```json
+{ "id": "<new uuid>", "type": "live_stream", "stop": true }
+```
+
+Validate to exactly the camera's limits (safety rule 6); the camera refuses anything else with
+the reason in brackets:
+
+| Field | Limits | Camera's reason when refused |
+|---|---|---|
+| `url` | `rtmp://` or `rtmps://` (lower case), host name, optional `:port` 1 to 65535, `/` and one application name of letters, digits, `.`, `_`, `-` (optional `/` after it); nothing else (no path, query, fragment or `user@`); at most 200 bytes | "url must be rtmp:// or rtmps://, host and app only" |
+| `key` | 1 to 255 bytes, printable ASCII (0x21 to 0x7E), no space, no `/` | "key must be 1 to 255 printable characters, no space or /" |
+| `duration_s` | whole number 30 to 600; left out: 120 | "duration_s must be 30 to 600" |
+| `stop` | `true` or `false`; with `true`, `url`, `key` and `duration_s` are ignored | "stop must be true or false" |
+
+- The camera publishes to `url + "/" + key`: `rtmps://video.unifiedsec.com.au:1936/live/<camera_id>?user=cam&pass=<token>`,
+  which MediaMTX reads as path `live/<camera_id>` with the credentials in the query. Make the
+  token URL safe (letters, digits, `-`, `_`; for example 32 random bytes in base64url): no `/`,
+  no space, no `&` or `=` inside it.
+- **The token must stay valid for the whole stream, not one connection.** After a network drop the
+  camera reconnects with the same URL and key, up to 10 times, 5 seconds apart. Suggested: a
+  random token per start, accepted by MediaMTX's auth hook for publishing to `live/<camera_id>`
+  only, until `issued_at + duration_s + 60 s`, then never again. Store it hashed with the session.
+- Use `rtmps://` (port 1936). The camera checks the server's certificate exactly as the webhook's:
+  it must chain to a built-in root (Let's Encrypt ISRG X1 and X2 are there) and be issued for the
+  URL's host. **MediaMTX must serve `fullchain.pem`**. Never give the camera an IP address.
+- Offer the button only for a camera reporting `fw_version` `us-v4.3.1-6` or later, with
+  `power_source` `mains` or `solar` and `sitesentry.power_mode` `full_speed`. An older fork camera
+  answers `failed_command_ids` `{ "id", "reason": "unknown command" }`.
+- **Audit every `live_stream`** (safety rule 8): who started or stopped live video on which
+  camera, when, and for how long. Never write the token to the audit log or any log.
+
+### 2. What the camera answers
+
+- **Acked when accepted** (`ack_command_ids`): the camera has taken the stream on. Whether it
+  connected is in `sitesentry.live_stream` (below), not in the ack.
+- **Refused at once** (`failed_command_ids`) with one of:
+  - "the camera is on battery power, live video needs mains power" (it acts on battery after the
+    power override; `solar` is allowed)
+  - "the camera is in low power mode, set Power mode to Full speed"
+  - "the installer's RTMP stream is on, switch it off on the camera" (the camera's own RTMP setting
+    is streaming; the portal's address never replaces it)
+  - the field reasons in the table above
+- A stop is always acked, also when nothing was streaming.
+- As every command, an `id` is acted on once: resending the same `id` does not restart anything.
+
+### 3. The state (`src/gateway/ne301/parse.ts`)
+
+In the upload's `sitesentry` block (sent while `live_stream` is not `off`, and with every block):
+
+```json
+"sitesentry": { "...": "...", "live_stream": "failed",
+                "live_stream_reason": "the video server's certificate was refused" }
+```
+
+| `live_stream` | Meaning | Show (viewer) |
+|---|---|---|
+| `off` (or the field or block missing) | no stream | the Live video button |
+| `starting` | connecting, or reconnecting after a drop | "Starting live video..." with a spinner |
+| `on` | the camera is publishing | the player |
+| `failed` | given up; `live_stream_reason` says why (kept until the next `live_stream`) | "Live video could not start: <reason>" and a Try again button |
+
+`live_stream_reason` values: "could not reach the video server", "the video server's certificate
+was refused", "the video server refused the stream, check the stream key", "the connection to the
+video server was lost", "not enough memory on the camera for the stream", "the camera's video
+stream did not start", "the stream was stopped on the camera's web page", "the installer's RTMP
+stream is on, switch it off on the camera", "the camera is on battery power, live video needs
+mains power", "the camera is in low power mode, set Power mode to Full speed", "the stream could not
+be started". Keep an unknown value as text. Raise a staff warning (not an alert) for the
+certificate and refused reasons: they mean MediaMTX or the token handling needs fixing.
+
+**The camera sends a check-in straight away when the stream goes `on` or `failed`**, so the portal
+hears within a second or two. A stream that ends because its time ran out goes `off` with no
+check-in of its own.
+
+### 4. The flow (`app/` camera page, `src/gateway/ne301/`)
+
+1. A viewer presses **Live video**. The server makes a token, queues `live_stream` with
+   `duration_s` 120 (suggested), audits it, and shows "Starting live video...". The command
+   reaches a mains camera at its next check-in: **within about 10 seconds** (`mains_s`; 5 at the
+   least, at the cost of data). On solar it waits for the next check-in (`battery_s`, 30 minutes
+   by default): suggested, do not offer the button for solar cameras unless their `battery_s` is
+   short, or say "Starts at the camera's next check-in, within N minutes".
+2. Meanwhile the player opens MediaMTX's WebRTC reader for `live/<camera_id>` (with a separate,
+   read-only token) and waits for the publisher; it can also watch for `live_stream: "on"`.
+3. **While the viewer stays**, send the **same `url` and `key`** again with a **new `id`** before the
+   time runs out (for example every 60 seconds with `duration_s` 120): the camera restarts its
+   timer without interrupting the stream. A different key makes the camera reconnect (a pause).
+4. When the viewer leaves (page closed, Stop pressed, or no heartbeat from the page for 30
+   seconds), queue `{ "stop": true }` and expire any queued `live_stream` starts for that camera.
+   The camera stops by itself at `duration_s` anyway, so a lost stop costs at most that much
+   streaming.
+5. When several people watch the same camera, keep one session: extend it, and stop only when the
+   last viewer leaves.
+
+As with `set_schedule`, when a newer `live_stream` is queued for a camera, expire older queued
+ones, so a stale start never follows a stop.
+
+### 5. Data and cost
+
+The stream is about 1.8 Mbit/s, about 13.5 MB a minute: 27 MB for a 2 minute view, 135 MB at the
+600 second limit. **Lucas to decide the longest view on 4G sites** (the portal can send a smaller
+`duration_s` and stop extending after a limit), and whether client admins may use it on 4G.
+
+### 6. Faster start (not built)
+
+Today a command waits for the camera's next check-in. The stock firmware has an MQTT client that,
+on a mains camera in Full speed, stays connected to a broker; a "check in now" message would bring
+the `live_stream` in under a second. It needs a broker and changes on both sides: a decision for
+Lucas (`docs/SITESENTRY.md`, "Speed").
+
+### 7. Tests for the portal
+
+`validate.ts`: every limit in the table (URL forms accepted and refused, key length 255 and 256,
+space and `/` refused, `duration_s` 29, 30, 600, 601 and 30.5), `stop`; the reply builder (one
+`live_stream`, older ones expired, the token never logged); parsing `live_stream` and
+`live_stream_reason` (each value, missing, unknown); the button offered only for us-v4.3.1-6 on
+mains or solar in Full speed; the extend loop sends the same key with a new id; stop when the last
+viewer leaves; the MediaMTX auth hook (right token publishes to its own path only, a wrong or
+expired token is refused, the same token accepted again within the session); audit rows.

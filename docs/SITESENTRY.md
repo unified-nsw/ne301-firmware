@@ -8,8 +8,9 @@ to recover a camera that will not start, and how to test it on the bench.
 **Only one camera runs this firmware: the bench camera** (build 4.3.1.9002 tested by Lucas on
 30 Nov: detection works and the label is on every photo; build 9003, release `us-v4.3.1-3`, is on
 it now: detect mode on mains with the photo label and check-ins every 10 seconds; build 9004,
-release `us-v4.3.1-4`, adds alarm clips, and build 9005, release `us-v4.3.1-5`, adds the
-Solar power setting; neither has run on a camera yet).
+release `us-v4.3.1-4`, adds alarm clips, build 9005, release `us-v4.3.1-5`, adds the
+Solar power setting, and build 9006, release `us-v4.3.1-6`, adds live video on demand; none of
+these three has run on a camera yet).
 Everything was compiled with CamThink's own toolchain and the parts that do not need hardware
 were tested on a computer. Every item in the bench test plan below must pass before a second
 camera gets this firmware.
@@ -29,13 +30,14 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 8. [The photo label (OSD)](#the-photo-label-osd)
 9. [The power source setting](#the-power-source-setting)
 10. [Alarm clips](#alarm-clips)
-11. [What the camera stores](#what-the-camera-stores)
-12. [Building](#building)
-13. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-14. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-15. [Bench test plan](#bench-test-plan)
-16. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-17. [Licence](#licence)
+11. [Live video on demand (9006)](#live-video-on-demand-9006)
+12. [What the camera stores](#what-the-camera-stores)
+13. [Building](#building)
+14. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+15. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+16. [Bench test plan](#bench-test-plan)
+17. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+18. [Licence](#licence)
 
 ## What the fork does
 
@@ -56,6 +58,7 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 | Lucas, 30 Nov | Smaller photo label (small, medium, large; small by default), the band only behind the text, and the same label on the camera's live video stream (`set_osd` `size` and `live_view`, web page) | Built (9003), compiled, host tested, sample images checked |
 | Lucas, 30 Nov | Alarm clips: a 10 second H.264 clip of each detect burst (2 s before, 8 s after), kept on the SD card or flash, uploaded straight to Storage through a one-time address from the portal (`set_clips`, `clip_upload`, `clips_waiting`, `clip_done`, `clips_lost`; web page switch) | Built (9004), compiled, host tested, MP4s made from a real H.264 stream checked with ffprobe and played in Chrome |
 | Lucas, 30 Nov | Solar power setting (`set_power` `solar`, web page): detect mode and clips keep running at night, the battery is reported, check-ins at the battery interval, clips pause below 30% battery until 40% (`sitesentry.clips_state`) | Built (9005), compiled, host tested |
+| Lucas, 30 Nov | Live video on demand (`live_stream`): the camera's RTMP push to an address the portal gives, only while someone watches, stopping by itself; `rtmps://` with the webhook's certificate checks (`sitesentry.live_stream`) | Built (9006), compiled, host tested (the camera's own RTMP code published a real H.264 stream over `rtmp://` and `rtmps://` to an RTMP server on the build computer) |
 
 The code is in `Custom/Services/SiteSentry/` (new files) with small, marked hooks in the webhook
 service, the capture path (`system_service.c`), the upload queue and the service list.
@@ -85,8 +88,11 @@ service, the capture path (`system_service.c`), the upload queue and the service
   the logo, the device name (until the portal sends the site and camera names) and the time.
   Lucas decided the camera draws it, so it is on by default; `set_osd` or the web page turns it
   off. From 9003 the camera's live view (and RTSP and RTMP) carries the same label.
+- **The camera's own RTMP setting** (Application Management, RTMP) works as before, and from
+  9006 also accepts `rtmps://` (stock firmware refused it), with the webhook's certificate checks.
+  Its log line "Connecting to ..." now hides the stream key.
 
-No detect loop, no check-ins and no live view run until the portal turns them on.
+No detect loop, no check-ins, no live view and no live video run until the portal turns them on.
 
 ## Reply commands
 
@@ -126,6 +132,7 @@ Rules the camera keeps:
 | `set_osd` | `enabled` (true), `site_name` (""), `camera_name` (""), `show_logo` (true), `show_time` (true), `size` (`small`, `medium`, `large`; 9003), `live_view` (true; 9003) | Sets the photo label, see [below](#the-photo-label-osd). Each `set_osd` replaces the whole label setting, except `size` and `live_view`, which keep the camera's value when left out | a switch that is not true or false; a name that is not text or is over 200 bytes; a size that is not small, medium or large |
 | `set_power` | `power`: `"auto"`, `"mains"`, `"battery"` or (9005) `"solar"` (required) | Sets the power source the camera acts on, see [below](#the-power-source-setting) | any other value: "power must be auto, mains, battery or solar" (9002 to 9004 refuse `solar` with "power must be auto, mains or battery") |
 | `set_clips` | `enabled` (required), `duration_s` 5 to 15 (10), `pre_s` 0 to 3 (2), `max_mb` 1 to 8 (4) (9004) | Turns alarm clips on or off, see [below](#alarm-clips). A field left out takes its default | a value outside its range; turning clips on while the camera acts on battery power ("the camera is on battery power, clips need mains power"); accepted on solar (9005), even with the battery low (clips then wait for 40%) |
+| `live_stream` | start: `url` (`rtmp://` or `rtmps://`, host and app), `key` (1 to 255 characters), `duration_s` 30 to 600 (120); or `stop: true` (9006) | Streams the camera's live video to that address until `duration_s` runs out or a stop arrives, see [below](#live-video-on-demand-9006). A new start replaces a running one and restarts the timer | the camera acts on battery, or is in Low power mode; the installer's own RTMP stream is running; a field outside its limits |
 
 Examples, as the portal would send them:
 
@@ -141,7 +148,9 @@ Examples, as the portal would send them:
   { "id": "c-8", "type": "live_snapshots", "interval_s": 2, "duration_s": 60 },
   { "id": "c-9", "type": "set_osd", "site_name": "Test Yard", "camera_name": "Sim Camera" },
   { "id": "c-10", "type": "set_power", "power": "mains" },
-  { "id": "c-11", "type": "set_clips", "enabled": true, "duration_s": 10, "pre_s": 2 }
+  { "id": "c-11", "type": "set_clips", "enabled": true, "duration_s": 10, "pre_s": 2 },
+  { "id": "c-12", "type": "live_stream", "url": "rtmps://video.unifiedsec.com.au:1936/live",
+    "key": "cam-7f3a?user=cam&pass=<one-time token>", "duration_s": 120 }
 ] }
 ```
 
@@ -243,8 +252,10 @@ schedule), `schedule` (`none`, `ok`, `expired`, `clock_not_set`), `detect`,
 `record_while_disarmed`, `power_mode` (`full_speed` or `low_power`), `osd` (the photo label is
 on; 9002 on), `osd_size` and `osd_live_view` (9003 on), `clips` (alarm clips are on; 9004 on),
 `clips_state` (9005 on: `off`, `on`, `paused_on_battery` or `paused_low_battery`, see
-[Solar](#solar-9005)), and `live` and `safe_mode` when they apply. For staff screens and the
-ingest log; nothing depends on it.
+[Solar](#solar-9005)), `live_stream` (9006 on: `off`, `starting`, `on` or `failed`) with
+`live_stream_reason` when failed (see [Live video on demand](#live-video-on-demand-9006)), and
+`live` and `safe_mode` when they apply. The block is also sent while `live_stream` is not `off`.
+For staff screens and the ingest log; nothing depends on it.
 
 ## Patch 5: the schedule on the camera
 
@@ -869,6 +880,184 @@ carries on." API: `POST /api/v1/sitesentry/settings` with `{ "clips_enabled": tr
   "... the portal has it, removed from the camera", "... Storage answered 403: ...",
   "... upload not answered (-3), gave way to a detect burst", "... given up: <reason>"
 
+## Live video on demand (9006)
+
+**Lucas, 30 Nov:** the camera's stock RTMP push (Application Management, RTMP on the camera's web
+page) streams all the time once switched on. On the bench it streamed to our MediaMTX server,
+`video.unifiedsec.com.au`, and WebRTC playback had about 1 second of delay. `live_stream` lets the
+portal start that stream only while someone is watching, to an address it gives each time, and
+the camera stops it by itself when the time runs out.
+
+### The command
+
+```json
+{ "id": "<new uuid>", "type": "live_stream",
+  "url": "rtmps://video.unifiedsec.com.au:1936/live",
+  "key": "cam-7f3a?user=cam&pass=<one-time token>",
+  "duration_s": 120 }
+
+{ "id": "<new uuid>", "type": "live_stream", "stop": true }
+```
+
+| Field | Rule | Refused with |
+|---|---|---|
+| `url` | `rtmp://` or `rtmps://` (lower case), a host name (or IP address), an optional port 1 to 65535, then one application name (letters, digits, `.`, `_`, `-`; an optional `/` after it) and nothing else: no path, query or `user@`. At most 200 bytes | "url must be rtmp:// or rtmps://, host and app only" |
+| `key` | the stream name with its query, 1 to 255 bytes of printable ASCII, no space and no `/` (librtmp would read a `/` as part of the application name) | "key must be 1 to 255 printable characters, no space or /" |
+| `duration_s` | whole number 30 to 600; left out: 120 | "duration_s must be 30 to 600" |
+| `stop` | `true` stops a running stream (url and key are not read); `false` or left out is a start | "stop must be true or false" |
+
+The camera publishes to `url + "/" + key`, for example
+`rtmps://video.unifiedsec.com.au:1936/live/cam-7f3a?user=cam&pass=...`: MediaMTX reads that as the
+path `live/cam-7f3a` with the credentials in the query.
+
+- **Acked when accepted.** The command is answered in `ack_command_ids` as soon as the camera has
+  taken it on; whether the stream then connects is reported in `sitesentry.live_stream`. It is
+  refused at once (`failed_command_ids`) when the camera acts on battery power ("the camera is on
+  battery power, live video needs mains power"), is in Low power mode ("the camera is in low power
+  mode, set Power mode to Full speed"), or the installer's own RTMP stream is running ("the
+  installer's RTMP stream is on, switch it off on the camera").
+- **DECISION (brief): the same power gate as detect mode**: mains, or solar from the override
+  (`set_power`), never battery. DECISION: also Power mode Full speed, as live snapshots (in Low
+  power mode the camera sleeps once its wake-up task is done). The gate is checked again four
+  times a second while streaming: a camera that goes on battery stops the stream (`failed`, with
+  the battery reason).
+- **The timer.** The stream stops `duration_s` after the command was accepted (DECISION: the time
+  spent connecting counts, so the end is predictable for the portal). Then `live_stream` is `off`
+  (not `failed`), and no check-in is sent for it (the portal knows the duration it asked for).
+- **A new start while one runs** replaces the URL and key and restarts the timer: the camera
+  disconnects and connects to the new address. DECISION: when the URL and key are exactly the same
+  as the running stream's, only the timer restarts and the stream is not interrupted. So the
+  portal keeps a stream going while the viewer stays by sending the same command again (with a new
+  `id`) before it runs out.
+- **Stop** ends it at once (when the reply carrying it arrives). A stop when nothing runs is acked.
+- **Each command id is acted on at most once**, as every command: a resent start does not
+  reconnect and does not restart the timer (send a new id for that).
+
+### What the portal sees
+
+`sitesentry.live_stream` in every upload and check-in (the block is sent while it is not `off`, and
+whenever it is sent anyway):
+
+| Value | Meaning |
+|---|---|
+| `off` | no stream (also when the `sitesentry` block or the field is missing) |
+| `starting` | connecting, or reconnecting after the link dropped |
+| `on` | streaming |
+| `failed` | given up; `live_stream_reason` says why. Stays until the next `live_stream` |
+
+**A check-in is sent at once when the stream goes `on` or `failed`** (brief), so the portal knows
+within a second or two, whatever the check-in interval.
+
+`live_stream_reason` values: "could not reach the video server", "the video server's certificate
+was refused", "the video server refused the stream, check the stream key", "the connection to the
+video server was lost" (after the RTMP push's own reconnects, 10 tries 5 seconds apart), "not
+enough memory on the camera for the stream", "the camera's video stream did not start", "the
+stream was stopped on the camera's web page", "the installer's RTMP stream is on, switch it off on
+the camera", the two power reasons above, and "the stream could not be started" for anything else.
+
+### How it runs on the camera
+
+- **The same stream as everything else.** The camera has one H.264 encoder (1280x720, about 30
+  frames a second, a key frame every second, about 1.8 Mbit/s). The web page live view, RTSP,
+  RTMP and alarm clips all follow it through the video hub, so the portal's stream shows exactly
+  what the live view shows, **photo label included** (9003). The hub has room for all four at once
+  (web live view, RTMP, RTSP, clips).
+- **Clips and detect mode carry on.** DECISION: unlike live snapshots (which pause the detect loop),
+  a live stream does not stop detection: detect looks are photos through the normal capture path,
+  and alarm clips copy frames from the same stream the RTMP push sends. While a stream runs the
+  video pipeline is on (as for clips or a web live view).
+- **It is CamThink's own RTMP push** (`rtmp_service`), with one addition: a stream for the portal.
+  It connects, sends SPS and PPS and every frame, and reconnects after a drop (10 tries 5 seconds
+  apart), exactly as the installer's stream does. Connecting runs in its own small task, so the
+  uploads, check-ins and the detect loop never wait for the video server.
+- **The installer's RTMP settings are never touched.** The portal's address is held in memory only:
+  it is never written to flash, never replaces the URL, stream key or switch an installer set on
+  the camera's web page, and is wiped from memory when the stream ends. DECISION: the installer's
+  own stream wins: while it runs, `live_stream` is refused. If the installer's switch is on but its
+  stream is still waiting to start (no network yet), it waits for the portal's stream to end and
+  then starts. While the portal's stream runs, the camera's RTMP page shows it as streaming, and
+  pressing stop there ends it (reported `failed`, "the stream was stopped on the camera's web page").
+- **Never logged in full.** Every log line shows the address with the key's query values hidden
+  except `user`: `rtmps://video.unifiedsec.com.au:1936/live/cam-7f3a?user=cam&pass=***`. A key with
+  no query (a stock style stream key) is hidden whole. The stock RTMP push's own "Connecting to ..."
+  line is masked the same way, and CamThink's publisher no longer logs the URL.
+
+### rtmps:// (TLS)
+
+**Supported, with the same certificate checks as the webhook.** CamThink's RTMP client is librtmp
+(rtmpdump), whose TLS support needs PolarSSL, GnuTLS or OpenSSL; it is built with `NO_CRYPTO`, so
+stock firmware refused `rtmps://` ("no SSL/TLS support"). The camera already links mbedTLS 3.6 for
+the webhook and the clip upload, so the fork adds:
+
+- a small hook in librtmp (`RTMP_SetTLSOps` in `rtmp.h`): after librtmp opens the TCP connection
+  for an `rtmps://` URL, the handshake and every read and write go through the hook;
+- `ss_rtmps.c`, which fills the hook with mbedTLS: `MBEDTLS_SSL_VERIFY_REQUIRED`, the URL's host
+  name for SNI and the name check, and the built-in root bundle (ISRG X1 and X2 for Let's Encrypt,
+  GlobalSign R3, DigiCert G2, GTS R1 and R4), the webhook's exact settings. DECISION: the built-in
+  roots only, as the clip upload: a custom CA loaded for the portal's own host would not cover the
+  video server. A refused certificate is logged as the webhook's is: "RTMPS: server certificate
+  refused for video.unifiedsec.com.au (verify flags 0x8)".
+
+Cost: about 2 KB of code (no new library); the whole feature added 10,600 bytes to the App. Let's
+Encrypt issues for `video.unifiedsec.com.au`, which the bundle covers. **MediaMTX must serve the full
+chain** (`fullchain.pem`, not `cert.pem`): the camera holds only the roots. As for the webhook, an
+expired certificate is not refused (mbedTLS is built without date checks). TLS 1.2, as the
+camera's mbedTLS configuration allows.
+
+**Checked on the build computer** (`make -C Custom/Services/SiteSentry/test`, `rtmps_e2e.sh`): the
+camera's own librtmp, CamThink's publisher (the code `rtmp_service` uses) and `ss_rtmps.c`, built
+for the computer, published a real H.264 stream shaped like the camera's, with a portal style key,
+at real time: over `rtmp://` to ffmpeg as an RTMP server, and over `rtmps://` through a TLS front
+(as MediaMTX's rtmps listener is) with an ECDSA certificate under an RSA root (like Let's
+Encrypt's). Both times the server received all 150 frames, each decoding to exactly the source's
+frame. A wrong host name, the server's IP address instead of its name, an unknown root and
+unreadable roots were refused; the stream password appeared in no output. Not checked here: the
+camera's own network stack and encoder, and MediaMTX itself (bench steps below).
+
+Also: the installer's own RTMP setting now accepts `rtmps://` too, with the same checks.
+
+### Speed: how fast a stream starts
+
+The camera only hears commands in the replies to its own uploads and check-ins, so a `live_stream`
+waits for the next one: on mains with check-ins every `mains_s` (10 seconds by default, 5 at the
+least), the stream starts within about 1 to 12 seconds of the press (connecting takes about a
+quarter of a second on the build computer and is expected to take a second or two over 4G with
+TLS; the first picture follows at the next key frame, within a second).
+On solar, check-ins are every `battery_s` (30 minutes by default), so **a Live video button is of
+little use on a solar camera** unless it already checks in often.
+
+**A faster path (not built).** The stock firmware has an MQTT client (Application Management,
+MQTT): it connects to a broker, subscribes to a control topic and acts on `capture`, `sleep` and
+`task_completed`, answering on an "up" topic. The fork does not use it (patch 2 replaced it with
+reply commands). On a mains camera in Full speed the client stays connected, so a message from a
+broker reaches the camera in well under a second: the portal could publish "check in now" and the
+camera would fetch its commands at once. The web page's **Remote Control** ("wake up device via
+MQTT") is a different thing: on a battery camera in Low power mode the Wi-Fi module keeps the MQTT
+connection while the camera sleeps and wakes it on a message; CamThink's note says it works only
+over the built-in Wi-Fi, not 4G or PoE, and it cannot send photos while the camera is woken that
+way. Building the MQTT path needs a broker, a "check in now" message in the fork and its handling
+in the portal: a decision for Lucas.
+
+### Data and memory
+
+- **Data:** the stream is about 1.8 Mbit/s, about 13.5 MB a minute on 4G: about 27 MB for the
+  default 2 minutes, 135 MB for the 10 minute limit. **Lucas to decide the longest `duration_s`
+  the portal offers on 4G sites.**
+- **Memory while streaming:** CamThink's RTMP push keeps a send queue of 8 frames of up to 512 KB
+  (4 MB from the 24 MB PSRAM pool), freed when the stream ends; with clips on, their rolling
+  buffer (4 MB) is beside it. If the pool cannot spare it, the start fails with "not enough
+  memory on the camera for the stream". The connecting task's stack (16 KB) and, DECISION, the
+  RTMP push's send and auto-start tasks' stacks (8 KB to 16 KB each, for the TLS handshake during a
+  reconnect) are fixed in PSRAM: no flash, nothing from the pool.
+
+### The camera's log
+
+- "SiteSentry: live video asked for, rtmps://video.unifiedsec.com.au:1936/live/cam-7f3a?user=cam&pass=*** for 120 s"
+- "SiteSentry: live video connecting to ...", "Starting RTMP stream (async mode) for the SiteSentry
+  portal", "SiteSentry: live video on (connected in N ms)"
+- "SiteSentry: live video to ... failed: could not reach the video server"
+- "SiteSentry: live video off" (time up or stop), "SiteSentry: live video stopped: <reason>"
+
 ## What the camera stores
 
 One file on the camera's internal flash, `/sitesentry.json`, written only when something
@@ -887,6 +1076,7 @@ changes (a command arrives or is reported), never on a timer:
 ```
 
 Alarm clips (9004) are kept in `/clips/` on the SD card or flash, see [Alarm clips](#alarm-clips).
+The live video address and stream key (9006) are never stored: they live in memory for one stream.
 
 `schedule`, `detect`, `checkin`, `osd`, `power` and `clips` are the command payloads as received, read again with the
 same code at start-up. A damaged file is treated as empty (stock behaviour). Deleting it from
@@ -903,16 +1093,16 @@ See `docs/SITESENTRY-BUILD.md`. In short, from the repository root:
 
 ```bash
 docker run --rm -v "$(pwd)":/workspace camthink/ne301-dev@sha256:ca9d23863cb09d571380ee94f140f440be3015c084c161a0863274595620b59a \
-  bash -c "make pkg VERSION_BUILD=9005"
-make -C Custom/Services/SiteSentry/test      # host-side tests: arming, commands, label, check-ins, clips, TLS
+  bash -c "make pkg VERSION_BUILD=9006"
+make -C Custom/Services/SiteSentry/test      # host-side tests: arming, commands, label, check-ins, clips, live video, TLS, RTMPS
 ```
 
 The files Lucas needs are in `build/`:
 
-- `ne301_App_signed_v4.3.1.9005_pkg.bin`: the firmware (App), release `us-v4.3.1-5`.
-- `ne301_Web_v1.5.0.9005_pkg.bin`: the rebranded web pages with the SiteSentry tab. **Load it
-  with the 9005 App**: the 9005 tab adds the Solar choice, which a 9004 App refuses (the 9004
-  web package on a 9005 App works, without the Solar choice).
+- `ne301_App_signed_v4.3.1.9006_pkg.bin`: the firmware (App), release `us-v4.3.1-6`.
+- `ne301_Web_v1.5.0.9005_pkg.bin`: the rebranded web pages with the SiteSentry tab. 9006 does not
+  change the web pages, so the 9005 web package is the current one (`make pkg` builds it again
+  under the same name). A camera that already has it needs only the App.
 
 Never load the FSBL, the Wi-Fi package, the model or `pkg-bundle` from this repository: they
 are unchanged from CamThink's release, and the bundle writes every partition with no way back.
@@ -936,17 +1126,18 @@ Before you start:
 1. Connect the computer to the camera's Wi-Fi hotspot (or its network) and open its web page.
    Sign in.
 2. Go to **System Settings**, then **Firmware Upgrade**, then click **Import Firmware**.
-3. Click the **APP File** area and choose `ne301_App_signed_v4.3.1.9005_pkg.bin`.
+3. Click the **APP File** area and choose `ne301_App_signed_v4.3.1.9006_pkg.bin`.
 4. Wait for the upload to finish, then click **Confirm Burn**.
 5. The camera restarts by itself. After 5 to 15 seconds, reconnect to it and sign in again.
-6. **Device Information** should show Software Version `4.3.1.9005`. (The firmware's own name,
-   `us-v4.3.1-5`, is what it reports to the portal.)
+6. **Device Information** should show Software Version `4.3.1.9006`. (The firmware's own name,
+   `us-v4.3.1-6`, is what it reports to the portal.)
 
 The new App goes into the camera's other firmware slot. If it fails to start several times in a
 row, the camera goes back to the previous App by itself. That only covers a fault early in
 start-up; anything later needs the ST-Link (see Recovery).
 
-**The web pages** (load them after the App; the 9005 SiteSentry tab needs the 9005 App):
+**The web pages** (load them after the App; the 9005 SiteSentry tab needs a 9005 or later App;
+skip this when the camera already has the 9005 web package):
 
 1. Same page: **System Settings, Firmware Upgrade, Import Firmware**.
 2. Choose `ne301_Web_v1.5.0.9005_pkg.bin` (the dialog takes it as the web package) and confirm.
@@ -1004,7 +1195,7 @@ ingest log. Stop at the first failure.
 **B. Stock behaviour unchanged with nothing configured** (load the App and web package)
 
 2. The camera starts, the web page loads and you can sign in. Device Information shows
-   `4.3.1.9005` and "SiteSentry, firmware by CamThink".
+   `4.3.1.9006` and "SiteSentry, firmware by CamThink".
 3. Every stock setting is still there (Wi-Fi, Webhook, timer, AI, power mode).
 4. Take a photo from the web page: it reaches the portal, with `ai_result` filled in (stock
    sent null in instant mode), a long `image_id`, and a `health` block.
@@ -1280,6 +1471,53 @@ fitted and USB-C into the main board standing in for the panel)
 97. 24 hours on solar outdoors (or a day and a night on the bench pattern): detect mode and clips
     run through the night, no restarts, the battery level in the portal follows the day.
 
+**R. Live video on demand (9006)** (bench camera on mains with Power source Mains, Full speed,
+check-ins every 10 seconds; the camera's own RTMP switch off. MediaMTX on
+`video.unifiedsec.com.au` with an `rtmps` listener on 1936 serving the Let's Encrypt **full chain**,
+and a publish user `cam` whose password the portal (or Lucas, by hand) sets. Until the portal has
+section 13 of `docs/PORTAL-CHANGES.md`, send the commands from a test reply)
+
+98. Load 9006 (App only; the 9005 web package stays). Device Information shows `4.3.1.9006`;
+    uploads say `fw_version` `us-v4.3.1-6`. Nothing streams: MediaMTX shows no publisher.
+99. Send `live_stream` with `rtmp://video.unifiedsec.com.au/live` (plain, port 1935), the key
+    `<camera id>?user=cam&pass=<password>` and `duration_s` 60. The next upload acks it; within a
+    second or two a check-in arrives with `sitesentry.live_stream` `on`. The log says "live video on
+    (connected in N ms)": note N. The log shows `pass=***`, never the password.
+100. Open the WebRTC page for `live/<camera id>` on Lucas's phone: the picture appears with the photo
+     label, about 1 second behind (as the 9005 bench test). Note the time from sending the
+     command to seeing the picture.
+101. Wait: after 60 seconds MediaMTX shows the publisher gone; `live_stream` is `off` in the next
+     check-in. The log says "live video off".
+102. **rtmps**: the same with `rtmps://video.unifiedsec.com.au:1936/live`. `on` within a second or
+     two; the picture as in step 100. If it says `failed`, "the video server's certificate was
+     refused", the log line "RTMPS: server certificate refused for ... (verify flags 0x...)" says why
+     (0x8: MediaMTX serves `cert.pem` without the intermediate: use `fullchain.pem`).
+103. A wrong password: `failed`, "the video server refused the stream, check the stream key" (or
+     "could not reach the video server" if MediaMTX closes the connection before the publish
+     step: note which), with a check-in at once.
+104. Replace: while streaming, send a start with a new password and `duration_s` 120: the stream
+     reconnects (a short pause in the picture) and runs 120 seconds from that command. Send the same
+     URL and key again with a new id: no pause, the end moves out. Send `stop: true`: it ends at
+     once.
+105. Wrong certificate: `rtmps://` to a host name whose certificate does not match (for example
+     MediaMTX reached by IP address): refused, `failed` with the certificate reason.
+106. Clips and detect mode together: armed, clips on, stream running: walk past. The burst's photos
+     arrive as fast as in step 75, the clip is made and uploaded, and the stream carries on. Open
+     the camera's own web page live view too: all three work at once. Note the log's PSRAM pool
+     line for clips and that nothing says "not enough memory".
+107. Power: `set_power` `battery` while streaming: within a second the stream stops, `failed` with
+     "the camera is on battery power, live video needs mains power"; a new `live_stream` is refused
+     with that reason. `set_power` `mains` again. Low power mode: refused with its reason.
+108. The installer's own stream: switch RTMP on in Application Management (any server), then send
+     `live_stream`: refused, "the installer's RTMP stream is on, switch it off on the camera". Switch
+     it off; check that the installer's URL and stream key on that page are exactly as before
+     (the portal's address never replaces them), also after a restart.
+109. Network drop while streaming: unplug the network for 20 seconds and plug it back: `starting`
+     during the drop, back `on` after (the RTMP push reconnects). Unplug for 2 minutes: `failed`,
+     "the connection to the video server was lost", once the reconnects run out.
+110. 30 minutes of 2 minute streams back to back (the portal or a script): no restarts, free memory
+     steady in the logs. Measure the data used on the SIM for one 2 minute stream on 4G.
+
 Not tested on the bench for now (not built): the SD archive and `upload_original`, battery
 check-ins on a timed wake, the NE303 PIR gate.
 
@@ -1302,9 +1540,17 @@ check-ins on a timed wake, the NE303 PIR gate.
   during it; it is then done again at the next wake (an extra photo or two, never a lost
   command).
 - **Burst photos are not exactly 1 second apart** in instant upload mode (see patch 6).
-- **The live view is snapshots**, not video. Real video needs a media server (a later phase).
-- **The App is 4.03 MB** (9005: 4,028,580 bytes) of the 4,193,280 bytes it may use (the 4 MB
-  slot less a 1 KB header): 164,700 bytes (about 161 KB) left, so later patches must stay
+- **Live video needs a check-in to start** (9006): the camera only hears `live_stream` in the reply
+  to an upload or check-in, so on mains it starts within about 10 seconds (`mains_s`), and on solar
+  only at the next check-in (`battery_s`, 30 minutes by default). The MQTT path that could make it
+  start at once is described in [Speed](#speed-how-fast-a-stream-starts) and not built.
+- **One RTMP stream at a time**: the portal's live video and the installer's own RTMP setting share
+  CamThink's RTMP push; while the installer's stream runs, `live_stream` is refused.
+- **The live stream key is reused for reconnects**: after a drop the camera reconnects with the
+  same URL and key (up to 10 times, 5 seconds apart), so the video server must accept the same
+  password for the whole stream, not just once.
+- **The App is 4.04 MB** (9006: 4,039,180 bytes) of the 4,193,280 bytes it may use (the 4 MB
+  slot less a 1 KB header): 154,100 bytes (about 150 KB) left, so later patches must stay
   small. The label's font bitmaps are 79 KB of that; dropping the 30 and 42 px sizes would give
   back about 41 KB (1080p and 1520p photos would then use scaled 20 or 27 px text).
 - **Alarm clips are mains and solar only** (Lucas's brief); DESIGN.md's "Later phases" line says

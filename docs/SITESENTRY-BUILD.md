@@ -273,3 +273,35 @@ check, 52 check-in checks, 297 clip checks (301 with the real stream), the real 
 checks and 8 TLS checks, all passing. Web app (`npx vitest run` in `Web/`): 65 pass, 1 fails (the
 same `h264Player.test.ts` failure as upstream). ESLint and `tsc -b` are clean on the SiteSentry
 web files. Commits made inside the image, with CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-6 (2026-11-30)
+
+Branch `sitesentry` at commit `c31daca` (the release commit; the commit after it is
+documentation only), built the same way from a clean tree with `make clean` then
+`make pkg VERSION_BUILD=9006`, behind the build sandbox's proxy: about 4 minutes 30 seconds. No
+warnings (the App is built with `-Werror`). Adds live video on demand (`live_stream`,
+`sitesentry.live_stream`) and `rtmps://` for the RTMP push. The web pages are unchanged: the web
+package is still `1.5.0.9005` (rebuilt, so its build time and hash differ; its size is the same).
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9006_pkg.bin` (load this) | 4041248 | `c8be2bfba77772ec49242e3ab0775a52f5db9a2540dc5802be28f26d5bcb9e03` |
+| `ne301_Web_v1.5.0.9005_pkg.bin` (unchanged web pages; a camera with 9005's needs nothing new) | 330304 | `8aeefe1e5d7b4b2afeaf0385aca88025990d30bf8b81168c4dbd0984320c3ba6` |
+| `ne301_App.bin` | 4039180 | `7d6b255a9e323262935a31f1dd232fcb5980f128bae770233baa31ae740220a2` |
+| `ne301_Web.bin` | 329280 | `c21d1c66064f0df499e3de12cccd58964dd35cfcb2f1e20721a15e101564928a` |
+
+The App grew by 10,600 bytes over 9005 (the live video rules about 3.5 KB, the camera side
+3 KB, the TLS layer 2 KB, the RTMP service and librtmp hooks the rest). It may use 4,193,280
+bytes, so 154,100 bytes (about 150 KB) are left. New fixed buffers in PSRAM (no flash): the live
+video task's 16 KB stack and 8 KB more for each of the RTMP push's send and auto-start task
+stacks. While a stream runs, CamThink's RTMP send queue takes 4 MB from the PSRAM pool, as for an
+installer's stream. `Script/verify_ota_package.py` passes on both packages (it prints the App as
+`4.3.1.46`, the low byte of 9006; the description carries the full `4.3.1.9006`).
+
+Host-side tests at the same commit (`make -C Custom/Services/SiteSentry/test`): 211 arming
+checks, 121 command checks, 1611 OSD and power checks, the label call-site check, 52 check-in
+checks, 297 clip checks (301 with the real stream), the real H.264 clip checks, 283 live stream
+checks, 8 TLS checks, 7 RTMPS certificate checks and 5 RTMP and RTMPS publishing checks (the
+camera's librtmp and publisher sending a real H.264 stream to ffmpeg as an RTMP server, plain and
+through a TLS front; needs `ffmpeg`, `ffprobe` and `python3`, skipped without them), all passing.
+Commits made inside the image, with CamThink's commit hooks on.
