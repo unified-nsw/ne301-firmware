@@ -24,6 +24,7 @@
 #include "ss_proto.h"
 #include "ss_arming.h"
 #include "ss_health.h"
+#include "ss_osd_glue.h"
 #include "webhook_service.h"
 #include "debug.h"
 #include "cmsis_os2.h"
@@ -104,6 +105,12 @@ typedef struct {
     volatile aicam_bool_t checkin_now;   /* report_health: send one as soon as possible */
     uint64_t live_until_ms;              /* uptime when the live view stops (0: off) */
     uint32_t live_interval_ms;
+
+    /* the on-screen display and the power override (Lucas, 2026-11-30) */
+    ss_osd_cfg_t osd;
+    cJSON *osd_json;                     /* set_osd as received (or as the web page changed it) */
+    ss_power_override_t power_override;
+    cJSON *power_json;
 } ss_ctx_t;
 
 static ss_ctx_t g_ss;
@@ -147,13 +154,27 @@ static void apply_schedule_json_locked(const cJSON *obj)
     g_ss.armed_dirty = AICAM_TRUE;
 }
 
+static void state_read_locked(void);
+static void osd_sync_locked(void);
+
 static void state_load_locked(void)
 {
     if (g_ss.loaded) return;
     g_ss.loaded = AICAM_TRUE;
+    state_read_locked();
+    /* hand the loaded settings over: the power override to the health code, the OSD settings
+     * and the site's offset rules to the capture paths */
+    ss_health_set_power_override(g_ss.power_override);
+    osd_sync_locked();
+}
+
+static void state_read_locked(void)
+{
     ss_ledger_init(&g_ss.ledger);
     ss_detect_defaults(&g_ss.detect);
     ss_checkin_defaults(&g_ss.checkin);
+    ss_osd_defaults(&g_ss.osd);
+    g_ss.power_override = SS_POWER_OVERRIDE_AUTO;
 
     struct stat st = {0};
     if (flash_lfs_stat(SS_STATE_PATH, &st) != 0 || st.st_size <= 0 || st.st_size > SS_STATE_MAX_BYTES) {
@@ -190,6 +211,18 @@ static void state_load_locked(void)
         if (ss_parse_checkin(chk, &g_ss.checkin, why, sizeof(why))) g_ss.checkin_json = chk;
         else { ss_checkin_defaults(&g_ss.checkin); cJSON_Delete(chk); }
     }
+    cJSON *osd = cJSON_DetachItemFromObjectCaseSensitive(root, "osd");
+    if (osd) {
+        char why[SS_REASON_LEN];
+        if (ss_parse_osd(osd, &g_ss.osd, why, sizeof(why))) g_ss.osd_json = osd;
+        else { ss_osd_defaults(&g_ss.osd); cJSON_Delete(osd); }
+    }
+    cJSON *pw = cJSON_DetachItemFromObjectCaseSensitive(root, "power");
+    if (pw) {
+        char why[SS_REASON_LEN];
+        if (ss_parse_power(pw, &g_ss.power_override, why, sizeof(why))) g_ss.power_json = pw;
+        else { g_ss.power_override = SS_POWER_OVERRIDE_AUTO; cJSON_Delete(pw); }
+    }
     const cJSON *guard = cJSON_GetObjectItemCaseSensitive(root, "guard_starts");
     if (cJSON_IsNumber(guard) && guard->valuedouble >= 0 && guard->valuedouble < 1000) {
         g_ss.guard_starts = (uint32_t)guard->valuedouble;
@@ -206,6 +239,8 @@ static aicam_result_t state_save_locked(void)
     if (g_ss.schedule_json) cJSON_AddItemToObject(root, "schedule", cJSON_Duplicate(g_ss.schedule_json, 1));
     if (g_ss.detect_json) cJSON_AddItemToObject(root, "detect", cJSON_Duplicate(g_ss.detect_json, 1));
     if (g_ss.checkin_json) cJSON_AddItemToObject(root, "checkin", cJSON_Duplicate(g_ss.checkin_json, 1));
+    if (g_ss.osd_json) cJSON_AddItemToObject(root, "osd", cJSON_Duplicate(g_ss.osd_json, 1));
+    if (g_ss.power_json) cJSON_AddItemToObject(root, "power", cJSON_Duplicate(g_ss.power_json, 1));
     cJSON_AddNumberToObject(root, "guard_starts", g_ss.guard_starts);
     char *text = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -244,6 +279,12 @@ static void record(const char *id, aicam_bool_t ok, const char *reason)
     if (!lock()) return;
     record_locked(id, ok, reason);
     unlock();
+}
+
+/* the OSD settings and the site's offset rules, to the capture paths (mutex held) */
+static void osd_sync_locked(void)
+{
+    ss_osd_glue_set(&g_ss.osd, g_ss.have_schedule ? &g_ss.sched.schedule.tz : NULL);
 }
 
 /* ---------- patch 5: armed or disarmed now ---------- */
@@ -339,6 +380,7 @@ static void do_set_schedule(const ss_command_t *c, const cJSON *raw)
         g_ss.schedule_json = settings_copy(raw);
     }
     g_ss.armed_dirty = AICAM_TRUE;
+    osd_sync_locked();   /* the photo's time follows the site's offset rules */
     /* the portal turned a feature on: give the start-up guard a clean slate */
     g_ss.guard_tripped = AICAM_FALSE;
     g_ss.guard_starts = 0;
@@ -382,6 +424,39 @@ static void do_set_checkin(const ss_command_t *c, const cJSON *raw)
                  c->u.checkin.mains_s, (unsigned long)c->u.checkin.battery_s);
 }
 
+static void do_set_osd(const ss_command_t *c, const cJSON *raw)
+{
+    if (!lock()) return;
+    g_ss.osd = c->u.osd;
+    if (g_ss.osd_json) cJSON_Delete(g_ss.osd_json);
+    g_ss.osd_json = settings_copy(raw);
+    osd_sync_locked();
+    record_locked(c->id, AICAM_TRUE, NULL);
+    unlock();
+    LOG_SVC_INFO("SiteSentry: photo label %s (%s / %s)", c->u.osd.enabled ? "on" : "off",
+                 c->u.osd.site_name, c->u.osd.camera_name);
+}
+
+/* the power override, from set_power or the web page (mutex held) */
+static void set_power_locked(ss_power_override_t o)
+{
+    g_ss.power_override = o;
+    if (g_ss.power_json) cJSON_Delete(g_ss.power_json);
+    g_ss.power_json = cJSON_CreateObject();
+    if (g_ss.power_json) cJSON_AddStringToObject(g_ss.power_json, "power", ss_power_override_name(o));
+    ss_health_set_power_override(o);
+    g_ss.power_read_at = 0;   /* the detect loop and check-ins see it at once */
+    LOG_SVC_INFO("SiteSentry: power source %s", ss_power_override_name(o));
+}
+
+static void do_set_power(const ss_command_t *c)
+{
+    if (!lock()) return;
+    set_power_locked(c->u.power);
+    record_locked(c->id, AICAM_TRUE, NULL);
+    unlock();
+}
+
 static void do_report_health(const ss_command_t *c)
 {
     /* the ack goes in the check-in this asks for, with the fresh health */
@@ -396,8 +471,9 @@ static void do_live(const ss_command_t *c)
         record(c->id, AICAM_TRUE, NULL);
         return;
     }
-    if (ss_health_power_source() != SS_POWER_MAINS) {
-        /* DECISION: a frame every few seconds keeps the 4G modem busy; refused on battery */
+    if (!ss_power_allows_live(ss_health_power_source())) {
+        /* DECISION: a frame every few seconds keeps the 4G modem busy; refused on battery
+         * (the power source follows the override, set_power) */
         record(c->id, AICAM_FALSE, "the camera is on battery power, live view needs mains power");
         return;
     }
@@ -498,8 +574,9 @@ static aicam_bool_t stays_awake(void)
 static void detect_step(loop_t *L, uint64_t now, const ss_detect_cfg_t *d, int armed)
 {
     if (!d->enabled || g_ss.guard_tripped || !stays_awake()) return;
-    if (power_now(now) != SS_POWER_MAINS) {
-        /* DECISION: detect mode runs the camera and its AI all the time, so only on mains power.
+    if (!ss_power_allows_detect(power_now(now))) {
+        /* DECISION: detect mode runs the camera and its AI all the time, so only on mains power
+         * (as the hardware reports it, or as set_power says).
          * On battery (or a power cut) the camera goes back to its normal triggers. */
         if (!L->warned_power) {
             LOG_SVC_INFO("SiteSentry: detect mode paused, camera is not on mains power");
@@ -560,7 +637,7 @@ static void checkin_step(loop_t *L, uint64_t now, aicam_bool_t enabled, const ss
     aicam_bool_t asked = g_ss.checkin_now;   /* report_health: also on a battery camera's wake */
     if (!asked && (!enabled || g_ss.guard_tripped || !stays_awake() || now < L->next_checkin_ms)) return;
     if (!webhook_service_is_enabled()) return;
-    uint32_t interval_s = (power_now(now) == SS_POWER_MAINS) ? cfg->mains_s : cfg->battery_s;
+    uint32_t interval_s = ss_power_checkin_interval_s(power_now(now), cfg->mains_s, cfg->battery_s);
     /* any upload answered 2xx is as good as a check-in: it carried the acks and brought the
      * commands. Wait a full interval after the last one. */
     uint64_t last = g_ss.last_contact_ms;
@@ -595,7 +672,7 @@ static aicam_bool_t live_step(loop_t *L, uint64_t now)
         L->next_live_ms = 0;
         return AICAM_FALSE;
     }
-    if (power_now(now) != SS_POWER_MAINS || !stays_awake()) {
+    if (!ss_power_allows_live(power_now(now)) || !stays_awake()) {
         LOG_SVC_INFO("SiteSentry: live snapshots stopped, camera is not on mains power or not set to stay awake");
         if (lock()) { g_ss.live_until_ms = 0; unlock(); }
         return AICAM_FALSE;
@@ -634,7 +711,7 @@ static void guard_at_start(void)
     aicam_bool_t features = g_ss.have_schedule || g_ss.detect.enabled;
     unlock();
     /* counted only for a mains camera with a feature on: a battery camera starts at every wake */
-    if (!features || ss_health_power_source() != SS_POWER_MAINS) return;
+    if (!features || !ss_power_counts_starts(ss_health_power_source())) return;
     if (!lock()) return;
     if (g_ss.guard_starts >= SS_GUARD_LIMIT) {
         g_ss.guard_tripped = AICAM_TRUE;
@@ -758,6 +835,7 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
             if (g_ss.guard_tripped) cJSON_AddBoolToObject(st, "safe_mode", AICAM_TRUE);
             if (g_ss.live_until_ms) cJSON_AddBoolToObject(st, "live", AICAM_TRUE);
             cJSON_AddStringToObject(st, "power_mode", stays_awake() ? "full_speed" : "low_power");
+            cJSON_AddBoolToObject(st, "osd", g_ss.osd.enabled);
             cJSON_AddItemToObject(root, "sitesentry", st);
         }
     }
@@ -851,6 +929,11 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
             else if (c->type == SS_CMD_SET_DETECT) do_set_detect(c, raw_command(raw_root, c->id));
             else do_set_checkin(c, raw_command(raw_root, c->id));
             break;
+        case SS_CMD_SET_OSD:
+            if (!raw_root) raw_root = cJSON_ParseWithLength(body, len);
+            do_set_osd(c, raw_command(raw_root, c->id));
+            break;
+        case SS_CMD_SET_POWER: do_set_power(c); break;
         case SS_CMD_REPORT_HEALTH: do_report_health(c); break;
         case SS_CMD_LIVE_SNAPSHOTS: do_live(c); break;
         case SS_CMD_CAPTURE:
@@ -876,6 +959,7 @@ aicam_result_t ss_service_init(void *config)
     g_ss.schedule_state = "none";
     ss_detect_defaults(&g_ss.detect);
     ss_checkin_defaults(&g_ss.checkin);
+    ss_osd_defaults(&g_ss.osd);
     g_ss.mutex = osMutexNew(NULL);
     g_ss.queue = osMessageQueueNew(SS_QUEUE_COUNT, sizeof(ss_command_t *), &ss_queue_attr);
     if (!g_ss.mutex || !g_ss.queue) {
@@ -932,6 +1016,8 @@ aicam_result_t ss_service_deinit(void)
     if (g_ss.schedule_json) { cJSON_Delete(g_ss.schedule_json); g_ss.schedule_json = NULL; }
     if (g_ss.detect_json) { cJSON_Delete(g_ss.detect_json); g_ss.detect_json = NULL; }
     if (g_ss.checkin_json) { cJSON_Delete(g_ss.checkin_json); g_ss.checkin_json = NULL; }
+    if (g_ss.osd_json) { cJSON_Delete(g_ss.osd_json); g_ss.osd_json = NULL; }
+    if (g_ss.power_json) { cJSON_Delete(g_ss.power_json); g_ss.power_json = NULL; }
     g_ss.initialized = AICAM_FALSE;
     g_ss.state = SERVICE_STATE_UNINITIALIZED;
     return AICAM_OK;
@@ -940,4 +1026,80 @@ aicam_result_t ss_service_deinit(void)
 service_state_t ss_service_get_state(void)
 {
     return g_ss.state;
+}
+
+void ss_service_load_state(void)
+{
+    if (!g_ss.initialized || g_ss.loaded || !lock()) return;
+    state_load_locked();
+    unlock();
+}
+
+/* ---------- the camera's own web page (Capture settings, SiteSentry) ---------- */
+
+cJSON *ss_settings_json(void)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (!root || !lock()) return root;
+    state_load_locked();
+    ss_osd_cfg_t osd = g_ss.osd;
+    aicam_bool_t configured = g_ss.osd_json != NULL;
+    ss_power_override_t power = g_ss.power_override;
+    unlock();
+
+    cJSON *o = cJSON_AddObjectToObject(root, "osd");
+    if (o) {
+        cJSON_AddBoolToObject(o, "enabled", osd.enabled);
+        cJSON_AddBoolToObject(o, "configured", configured);
+        cJSON_AddBoolToObject(o, "show_logo", osd.show_logo);
+        cJSON_AddBoolToObject(o, "show_time", osd.show_time);
+        cJSON_AddStringToObject(o, "site_name", osd.site_name);
+        cJSON_AddStringToObject(o, "camera_name", osd.camera_name);
+        ss_osd_text_t t;
+        ss_osd_glue_preview(&t);
+        cJSON *pv = cJSON_AddObjectToObject(o, "preview");
+        if (pv) {
+            cJSON_AddStringToObject(pv, "brand", t.show_brand ? SS_OSD_BRAND : "");
+            cJSON_AddStringToObject(pv, "middle", t.middle);
+            cJSON_AddStringToObject(pv, "time", t.time);
+        }
+    }
+    cJSON *p = cJSON_AddObjectToObject(root, "power");
+    if (p) {
+        ss_power_t detected = ss_health_power_detected();
+        const char *d = ss_power_name(detected);
+        const char *e = ss_power_name(ss_power_effective(detected, power));
+        cJSON_AddStringToObject(p, "override", ss_power_override_name(power));
+        cJSON_AddStringToObject(p, "detected", d ? d : "unknown");
+        cJSON_AddStringToObject(p, "effective", e ? e : "unknown");
+    }
+    return root;
+}
+
+aicam_result_t ss_settings_set_osd_enabled(aicam_bool_t enabled)
+{
+    if (!lock()) return AICAM_ERROR;
+    state_load_locked();
+    g_ss.osd.enabled = enabled ? true : false;
+    /* keep what the portal sent (names, logo, time) and change only the switch */
+    if (!g_ss.osd_json) g_ss.osd_json = cJSON_CreateObject();
+    if (g_ss.osd_json) {
+        cJSON_DeleteItemFromObjectCaseSensitive(g_ss.osd_json, "enabled");
+        cJSON_AddBoolToObject(g_ss.osd_json, "enabled", enabled);
+    }
+    osd_sync_locked();
+    aicam_result_t r = state_save_locked();
+    unlock();
+    LOG_SVC_INFO("SiteSentry: photo label turned %s on the camera's web page", enabled ? "on" : "off");
+    return r;
+}
+
+aicam_result_t ss_settings_set_power(ss_power_override_t o)
+{
+    if (!lock()) return AICAM_ERROR;
+    state_load_locked();
+    set_power_locked(o);
+    aicam_result_t r = state_save_locked();
+    unlock();
+    return r;
 }

@@ -67,6 +67,24 @@ ss_capture_action_t ss_capture_gate(aicam_capture_trigger_t trigger, const nn_re
 aicam_result_t ss_push_direct(const uint8_t *jpeg, uint32_t size, const mqtt_image_metadata_t *meta,
                               const mqtt_ai_result_t *ai);
 
+/**
+ * Reads /sitesentry.json now if it has not been read yet (it is otherwise read on first use),
+ * so the power override applies from the first upload after a start.
+ */
+void ss_service_load_state(void);
+
+/* ---------- the camera's own web page (Lucas, 2026-11-30) ---------- */
+
+/**
+ * The SiteSentry settings an installer can see and change on the camera: the photo label
+ * (OSD) with a preview of its text, and the power source override. Caller owns the JSON.
+ */
+cJSON *ss_settings_json(void);
+/** Turns the photo label on or off (the names and other settings from the portal are kept). */
+aicam_result_t ss_settings_set_osd_enabled(aicam_bool_t enabled);
+/** Sets the power source override: auto, mains or battery. */
+aicam_result_t ss_settings_set_power(ss_power_override_t o);
+
 #ifdef __cplusplus
 }
 #endif

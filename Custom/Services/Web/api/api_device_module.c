@@ -28,6 +28,7 @@
 #include "version.h"
 #include "fsbl_app_common.h"
 #include "wifi.h"
+#include "ss_service.h"   /* SiteSentry fork: photo label and power source */
 /* ==================== Helper Functions ==================== */
 
 static uint32_t restart_delay_seconds = 3;
@@ -2234,6 +2235,41 @@ aicam_result_t device_storage_format_handler(http_handler_context_t *ctx) {
     return api_response_success(ctx, json, "Flash formatted");
 }
 
+/**
+ * SiteSentry fork: GET/POST /api/v1/sitesentry/settings - the photo label (OSD) and the power
+ * source override, for an installer on site. GET returns the settings with a preview of the
+ * label's text. POST takes { "osd_enabled": true|false } and/or
+ * { "power_override": "auto"|"mains"|"battery" }.
+ */
+static aicam_result_t sitesentry_settings_handler(http_handler_context_t *ctx) {
+    if (!ctx) return AICAM_ERROR_INVALID_PARAM;
+    if (web_api_verify_method(ctx, "POST")) {
+        cJSON *req = web_api_parse_body(ctx);
+        if (!req) return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "Invalid JSON");
+        cJSON *osd = cJSON_GetObjectItem(req, "osd_enabled");
+        cJSON *pw = cJSON_GetObjectItem(req, "power_override");
+        ss_power_override_t o = SS_POWER_OVERRIDE_AUTO;
+        if ((osd && !cJSON_IsBool(osd)) || (pw && (!cJSON_IsString(pw) || !ss_power_override_parse(pw->valuestring, &o))) ||
+            (!osd && !pw)) {
+            cJSON_Delete(req);
+            return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
+                                      "Send osd_enabled (true or false) or power_override (auto, mains or battery)");
+        }
+        aicam_result_t r = AICAM_OK;
+        if (osd) r = ss_settings_set_osd_enabled(cJSON_IsTrue(osd) ? AICAM_TRUE : AICAM_FALSE);
+        if (pw && r == AICAM_OK) r = ss_settings_set_power(o);
+        cJSON_Delete(req);
+        if (r != AICAM_OK) return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Could not save the setting");
+    } else if (!web_api_verify_method(ctx, "GET")) {
+        return api_response_error(ctx, API_ERROR_METHOD_NOT_ALLOWED, "Only GET and POST methods are allowed");
+    }
+    cJSON *json = ss_settings_json();
+    char *str = json ? cJSON_Print(json) : NULL;
+    cJSON_Delete(json);
+    if (!str) return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Serialize failed");
+    return api_response_success(ctx, str, "OK");
+}
+
 /* ==================== Route Registration ==================== */
 
 /**
@@ -2405,6 +2441,21 @@ static const api_route_t device_module_routes[] = {
         .method = "POST",
         .path = API_PATH_PREFIX "/device/preference/stream_tab",
         .handler = device_pref_stream_tab_handler,
+        .require_auth = AICAM_TRUE,
+        .user_data = NULL
+    },
+    /* SiteSentry fork: photo label (OSD) and power source */
+    {
+        .method = "GET",
+        .path = API_PATH_PREFIX "/sitesentry/settings",
+        .handler = sitesentry_settings_handler,
+        .require_auth = AICAM_TRUE,
+        .user_data = NULL
+    },
+    {
+        .method = "POST",
+        .path = API_PATH_PREFIX "/sitesentry/settings",
+        .handler = sitesentry_settings_handler,
         .require_auth = AICAM_TRUE,
         .user_data = NULL
     }

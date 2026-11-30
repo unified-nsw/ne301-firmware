@@ -11,22 +11,27 @@
 
 #include "aicam_types.h"
 #include "cJSON.h"
+#include "ss_power.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef enum {
-    SS_POWER_UNKNOWN = 0,
-    SS_POWER_BATTERY,
-    SS_POWER_MAINS,      /* external power present (USB-C or the DC input), the battery is not in use */
-} ss_power_t;
-
 /** Builds the health object (caller owns it), or NULL when out of memory. */
 cJSON *ss_health_build(void);
 
-/** The power source as the hardware reports it now. */
+/**
+ * The power source the camera acts on: the installer's or the portal's override (set_power,
+ * the web page) when it is not "auto", otherwise what the hardware reports.
+ */
 ss_power_t ss_health_power_source(void);
+
+/** The power source as the hardware reports it now (ignores the override). */
+ss_power_t ss_health_power_detected(void);
+
+/** Sets the override (called by the SiteSentry service when it loads or changes it). */
+void ss_health_set_power_override(ss_power_override_t o);
+ss_power_override_t ss_health_power_override(void);
 
 #ifdef __cplusplus
 }

@@ -14,6 +14,7 @@
  */
 #include "ss_health.h"
 #include "ss_version.h"
+#include "ss_service.h"
 #include "device_service.h"
 #include "communication_service.h"
 #include "dev_manager.h"
@@ -36,7 +37,27 @@ static aicam_bool_t contains_nocase(const char *hay, const char *needle)
     return AICAM_FALSE;
 }
 
+static volatile ss_power_override_t s_override = SS_POWER_OVERRIDE_AUTO;
+
+void ss_health_set_power_override(ss_power_override_t o)
+{
+    s_override = o;
+}
+
+ss_power_override_t ss_health_power_override(void)
+{
+    return s_override;
+}
+
 ss_power_t ss_health_power_source(void)
+{
+    ss_service_load_state();   /* the saved override, if the state file was not read yet */
+    ss_power_override_t o = s_override;
+    /* no need to ask the hardware when the override decides */
+    return o == SS_POWER_OVERRIDE_AUTO ? ss_health_power_detected() : ss_power_effective(SS_POWER_UNKNOWN, o);
+}
+
+ss_power_t ss_health_power_detected(void)
 {
     ss_power_t p = SS_POWER_UNKNOWN;
     device_info_config_t *info = (device_info_config_t *)buffer_calloc(1, sizeof(*info));
@@ -51,30 +72,37 @@ ss_power_t ss_health_power_source(void)
 
 static void add_power(cJSON *h)
 {
+    ss_service_load_state();
+    ss_power_override_t o = s_override;
+    ss_power_t detected = SS_POWER_UNKNOWN;
     device_info_config_t *info = (device_info_config_t *)buffer_calloc(1, sizeof(*info));
-    if (!info) return;
-    if (device_service_get_cached_info(info) == AICAM_OK) {
-        if (strcmp(info->power_supply_type, "full-power") == 0) {
-            /* DECISION: "full-power" (USB-C or DC input present, or no battery fitted) is sent as
-             * "mains". The board cannot tell a mains adaptor from a solar regulator on that input;
-             * a solar unit charging through it also reports "mains", one running on its battery
-             * reports "battery". */
-            cJSON_AddStringToObject(h, "power_source", "mains");
-        } else if (strcmp(info->power_supply_type, "battery") == 0) {
-            cJSON_AddStringToObject(h, "power_source", "battery");
-            if (info->battery_percent >= 0.0f && info->battery_percent <= 100.0f) {
-                cJSON_AddNumberToObject(h, "battery_pct", (int)(info->battery_percent + 0.5f));
-            }
-            device_t *bat = device_find_pattern(BATTERY_DEVICE_NAME, DEV_TYPE_MISC);
-            uint32_t mv = 0;
-            if (bat && device_ioctl(bat, MISC_CMD_ADC_GET_VOLTAGE, (uint8_t *)&mv, 0) == 0 &&
-                mv >= 3000 && mv <= 6500) {
-                cJSON_AddNumberToObject(h, "battery_mv", mv);
-            }
-        }
-        /* anything else ("-": the battery could not be read) is left out */
+    aicam_bool_t have = info && device_service_get_cached_info(info) == AICAM_OK;
+    if (have) {
+        /* DECISION: "full-power" (USB-C or DC input present, or no battery fitted) is sent as
+         * "mains". The board cannot tell a mains adaptor from a solar regulator on that input;
+         * a solar unit charging through it also reports "mains", one running on its battery
+         * reports "battery". A camera with no batteries fed through the battery module's input
+         * reads as "battery": the installer sets the override to mains (set_power). */
+        if (strcmp(info->power_supply_type, "full-power") == 0) detected = SS_POWER_MAINS;
+        else if (strcmp(info->power_supply_type, "battery") == 0) detected = SS_POWER_BATTERY;
+        /* anything else ("-": the battery could not be read) is unknown */
     }
-    buffer_free(info);
+    const char *eff = ss_power_name(ss_power_effective(detected, o));
+    if (eff) cJSON_AddStringToObject(h, "power_source", eff);
+    if (ss_power_name(detected)) cJSON_AddStringToObject(h, "power_detected", ss_power_name(detected));
+    cJSON_AddStringToObject(h, "power_override", ss_power_override_name(o));
+    if (have && ss_power_reports_battery(detected, o)) {
+        if (info->battery_percent >= 0.0f && info->battery_percent <= 100.0f) {
+            cJSON_AddNumberToObject(h, "battery_pct", (int)(info->battery_percent + 0.5f));
+        }
+        device_t *bat = device_find_pattern(BATTERY_DEVICE_NAME, DEV_TYPE_MISC);
+        uint32_t mv = 0;
+        if (bat && device_ioctl(bat, MISC_CMD_ADC_GET_VOLTAGE, (uint8_t *)&mv, 0) == 0 &&
+            mv >= 3000 && mv <= 6500) {
+            cJSON_AddNumberToObject(h, "battery_mv", mv);
+        }
+    }
+    if (info) buffer_free(info);
 }
 
 static const char *cellular_generation(const char *network_type)
