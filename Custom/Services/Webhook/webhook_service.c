@@ -20,6 +20,7 @@
 #include "device_service.h"
 #include "communication_service.h"
 #include "ss_health.h"   /* SiteSentry fork, patch 1 */
+#include "ss_service.h"  /* SiteSentry fork, patch 2 */
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -668,6 +669,32 @@ static const char *image_format_str(mqtt_image_format_t f)
     }
 }
 
+/* SiteSentry fork, patch 2: read a reply body of at most SS_REPLY_MAX_BYTES. Returns a
+ * NUL-terminated heap buffer (caller frees with buffer_free) or NULL when there is no body or
+ * it is too long or unreadable. */
+static char *webhook_read_reply(http_client_handle_t client, int *out_len)
+{
+    *out_len = 0;
+    int64_t clen = http_client_get_content_length(client);
+    if (clen == 0 || clen > SS_REPLY_MAX_BYTES) return NULL;
+    char *buf = (char *)buffer_calloc(1, SS_REPLY_MAX_BYTES + 1);
+    if (!buf) return NULL;
+    int total = 0;
+    while (total < SS_REPLY_MAX_BYTES) {
+        int r = http_client_read(client, buf + total, SS_REPLY_MAX_BYTES - total);
+        if (r <= 0) break;
+        total += r;
+        if (clen > 0 && total >= clen) break;
+    }
+    if (total <= 0) {
+        buffer_free(buf);
+        return NULL;
+    }
+    buf[total] = '\0';
+    *out_len = total;
+    return buf;
+}
+
 static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_size,
                                        const mqtt_image_metadata_t *metadata,
                                        const char *ai_result_json)
@@ -731,9 +758,16 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
     cJSON *health = ss_health_build();
     if (health) cJSON_AddItemToObject(root, "health", health);
 
+    /* SiteSentry fork, patch 2: report what was done with the portal's commands */
+    ss_sent_t *ss_sent = (ss_sent_t *)buffer_calloc(1, sizeof(ss_sent_t));
+    ss_webhook_build_upload(root, ss_sent);
+
     char *meta_json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
-    if (!meta_json) return AICAM_ERROR_NO_MEMORY;
+    if (!meta_json) {
+        if (ss_sent) buffer_free(ss_sent);
+        return AICAM_ERROR_NO_MEMORY;
+    }
 
     /* Build multipart/form-data body:
        Part 1: metadata (JSON matching MQTT structure)
@@ -744,6 +778,7 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
     if (!body) {
         LOG_SVC_ERROR("Webhook: failed to alloc body (%lu)", (unsigned long)body_size);
         cJSON_free(meta_json);
+        if (ss_sent) buffer_free(ss_sent);
         return AICAM_ERROR_NO_MEMORY;
     }
 
@@ -770,6 +805,7 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
     if ((uint32_t)pos + jpeg_size + 64 > body_size) {
         LOG_SVC_ERROR("Webhook: body buffer too small");
         buffer_free(body);
+        if (ss_sent) buffer_free(ss_sent);
         return AICAM_ERROR_NO_MEMORY;
     }
     memcpy(body + pos, jpeg_data, jpeg_size);
@@ -789,6 +825,7 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
             LOG_SVC_ERROR("Webhook: failed to build TLS config");
             if (custom_ca_cert) buffer_free(custom_ca_cert);
             buffer_free(body);
+            if (ss_sent) buffer_free(ss_sent);
             return AICAM_ERROR;
         }
     }
@@ -813,6 +850,7 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
         LOG_SVC_ERROR("Webhook: failed to create HTTP client");
         if (custom_ca_cert) buffer_free(custom_ca_cert);
         buffer_free(body);
+        if (ss_sent) buffer_free(ss_sent);
         return AICAM_ERROR;
     }
 
@@ -824,10 +862,21 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
 
     int ret = http_client_perform(client);
     int status_code = http_client_get_status_code(client);
+    aicam_bool_t accepted = (ret == 0 && status_code >= 200 && status_code < 300);
+
+    /* SiteSentry fork, patch 2: read the reply body of a 2xx answer (the portal's commands).
+     * A body that cannot be read is simply not acted on: the upload still counts as sent. */
+    char *reply = NULL;
+    int reply_len = 0;
+    if (accepted) reply = webhook_read_reply(client, &reply_len);
 
     http_client_cleanup(client);
     if (custom_ca_cert) buffer_free(custom_ca_cert);
     buffer_free(body);
+
+    ss_webhook_upload_done(accepted, reply, (size_t)reply_len, ss_sent);
+    if (reply) buffer_free(reply);
+    if (ss_sent) buffer_free(ss_sent);
 
     if (ret != 0) {
         LOG_SVC_ERROR("Webhook: HTTP request failed (ret=%d)", ret);

@@ -20,6 +20,7 @@
 #include "rtsp_service.h"
 #include "webhook_service.h"
 #include "upload_coordinator.h"
+#include "ss_service.h"   /* SiteSentry fork */
 #include "Services/Video/video_stream_hub.h"
 #include "cmsis_os2.h"
 
@@ -284,6 +285,23 @@ static const service_module_t g_service_registry[] = {
         /* No hard service dependency: init only needs NVS (available pre-service)
          * and file ops (registered during device_service init, not start).
          * Runtime channel/sd probes gracefully tolerate "not ready" → false. */
+        .depends_on = {},
+        .depends_count = 0
+    },
+    {
+        /* SiteSentry fork: reply commands and the portal's camera features (CHANGES.md).
+         * Needed on battery wakes too, so a command in an upload's reply is carried out. */
+        .name = "sitesentry_service",
+        .state = SERVICE_STATE_UNINITIALIZED,
+        .init_func = ss_service_init,
+        .start_func = ss_service_start,
+        .stop_func = ss_service_stop,
+        .deinit_func = ss_service_deinit,
+        .get_state_func = ss_service_get_state,
+        .config = NULL,
+        .auto_start = AICAM_TRUE,
+        .init_priority = 12,
+        .required_in_low_power = AICAM_TRUE,
         .depends_on = {},
         .depends_count = 0
     }

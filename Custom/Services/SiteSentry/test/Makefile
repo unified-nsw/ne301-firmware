@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls
+.PHONY: all test clean tls proto
 all: test
-test: tls
+test: proto tls
 
 $(B):
 	@mkdir -p $(B)
@@ -44,6 +44,13 @@ tls: $(B)/tls_test $(B)/certs/ok
 	@echo "== TLS host name check (patch 3) =="
 	@openssl s_server -accept $(PORT) -cert $(B)/certs/srv.pem -key $(B)/certs/srv.key -quiet -naccept 5 >/dev/null 2>&1 & \
 	  sleep 1; $(B)/tls_test $(B)/certs/ca.pem $(B)/certs/other.pem $(PORT); r=$$?; kill %1 2>/dev/null; exit $$r
+
+# ---------- patch 2: reply commands and acks ----------
+$(B)/proto_test: proto_test.c $(SS)/ss_proto.c $(SS)/ss_proto.h $(CJSON_DIR)/cJSON.c | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) proto_test.c $(SS)/ss_proto.c $(CJSON_DIR)/cJSON.c -lm -o $@
+
+proto: $(B)/proto_test
+	@$(B)/proto_test
 
 clean:
 	rm -rf $(B)

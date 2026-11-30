@@ -5,6 +5,7 @@
  */
 
 #include "mqtt_service.h"
+#include "rng.h"   /* SiteSentry fork: random boot tag for image ids */
 #include "aicam_types.h"
 #include "debug.h"
 #include "buffer_mgr.h"
@@ -3305,13 +3306,31 @@ aicam_result_t mqtt_service_generate_image_id(char *image_id, const char *prefix
     }
     
     uint64_t timestamp = rtc_get_timeStamp();
-    
-    if (prefix && strlen(prefix) > 0) {
-        snprintf(image_id, 64, "%s_%lu", prefix, (unsigned long)timestamp);
-    } else {
-        snprintf(image_id, 64, "img_%lu", (unsigned long)timestamp);
+
+    /* SiteSentry fork: give every capture its own id. Stock used only the second, so two
+     * photos in one second (a burst, or "capture" with a count above 1), or photos taken
+     * before the clock was set, shared an id and the portal could take one for a retry of the
+     * other. Now "<prefix>_<seconds>_<boot tag><sequence>": the tag is random per start-up, the
+     * sequence counts captures since start-up. */
+    static uint32_t s_seq = 0;
+    static uint32_t s_boot_tag = 0;
+    if (s_boot_tag == 0) {
+        uint32_t r = 0;
+        if (HAL_RNG_GenerateRandomNumber(&hrng, &r) != HAL_OK || (r & 0xFFFFu) == 0) {
+            r = (uint32_t)rtc_get_uptime_ms() | 1u;
+        }
+        s_boot_tag = (r & 0xFFFFu) ? (r & 0xFFFFu) : 1u;
     }
-    
+    s_seq++;
+
+    if (prefix && strlen(prefix) > 0) {
+        snprintf(image_id, 64, "%s_%lu_%04lx%04lu", prefix, (unsigned long)timestamp,
+                 (unsigned long)s_boot_tag, (unsigned long)(s_seq % 10000u));
+    } else {
+        snprintf(image_id, 64, "img_%lu_%04lx%04lu", (unsigned long)timestamp,
+                 (unsigned long)s_boot_tag, (unsigned long)(s_seq % 10000u));
+    }
+
     return AICAM_OK;
 }
 

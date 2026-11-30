@@ -210,6 +210,8 @@ C_SOURCES += ../Custom/Services/RTSP/rtsp_digest_auth.c
 C_SOURCES += ../Custom/Services/Webhook/webhook_service.c
 # SiteSentry fork (CHANGES.md)
 C_SOURCES += ../Custom/Services/SiteSentry/ss_health.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_proto.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_service.c
 C_SOURCES += ../Custom/Services/Upload/upload_coordinator.c
 C_SOURCES += ../Custom/Services/System/system_service.c
 # video_stream_hub moved to Core/Video
