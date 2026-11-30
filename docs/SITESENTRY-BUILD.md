@@ -244,3 +244,32 @@ are skipped without them. The four clips were also played to the end in Google C
 plain `<video>` tag). Web app (`npx vitest run` in `Web/`): 65 pass, 1 fails (the same
 `h264Player.test.ts` failure as upstream). ESLint and `tsc -b` are clean on the SiteSentry web
 files. Commits made inside the image, with CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-5 (2026-11-30)
+
+Branch `sitesentry` at commit `16800e2` (the release commit; the commit after it is
+documentation only), built the same way from a clean tree with `make clean` then
+`make pkg VERSION_BUILD=9005`, behind the build sandbox's proxy: about 3 minutes 55 seconds. No
+warnings (the App is built with `-Werror`). Adds the Solar power setting (`set_power` `solar`,
+the Solar choice on the SiteSentry tab) and the low battery pause of alarm clips on solar
+(`sitesentry.clips_state`).
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9005_pkg.bin` (load this) | 4030656 | `bbc1e56849a7d5d04593854470947ed4193944956778694d8d68741b7faa89cc` |
+| `ne301_Web_v1.5.0.9005_pkg.bin` (load this with the 9005 App) | 330304 | `66e9c7ebac1e04454f7924f298067bf578d4b5d3f6e36dfc1782d35358088e02` |
+| `ne301_App.bin` | 4028580 | `cc99f03a5e3d97e8907f940d2fe87dba15cb0f00c2cc2a2542387cb93b16c401` |
+| `ne301_Web.bin` | 329280 | `ec99eab359383ba55ba72a394e5f00fdace9630028a1e91cb95a036a28c86539` |
+
+The App grew by 1,512 bytes over 9004. It may use 4,193,280 bytes, so 164,700 bytes (about
+161 KB) are left. No new buffers. `Script/verify_ota_package.py` passes on both packages (it
+prints the App as `4.3.1.45`, the low byte of 9005; the description carries the full
+`4.3.1.9005`).
+
+Host-side tests at the same commit (`make -C Custom/Services/SiteSentry/test`): 211 arming
+checks, 121 command checks, 1611 OSD and power checks (solar against every hardware reading,
+the 30 / 40 hysteresis at every level, a night of readings, the state file), the label call-site
+check, 52 check-in checks, 297 clip checks (301 with the real stream), the real H.264 clip
+checks and 8 TLS checks, all passing. Web app (`npx vitest run` in `Web/`): 65 pass, 1 fails (the
+same `h264Player.test.ts` failure as upstream). ESLint and `tsc -b` are clean on the SiteSentry
+web files. Commits made inside the image, with CamThink's commit hooks on.

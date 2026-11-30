@@ -8,7 +8,8 @@ to recover a camera that will not start, and how to test it on the bench.
 **Only one camera runs this firmware: the bench camera** (build 4.3.1.9002 tested by Lucas on
 30 Nov: detection works and the label is on every photo; build 9003, release `us-v4.3.1-3`, is on
 it now: detect mode on mains with the photo label and check-ins every 10 seconds; build 9004,
-release `us-v4.3.1-4`, adds alarm clips and has not run on a camera yet).
+release `us-v4.3.1-4`, adds alarm clips, and build 9005, release `us-v4.3.1-5`, adds the
+Solar power setting; neither has run on a camera yet).
 Everything was compiled with CamThink's own toolchain and the parts that do not need hardware
 were tested on a computer. Every item in the bench test plan below must pass before a second
 camera gets this firmware.
@@ -54,6 +55,7 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 | Bench, 30 Nov | Check-ins follow a change of power source, override or interval at once (9002 kept the old interval); a check-in after every web page change; "Check in now" on the web page | Built (9003), compiled, host tested |
 | Lucas, 30 Nov | Smaller photo label (small, medium, large; small by default), the band only behind the text, and the same label on the camera's live video stream (`set_osd` `size` and `live_view`, web page) | Built (9003), compiled, host tested, sample images checked |
 | Lucas, 30 Nov | Alarm clips: a 10 second H.264 clip of each detect burst (2 s before, 8 s after), kept on the SD card or flash, uploaded straight to Storage through a one-time address from the portal (`set_clips`, `clip_upload`, `clips_waiting`, `clip_done`, `clips_lost`; web page switch) | Built (9004), compiled, host tested, MP4s made from a real H.264 stream checked with ffprobe and played in Chrome |
+| Lucas, 30 Nov | Solar power setting (`set_power` `solar`, web page): detect mode and clips keep running at night, the battery is reported, check-ins at the battery interval, clips pause below 30% battery until 40% (`sitesentry.clips_state`) | Built (9005), compiled, host tested |
 
 The code is in `Custom/Services/SiteSentry/` (new files) with small, marked hooks in the webhook
 service, the capture path (`system_service.c`), the upload queue and the service list.
@@ -120,10 +122,10 @@ Rules the camera keeps:
 | `set_detect` | `enabled` (required), `record_while_disarmed`, `interval_ms` 500 to 10000 (1000), `burst` 1 to 5 (3), `burst_gap_ms` 500 to 5000 (1000), `cooldown_s` 5 to 600 (30) | Turns detect mode on or off. A field left out takes its default, shown in brackets | a value outside its range |
 | `report_health` | none | Sends a check-in with fresh health straight away (carrying this command's ack) | never |
 | `set_checkin_interval` | `enabled` (default true), `mains_s` 5 to 3600 (10), `battery_s` 300 to 86400 (1800) | Sets how often the camera checks in | a value outside its range |
-| `live_snapshots` | `interval_s` 1 to 10 (2), `duration_s` 0 to 120 (60); 0 stops a running one | Uploads a frame every `interval_s` for `duration_s` | the camera is on battery, or in Low power mode |
+| `live_snapshots` | `interval_s` 1 to 10 (2), `duration_s` 0 to 120 (60); 0 stops a running one | Uploads a frame every `interval_s` for `duration_s` | the camera is on battery (solar is allowed, 9005), or in Low power mode |
 | `set_osd` | `enabled` (true), `site_name` (""), `camera_name` (""), `show_logo` (true), `show_time` (true), `size` (`small`, `medium`, `large`; 9003), `live_view` (true; 9003) | Sets the photo label, see [below](#the-photo-label-osd). Each `set_osd` replaces the whole label setting, except `size` and `live_view`, which keep the camera's value when left out | a switch that is not true or false; a name that is not text or is over 200 bytes; a size that is not small, medium or large |
-| `set_power` | `power`: `"auto"`, `"mains"` or `"battery"` (required) | Sets the power source the camera acts on, see [below](#the-power-source-setting) | any other value |
-| `set_clips` | `enabled` (required), `duration_s` 5 to 15 (10), `pre_s` 0 to 3 (2), `max_mb` 1 to 8 (4) (9004) | Turns alarm clips on or off, see [below](#alarm-clips). A field left out takes its default | a value outside its range; turning clips on while the camera acts on battery power ("the camera is on battery power, clips need mains power") |
+| `set_power` | `power`: `"auto"`, `"mains"`, `"battery"` or (9005) `"solar"` (required) | Sets the power source the camera acts on, see [below](#the-power-source-setting) | any other value: "power must be auto, mains, battery or solar" (9002 to 9004 refuse `solar` with "power must be auto, mains or battery") |
+| `set_clips` | `enabled` (required), `duration_s` 5 to 15 (10), `pre_s` 0 to 3 (2), `max_mb` 1 to 8 (4) (9004) | Turns alarm clips on or off, see [below](#alarm-clips). A field left out takes its default | a value outside its range; turning clips on while the camera acts on battery power ("the camera is on battery power, clips need mains power"); accepted on solar (9005), even with the battery low (clips then wait for 40%) |
 
 Examples, as the portal would send them:
 
@@ -222,10 +224,10 @@ Each field is left out when the hardware cannot report it. Never zero-filled.
 
 | Field | From | Notes |
 |---|---|---|
-| `power_source` | the power source the camera acts on | `power_detected`, unless `power_override` says `mains` or `battery` |
+| `power_source` | the power source the camera acts on | `power_detected`, unless `power_override` says `mains`, `battery` or `solar`. `solar` only ever comes from the override (9005) |
 | `power_detected` | U0 "USB in" flag, then the battery ADC | `mains` when external power is present (USB-C or the DC input). The board cannot tell a mains adaptor from a solar regulator on that input. `battery` otherwise, including a camera with no batteries fed through the battery module's input (Lucas's bench camera). Left out when it cannot be read |
-| `power_override` | `set_power` or the web page | `auto` (the hardware decides), `mains` or `battery`. Always sent (9002 on) |
-| `battery_pct` | battery ADC | Only when the hardware reads a battery and the override is not `mains`. CamThink's straight line from 3.6 V (0%) to 6.0 V (100%) |
+| `power_override` | `set_power` or the web page | `auto` (the hardware decides), `mains`, `battery` or (9005) `solar`. Always sent (9002 on) |
+| `battery_pct` | battery ADC | Only when the hardware reads a battery and the override is not `mains`; on `solar` (9005) always, by day and night, read from the battery driver itself (left out only when no believable reading: no battery, or a voltage outside 3000 to 6500 mV). CamThink's straight line from 3.6 V (0%) to 6.0 V (100%) |
 | `battery_mv` | battery ADC (new ioctl returning the value already measured) | As `battery_pct`; held between 3600 and 6000 by the driver |
 | `network` | the active link | `lte`, `3g`, `2g`, `5g`, `cellular` (type not known), `wifi`, `halow`, `ethernet` |
 | `rssi_dbm` | the 4G interface while up, or the Wi-Fi link | Left out for Ethernet and when not reported |
@@ -239,8 +241,10 @@ Each field is left out when the hardware cannot report it. Never zero-filled.
 Sent only once the portal has turned something on. `armed` (true, false, or null with no
 schedule), `schedule` (`none`, `ok`, `expired`, `clock_not_set`), `detect`,
 `record_while_disarmed`, `power_mode` (`full_speed` or `low_power`), `osd` (the photo label is
-on; 9002 on), `osd_size` and `osd_live_view` (9003 on), and `live` and `safe_mode` when they
-apply. For staff screens and the ingest log; nothing depends on it.
+on; 9002 on), `osd_size` and `osd_live_view` (9003 on), `clips` (alarm clips are on; 9004 on),
+`clips_state` (9005 on: `off`, `on`, `paused_on_battery` or `paused_low_battery`, see
+[Solar](#solar-9005)), and `live` and `safe_mode` when they apply. For staff screens and the
+ingest log; nothing depends on it.
 
 ## Patch 5: the schedule on the camera
 
@@ -382,7 +386,7 @@ command acks, and the reply brings new commands and schedules.
   `set_checkin_interval`. DECISION: a camera not yet set up in the portal sends nothing extra.
   `set_checkin_interval` with `"enabled": false` turns them off even with a schedule.
 - Every `mains_s` (default 10 seconds) on mains power, every `battery_s` (default 30 minutes)
-  on battery, and only while the camera stays awake (Power mode Full speed). Any upload answered
+  on battery and on solar (9005), and only while the camera stays awake (Power mode Full speed). Any upload answered
   2xx counts as a check-in, so a camera that just sent a photo waits a full interval.
 - A check-in that fails is retried less and less often, up to every 5 minutes. An upload that
   gets through (a photo, say) starts the normal pace again.
@@ -428,7 +432,7 @@ for `duration_s` (up to 120, default 60), each sent once as `trigger_type: "live
 straight to the webhook: not stored on the camera, not retried (a lost frame is replaced by the
 next). It stops by itself; `duration_s: 0` stops it early; a new command restarts the timer.
 Refused on battery ("the camera is on battery power, live view needs mains power") and in Low
-power mode. The detect loop waits while it runs. Frames are the camera's normal JPEG (about 50 to
+power mode; allowed on solar (9005). The detect loop waits while it runs. Frames are the camera's normal JPEG (about 50 to
 150 KB), so 60 seconds at 2 seconds is about 3 to 4 MB of data. DECISION: frames are not made
 smaller; the camera's JPEG size is set inside CamThink's capture code and changing it is a
 separate, riskier patch.
@@ -601,6 +605,71 @@ and live snapshots stayed off. The hardware cannot tell, so there is a setting.
 - Setting `mains` on a camera that really runs on its battery keeps it awake and looking, and
   drains the battery. Power mode on the camera must still be "Full speed" for detect mode.
 
+### Solar (9005)
+
+**Lucas, 30 Nov:** the board cannot tell a solar regulator from mains either. A solar camera
+reads `mains` while the panel charges and `battery` at night, so on `auto` detect mode and alarm
+clips stopped at night, exactly when the site is armed. On clips' 2 second lead-in (the video
+pipeline running while armed), Lucas: it "is fine for solar / mains powered devices. and this
+is whats wanted." So there is a fourth value, `solar`:
+
+```json
+{ "id": "<new uuid>", "type": "set_power", "power": "solar" }
+```
+
+| | `auto` (as before) | `mains` | `battery` | `solar` (9005) |
+|---|---|---|---|---|
+| `power_source` reported | what the hardware reads | `mains` | `battery` | `solar` |
+| Detect mode | on mains only | yes | no | yes, day and night |
+| Alarm clips | on mains only | yes | no | yes, paused while the battery is low |
+| Live snapshots | on mains only | yes | no | yes |
+| `battery_pct`, `battery_mv` | when the hardware reads a battery | never | when the hardware reads a battery | always (when readable), charging or not |
+| Check-in interval | `mains_s` on mains, else `battery_s` | `mains_s` | `battery_s` | `battery_s` |
+| Start-up guard counts starts | on mains only | yes | no | yes |
+
+- **Battery reading.** On solar the camera reads the level and voltage from the battery driver
+  itself, whose task measures every 15 seconds whether external power is in or not. CamThink's
+  own device information says 0% whenever its "USB in" flag is on (as with a charging panel),
+  so it cannot be used. While the panel charges, the reading includes the charging voltage and
+  runs a little high. A reading of no battery (the driver's 255), or a voltage outside 3000 to
+  6500 mV (for example in the first half second after a start), counts as "cannot be read":
+  then nothing is sent.
+- **Low battery protection (clips only).** DECISION (brief): clips pause when `battery_pct` is
+  below 30 and start again at 40 or more; between 30 and 39 nothing changes, so a level hovering
+  near a line does not switch clips on and off. While paused, the rolling buffer is given back
+  (the video pipeline stops following the stream) and a detection makes no clip; **detect mode
+  carries on** and the burst's photos are sent as always. Clips already on the camera still
+  upload (DECISION: they are the evidence of an alarm already raised; a clip is about 2.2 MB).
+  DECISION (brief): if the battery cannot be read, clips are never paused (and a pause is
+  lifted). The level is looked at every 10 seconds, with the power source. Only `solar` has
+  this pause; leaving solar lifts it.
+- **What the portal sees.** `sitesentry.clips_state`: `off` (clips not on), `on`,
+  `paused_on_battery` (clips on, but the camera acts on battery: `auto` reading battery, or
+  `battery`) or `paused_low_battery` (solar, battery low). DECISION: a pause or a resume sends a
+  check-in at once (when clips are on), because a solar camera otherwise checks in only every
+  `battery_s`. The log says "SiteSentry: solar battery at 28%, alarm clips paused until it is
+  back to 40% (detect mode carries on)" and "SiteSentry: solar battery at 41%, alarm clips
+  running again".
+- **Check-ins.** DECISION (brief): the battery interval (`battery_s`, 30 minutes by default),
+  to save power. The camera applies the site's schedule itself, and every photo upload also
+  collects commands, so only an Arm or Disarm press outside the schedule (and other commands)
+  waits up to `battery_s`. The portal can send a shorter `battery_s` for a solar camera with a
+  big panel.
+- **Live snapshots** are allowed on solar. DECISION: a staff press, at most 2 minutes, small
+  beside detect mode running all night. **Start-up guard**: counts starts on solar as on mains
+  (DECISION: detect mode runs all the time, so a restart loop must be caught).
+- **Kept** in `/sitesentry.json` as `"power": { "power": "solar" }`, read back with the same
+  code at start-up; `auto`, `mains` and `battery` are read exactly as before. An older App
+  (9004 or earlier) loaded over it does not know `solar` and falls back to `auto`.
+- **Web page**: Power source has a fourth choice, **Solar panel and battery**, with "Choose Solar
+  for a camera with a solar panel and a battery. Detect mode and alarm clips keep running at
+  night, the battery level is sent to the SiteSentry portal, and check-ins happen less often to
+  save power. Clips pause when the battery drops below 30% and start again at 40%." The line
+  under it says "It is acting on: Solar panel and battery". API: `POST
+  /api/v1/sitesentry/settings` `{ "power_override": "solar" }`; `GET` `power.effective` can be
+  `solar`.
+- Power mode on the camera must still be "Full speed" for detect mode, as on mains.
+
 ## Alarm clips
 
 **Lucas, 30 Nov:** "playback of events". When the camera raises a detect burst it also records
@@ -610,9 +679,11 @@ not go through the webhook: the portal gives the camera a one-time Supabase Stor
 address in a reply, and the camera sends the clip straight there.
 
 **Off by default.** `set_clips` (or the camera's SiteSentry tab) turns it on. DECISION (Lucas's
-brief): mains power only for now. Turning clips on is refused while the camera acts on battery
-(after the power override), and recording pauses whenever detect mode pauses (battery, Low power
-mode, safe mode, live snapshots running). Clips are only made by detect mode bursts, not by the
+brief): mains power only for now; from 9005 also solar (Lucas: the lead-in "is fine for solar /
+mains powered devices"). Turning clips on is refused while the camera acts on battery (after the
+power override), and recording pauses whenever detect mode pauses (battery, Low power mode, safe
+mode, live snapshots running) and, on solar, while the battery is low (below 30% until it is
+back to 40%, see [Solar](#solar-9005)). Clips are only made by detect mode bursts, not by the
 daily photo, the button or a portal `capture`.
 
 ### What is recorded
@@ -775,14 +846,17 @@ Only when there is something to say; at most 4 in each list, newest first.
 ### On the camera's web page
 
 Capture settings, SiteSentry, **Alarm clips** on or off ("Records a short video clip of each
-detection and sends it to the SiteSentry portal after the photos. Needs mains power."), with a
+detection and sends it to the SiteSentry portal after the photos. Needs mains or solar power."), with a
 status line: "10 second clips, starting 2 seconds before the detection. Ready. 1 clip is waiting
 to upload. Clip recorded: 10.0 s, 2221 KB, on the SD card." Switching it here keeps the length,
 lead-in and size the portal set, and sends a check-in. Turning it on while the camera acts on
-battery is refused with "Could not change clips. Clips need mains power: if this camera has no
-battery, set Power source to Mains first." API: `POST /api/v1/sitesentry/settings` with
-`{ "clips_enabled": true|false }`; `GET` has a `clips` block (`enabled`, `duration_s`, `pre_s`,
-`max_mb`, `ready`, `recording`, `waiting`, `recorded`, `uploaded`, `last`, `mains`, `detect`).
+battery is refused with "Could not change clips. Clips need mains or solar power: if this camera
+has no battery, set Power source to Mains first." On solar with a low battery the line says
+"Clips are paused: the battery is low (27%). They start again when it reaches 40%. Detect mode
+carries on." API: `POST /api/v1/sitesentry/settings` with `{ "clips_enabled": true|false }`;
+`GET` has a `clips` block (`enabled`, `duration_s`, `pre_s`, `max_mb`, `ready`, `recording`,
+`waiting`, `recorded`, `uploaded`, `last`, `mains` (true on mains or solar), `detect`, and from
+9005 `low_battery` and, on solar when readable, `battery_pct`).
 
 ### The camera's log
 
@@ -829,16 +903,16 @@ See `docs/SITESENTRY-BUILD.md`. In short, from the repository root:
 
 ```bash
 docker run --rm -v "$(pwd)":/workspace camthink/ne301-dev@sha256:ca9d23863cb09d571380ee94f140f440be3015c084c161a0863274595620b59a \
-  bash -c "make pkg VERSION_BUILD=9004"
+  bash -c "make pkg VERSION_BUILD=9005"
 make -C Custom/Services/SiteSentry/test      # host-side tests: arming, commands, label, check-ins, clips, TLS
 ```
 
 The files Lucas needs are in `build/`:
 
-- `ne301_App_signed_v4.3.1.9004_pkg.bin`: the firmware (App), release `us-v4.3.1-4`.
-- `ne301_Web_v1.5.0.9004_pkg.bin`: the rebranded web pages with the SiteSentry tab. **Load it
-  with the 9004 App**: the 9004 tab adds Alarm clips, which a 9003 App does not show (the 9003
-  web package on a 9004 App works, without the clips switch).
+- `ne301_App_signed_v4.3.1.9005_pkg.bin`: the firmware (App), release `us-v4.3.1-5`.
+- `ne301_Web_v1.5.0.9005_pkg.bin`: the rebranded web pages with the SiteSentry tab. **Load it
+  with the 9005 App**: the 9005 tab adds the Solar choice, which a 9004 App refuses (the 9004
+  web package on a 9005 App works, without the Solar choice).
 
 Never load the FSBL, the Wi-Fi package, the model or `pkg-bundle` from this repository: they
 are unchanged from CamThink's release, and the bundle writes every partition with no way back.
@@ -862,20 +936,20 @@ Before you start:
 1. Connect the computer to the camera's Wi-Fi hotspot (or its network) and open its web page.
    Sign in.
 2. Go to **System Settings**, then **Firmware Upgrade**, then click **Import Firmware**.
-3. Click the **APP File** area and choose `ne301_App_signed_v4.3.1.9004_pkg.bin`.
+3. Click the **APP File** area and choose `ne301_App_signed_v4.3.1.9005_pkg.bin`.
 4. Wait for the upload to finish, then click **Confirm Burn**.
 5. The camera restarts by itself. After 5 to 15 seconds, reconnect to it and sign in again.
-6. **Device Information** should show Software Version `4.3.1.9004`. (The firmware's own name,
-   `us-v4.3.1-4`, is what it reports to the portal.)
+6. **Device Information** should show Software Version `4.3.1.9005`. (The firmware's own name,
+   `us-v4.3.1-5`, is what it reports to the portal.)
 
 The new App goes into the camera's other firmware slot. If it fails to start several times in a
 row, the camera goes back to the previous App by itself. That only covers a fault early in
 start-up; anything later needs the ST-Link (see Recovery).
 
-**The web pages** (load them after the App; the 9004 SiteSentry tab needs the 9004 App):
+**The web pages** (load them after the App; the 9005 SiteSentry tab needs the 9005 App):
 
 1. Same page: **System Settings, Firmware Upgrade, Import Firmware**.
-2. Choose `ne301_Web_v1.5.0.9004_pkg.bin` (the dialog takes it as the web package) and confirm.
+2. Choose `ne301_Web_v1.5.0.9005_pkg.bin` (the dialog takes it as the web package) and confirm.
 3. Reload the page: the login page now shows the SiteSentry logo and "SiteSentry camera".
    CamThink's own web package (`ne301_Web_v1.5.0.8_pkg.bin`) puts the stock pages back the same way.
 
@@ -930,7 +1004,7 @@ ingest log. Stop at the first failure.
 **B. Stock behaviour unchanged with nothing configured** (load the App and web package)
 
 2. The camera starts, the web page loads and you can sign in. Device Information shows
-   `4.3.1.9004` and "SiteSentry, firmware by CamThink".
+   `4.3.1.9005` and "SiteSentry, firmware by CamThink".
 3. Every stock setting is still there (Wi-Fi, Webhook, timer, AI, power mode).
 4. Take a photo from the web page: it reaches the portal, with `ai_result` filled in (stock
    sent null in instant mode), a long `image_id`, and a `health` block.
@@ -1061,7 +1135,8 @@ ingest log. Stop at the first failure.
     10 seconds start, detect mode runs, `live_snapshots` is accepted.
 56. Restart the camera: the setting is kept. Send `set_power` `auto` from the portal: back to
     battery behaviour (check-ins at the battery interval, live view refused).
-57. `set_power` `solar`: refused, "power must be auto, mains or battery".
+57. `set_power` `wind`: refused, "power must be auto, mains, battery or solar" (on 9002 to 9004
+    `solar` was refused too; from 9005 it is accepted, see Q).
 
 **N. Label size and the live view (9003)**
 
@@ -1170,6 +1245,41 @@ mode on, check-ins every 10 seconds; the portal must have the "Alarm clips" chan
     within about 10 seconds "stopped following the live stream", then "rolling buffer given back".
 89. `set_clips` `enabled` false while a clip waits: no new clips, the waiting one still uploads.
 
+**Q. Solar (9005)** (a camera with a solar panel and a battery, Full speed, detect mode and
+clips on, a schedule set; the portal must know `clips_state` and `power_source` `solar`,
+`docs/PORTAL-CHANGES.md` section 12, for steps 94 on; until then the ingest log shows the fields.
+Without a solar camera, steps 90 to 93 and 95 can be done on the bench camera with batteries
+fitted and USB-C into the main board standing in for the panel)
+
+90. Load 9005 (App and Web). Power source Automatic: by day (USB-C or panel in) uploads say
+    `power_source` `mains`; pull the USB-C (night): `battery`, and the log says "detect mode
+    paused, camera is not on mains power" (the problem this fixes).
+91. Capture settings, SiteSentry, Power source: **Solar panel and battery**. The line under it
+    says "It is acting on: Solar panel and battery". The next upload says `power_source` `solar`,
+    `power_override` `solar`, `power_detected` `mains` (charging) or `battery`, and carries
+    `battery_pct` and `battery_mv` in both cases. Compare `battery_pct` with the camera's own
+    Device information with the USB-C out (they should match; with it in, ours reads a little
+    high while charging, CamThink's says 0).
+92. With the USB-C pulled (night), armed, walk past: the detect burst arrives, with its clip.
+    Check-ins come every `battery_s` (30 minutes by default), not every 10 seconds;
+    `sitesentry.clips_state` `on`. Send `set_checkin_interval` `battery_s` 300 to make this step
+    shorter: check-ins every 5 minutes.
+93. Restart the camera: Solar is kept. `set_power` `auto` from the portal: back to step 90's
+    behaviour. `set_power` `solar` again: acked.
+94. **Low battery** (let the battery run down with the USB-C out, or use a bench supply on the
+    battery input set to about 4.3 V, about 29%): when `battery_pct` goes below 30 the log says
+    "solar battery at N%, alarm clips paused until it is back to 40% (detect mode carries on)",
+    a check-in arrives at once with `clips_state` `paused_low_battery`, and the SiteSentry tab
+    says "Clips are paused: the battery is low (N%) ...". Walk past: the photos arrive, no clip
+    (no `clips_waiting`). A clip already waiting still uploads.
+95. Raise the battery to between 30 and 39% (about 4.4 to 4.5 V): clips stay paused. At 40% or
+    more (about 4.6 V, or plug the USB-C in): "alarm clips running again", a check-in at once
+    with `clips_state` `on`, and the next walk-past has a clip.
+96. Take the battery out (USB-C in, solar): no `battery_pct` or `battery_mv`, clips are not
+    paused (`clips_state` `on`).
+97. 24 hours on solar outdoors (or a day and a night on the bench pattern): detect mode and clips
+    run through the night, no restarts, the battery level in the portal follows the day.
+
 Not tested on the bench for now (not built): the SD archive and `upload_original`, battery
 check-ins on a timed wake, the NE303 PIR gate.
 
@@ -1193,13 +1303,19 @@ check-ins on a timed wake, the NE303 PIR gate.
   command).
 - **Burst photos are not exactly 1 second apart** in instant upload mode (see patch 6).
 - **The live view is snapshots**, not video. Real video needs a media server (a later phase).
-- **The App is 4.03 MB** (9004: 4,027,068 bytes) of the 4,193,280 bytes it may use (the 4 MB
-  slot less a 1 KB header): 166,212 bytes (about 162 KB) left, so later patches must stay
+- **The App is 4.03 MB** (9005: 4,028,580 bytes) of the 4,193,280 bytes it may use (the 4 MB
+  slot less a 1 KB header): 164,700 bytes (about 161 KB) left, so later patches must stay
   small. The label's font bitmaps are 79 KB of that; dropping the 30 and 42 px sizes would give
   back about 41 KB (1080p and 1520p photos would then use scaled 20 or 27 px text).
-- **Alarm clips are mains only** (Lucas's brief); DESIGN.md's "Later phases" line says clips
-  work on battery, which would need the camera to keep the stream running on battery or record
-  from a wake: not built.
+- **Alarm clips are mains and solar only** (Lucas's brief); DESIGN.md's "Later phases" line says
+  clips work on battery, which would need the camera to keep the stream running on battery or
+  record from a wake: not built.
+- **Solar is a setting, not a reading** (9005): the camera cannot tell a panel from a mains
+  adaptor, so an installer or the portal must choose Solar. While the panel charges, the battery
+  level reads a little high (the charging voltage). A solar camera picks up an Arm or Disarm
+  press outside its schedule at its next check-in (`battery_s`) or upload, not within seconds.
+  Nothing protects detect mode itself on a low battery (only clips pause): a flat battery stops
+  the camera until the panel brings it back.
 - **Clips need the video pipeline running while armed** (for the 2 second lead-in), with
   CamThink's AI node running on every frame as during a live view. `pre_s: 0` avoids it.
 - **A clip is not made by the camera's own encoder on the build computer**: the host checks use a

@@ -1,4 +1,4 @@
-# Portal changes needed for SiteSentry firmware us-v4.3.1-4
+# Portal changes needed for SiteSentry firmware us-v4.3.1-5
 
 For the SiteSentry portal team. The firmware fork (`docs/SITESENTRY.md` has the full detail and
 every payload) adds things the portal does not handle yet. Until these are made, a fork camera
@@ -70,13 +70,15 @@ evidence regardless); the event's outcome must keep "events only move up", as it
 - `health.csq` (new, 0 to 31, cellular only). `health.network` values: `lte`, `3g`, `2g`, `5g`,
   `cellular`, `wifi`, `halow`, `ethernet`. Both are optional; today's parser keeps `network` as
   text and ignores `csq` (add it to `CameraHealth` if the Cameras page should show it).
-- `health.power_source` is `mains` or `battery` (never `solar`: the board cannot tell a solar
-  regulator from a mains adaptor on its power input). From us-v4.3.1-2 it is the **effective**
-  source, after the installer's override (section 10). Battery fields are sent only when the
-  hardware reads a battery and the override is not `mains`.
+- `health.power_source` is `mains` or `battery`, and from us-v4.3.1-5 `solar` (section 12). The
+  board cannot tell a solar regulator from a mains adaptor on its power input, so `solar` only
+  ever comes from the override, never from the hardware. From us-v4.3.1-2 it is the
+  **effective** source, after the installer's override (section 10). Battery fields are sent
+  only when the hardware reads a battery and the override is not `mains`; on `solar` they are
+  always sent when the battery can be read.
 - New in us-v4.3.1-2: `health.power_detected` (`mains` or `battery`, what the hardware reads;
   left out when unreadable) and `health.power_override` (`auto`, `mains` or `battery`, always
-  sent). Store both beside `power_source` and show them to staff (section 10).
+  sent; `solar` from us-v4.3.1-5). Store both beside `power_source` and show them to staff (section 10).
 - New in us-v4.3.1-2: `sitesentry.osd` (true when the photo label is on).
 - New in us-v4.3.1-3: `sitesentry.osd_size` (`small`, `medium` or `large`) and
   `sitesentry.osd_live_view` (true when the label is also on the camera's live video stream).
@@ -106,7 +108,7 @@ the same limits (safety rule 6). Defaults in brackets apply when a field is left
 | `set_checkin_interval` | `enabled` (true), `mains_s` (10), `battery_s` (1800) | `mains_s` 5 to 3600, `battery_s` 300 to 86400 | Staff |
 | `live_snapshots` | `interval_s` (2), `duration_s` (60) | `interval_s` 1 to 10, `duration_s` 0 to 120 (0 stops) | Staff and client admins, from a "Live view" button |
 | `set_osd` | `enabled` (true), `site_name` (""), `camera_name` (""), `show_logo` (true), `show_time` (true); from us-v4.3.1-3 `size` and `live_view` (left out: the camera keeps its own) | names: text, at most 200 bytes (the camera keeps 40 characters); the switches: true or false; `size`: `small`, `medium` or `large` | Queued by the server (section 9) |
-| `set_power` | `power` (required) | `auto`, `mains` or `battery` | Staff (section 10) |
+| `set_power` | `power` (required) | `auto`, `mains` or `battery`; `solar` from us-v4.3.1-5 only (section 12) | Staff (sections 10 and 12) |
 
 Existing commands are unchanged (`capture` 1 to 3, `set_check_time` HH:MM, `set_confidence`
 0.30 to 0.90, `reboot`). `upload_original` is answered failed, "not supported yet", until
@@ -441,3 +443,101 @@ per clip, the same URL again within 60 seconds, nothing for `uploading`); `clip_
 object present (one `event_media` clip row, idempotent on a resend), missing (a new
 `clip_upload` in the same reply), and before the photo's event exists; `clips_lost`; the
 `recording` time-out; `set_clips` limits; RLS on `clip_uploads`; retention deleting a clip.
+
+## 12. Solar power setting (`set_power` `solar`, us-v4.3.1-5)
+
+Lucas, 2026-11-30: the board cannot tell a solar regulator from mains. A solar camera reads
+`mains` while the panel charges and `battery` at night, so on `auto` detect mode and alarm clips
+stopped at night, exactly when the site is armed. On clips' 2 second lead-in (the video pipeline
+running while armed), Lucas: it "is fine for solar / mains powered devices. and this is whats
+wanted." The camera now takes a fourth override value, `solar`. The full camera side is in
+`docs/SITESENTRY.md`, "The power source setting", "Solar (9005)".
+
+### What `solar` does on the camera
+
+| | `auto` | `mains` | `battery` | `solar` |
+|---|---|---|---|---|
+| `health.power_source` | what the hardware reads | `mains` | `battery` | `solar` |
+| Detect mode, live snapshots | mains only | yes | no | yes, day and night |
+| Alarm clips | mains only | yes | no | yes, paused while the battery is low |
+| `health.battery_pct`, `battery_mv` | when the hardware reads a battery | never | when the hardware reads a battery | always when readable, charging or not |
+| Check-in interval | `mains_s` on mains, else `battery_s` | `mains_s` | `battery_s` | `battery_s` (30 minutes by default) |
+
+**Low battery protection, solar only:** clips pause when `battery_pct` is below 30 and start
+again at 40 or more (in between, nothing changes). Detect mode keeps running and the burst's
+photos are sent as always; a paused camera makes no clip for those bursts (no `clips_waiting`
+entry), and clips already on the camera still upload. If the battery cannot be read (no
+`battery_pct` in health), clips are never paused. A pause or a resume sends a check-in at once.
+
+### 1. Send it (`src/gateway/types.ts`, `src/commands/validate.ts`)
+
+```json
+{ "id": "<new uuid>", "type": "set_power", "power": "solar" }
+```
+
+- Add `solar` to the allowed `power` values, **only for a camera reporting `fw_version`
+  `us-v4.3.1-5` or later**. An older fork camera refuses it with `failed_command_ids`
+  `{ "id": "...", "reason": "power must be auto, mains or battery" }`. From us-v4.3.1-5 the
+  reason for any other value is "power must be auto, mains, battery or solar". Audit it, as
+  every `set_power`.
+- Staff control on the camera page: "Power source: Automatic / Mains or USB power / Battery /
+  Solar panel and battery", with, under it (as on the camera's own page): "Choose Solar for a
+  camera with a solar panel and a battery. Detect mode and alarm clips keep running at night,
+  the battery level is sent to the SiteSentry portal, and check-ins happen less often to save
+  power. Clips pause when the battery drops below 30% and start again at 40%."
+- An installer can also choose it on the camera; uploads then say `power_override: "solar"`.
+- The check-in interval on solar is `battery_s`. The camera applies the site's schedule itself,
+  but an Arm or Disarm press outside the schedule (and any other command) reaches a solar camera
+  only at its next check-in or upload. "Cameras pick this up within a minute" (section 6) is not
+  true for solar: suggested wording for a solar camera, "Solar cameras pick this up within 30
+  minutes" (or send a shorter `battery_s` with `set_checkin_interval`, from 300 seconds, if
+  Lucas wants presses to arrive sooner at the cost of battery and data).
+
+### 2. Read it (`src/gateway/ne301/parse.ts`, `src/gateway/types.ts`)
+
+```json
+"health": { "power_source": "solar", "power_detected": "battery", "power_override": "solar",
+            "battery_pct": 27, "battery_mv": 4248, "network": "lte", "rssi_dbm": -83, "csq": 15,
+            "fw_version": "us-v4.3.1-5", "sd_status": "ok", "sd_free_mb": 28110, "uptime_s": 86422 },
+"sitesentry": { "armed": true, "schedule": "ok", "detect": true, "record_while_disarmed": false,
+                "power_mode": "full_speed", "osd": true, "osd_size": "small", "osd_live_view": true,
+                "clips": true, "clips_state": "paused_low_battery" }
+```
+
+- `health.power_source`: add `solar` to the parsed values (today unknown values may be dropped
+  or mapped; keep it as `solar`). `health.power_override`: add `solar`. `health.power_detected`
+  stays `mains` or `battery` (by day a charging panel reads `mains`).
+- New `sitesentry.clips_state` (us-v4.3.1-5 on, always sent beside `clips` when the `sitesentry`
+  block is sent): `off` (clips not on), `on`, `paused_on_battery` (clips on, but the camera acts
+  on battery: `auto` reading battery, or `battery`) or `paused_low_battery` (solar, battery
+  below 30% and not yet back to 40%). Keep an unknown value as text for staff. `sitesentry.clips`
+  (true or false) is unchanged; an older camera sends no `clips_state`.
+- `battery_pct` on solar while the panel charges includes the charging voltage and reads a
+  little high; at night it is the battery's own level.
+
+### 3. Show it (staff camera page, Cameras list)
+
+- Power: "Solar panel and battery" for `power_source: "solar"`, with the battery level (show
+  `battery_pct` as for a battery camera; it now arrives by day too).
+- Clips: for `clips_state: "paused_low_battery"` show "Clips paused: battery low (27%). They
+  start again at 40%." and a staff warning (not an alert). For `paused_on_battery`: "Clips
+  paused: camera on battery".
+- Low battery warning: the portal's existing battery warning applies to solar cameras too. A
+  solar camera whose `battery_pct` keeps falling day after day has a panel problem (dirty,
+  shaded, too small): suggested staff warning when the highest `battery_pct` of a day is lower
+  than the day before's for 3 days in a row.
+- **Live view** button (section 6): also offer it for `power_source: "solar"` (the camera allows
+  it from us-v4.3.1-5); it still needs `sitesentry.power_mode: "full_speed"`.
+- **Alarm clips** control (section 11): offer it for `power_source` `mains` or `solar`.
+- **Detect mode** warnings (section 7): "Detect mode paused: camera on battery" applies only to
+  `power_source: "battery"`, never to `solar`. Suggested new staff hint: a camera with detect
+  mode on whose `power_source` goes `mains` by day and `battery` at night on `auto` is probably
+  solar: "This camera may be solar powered. Set Power source to Solar so detect mode runs at
+  night."
+
+### 4. Tests for the portal
+
+Parsing `power_source` and `power_override` `solar` and `clips_state` (each value, missing,
+unknown); `set_power` `solar` accepted only for `us-v4.3.1-5` or later and audited; the Live
+view and Alarm clips controls offered for `solar`; the detect-mode battery warning not raised
+for `solar`; the clips paused line for `paused_low_battery`.
