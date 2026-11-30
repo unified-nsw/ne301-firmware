@@ -82,6 +82,30 @@ The hashes will not match a later build byte for byte: the OTA package header ca
 time, and the version header carries the build date. Compare file sizes and the `*.bin` files
 inside a package, not the package hashes.
 
+## SiteSentry build: us-v4.3.1-1 (2026-11-30)
+
+Branch `sitesentry` at commit `e7aadc9` (the last code change; later commits are documentation
+only), built the same way from a clean tree with `make pkg VERSION_BUILD=9001` then
+`make wakecore`: about 3 minutes 20 seconds. No warnings (the App is built with `-Werror`).
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9001_pkg.bin` (load this) | 3895456 | `b328e3396cc0ed5b7d8609544f7e6bd3e24dd594dc40b20cb62bd5a44e9e6be5` |
+| `ne301_Web_v1.5.0.9001_pkg.bin` (load this, optional) | 327770 | `c1d63005ade4b18530dee1b309a722119b43128d1e8b1bf0d6985d28e1d0e1bc` |
+| `ne301_App.bin` | 3893404 | `a8c488a77c3b950391c1cf4b8c734f8c3cbe00afc613b1e47249661c0bc06e30` |
+| `ne301_Web.bin` | 326746 | `369a5639295ab12ed40c15697435f3734ce61f0bb68c76544b82c8a11fc35be8` |
+| `ne301_FSBL.bin` (unchanged, never load ours) | 84284 | `c141fc9ca44e17ee6359d7448be72a73e32d906ea8fa74efb02e7d6d4a172aae` |
+
+The FSBL compiled byte for byte the same as the upstream build above, which shows the image and
+the toolchain give repeatable output. The App's slot is 4 MB; the App is 3.9 MB, so about
+200 KB is left for later patches.
+
+Host-side tests at the same commit (`make -C Custom/Services/SiteSentry/test`): 211 arming
+checks, 121 command checks and 8 TLS checks, all passing. The web app's own unit tests
+(`npx vitest run` in `Web/`): 58 pass, 1 fails (`h264Player.test.ts`, "rejects payloads
+without an Annex-B start code"); that test fails the same way on upstream and is not touched by
+the fork.
+
 ## Signing, and whether our builds boot
 
 Short answer: **yes, a build from this repository should boot on a CamThink NE301**, because

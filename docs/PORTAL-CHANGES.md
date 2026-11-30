@@ -1,0 +1,178 @@
+# Portal changes needed for SiteSentry firmware us-v4.3.1-1
+
+For the SiteSentry portal team. The firmware fork (`docs/SITESENTRY.md` has the full detail and
+every payload) adds things the portal does not handle yet. Until these are made, a fork camera
+still works with today's portal as a stock camera does, except where noted under "Breaks today".
+
+File names refer to the portal repository.
+
+## Breaks today
+
+1. **Check-ins are refused with 400.** A check-in is a POST with the `metadata` part only and
+   no `image` part (`trigger_type: "checkin"`). Today's ingest answers 400 to an upload with no
+   image, so a fork camera with a schedule or detect mode on gets no commands from check-ins
+   and backs off to one attempt every 5 minutes. Commands still reach it in the replies to its
+   photo uploads. Fix: item 1 below.
+2. **A new command must have a new id.** The camera acts on each command id at most once
+   (it remembers the last 32). Re-using an id for a changed schedule would be ignored. Today's
+   `camera_commands.id` is a fresh UUID per row, which is right; keep it that way.
+
+## 1. Accept image-less check-ins (`src/gateway/ne301/`, `app/api/ingest/ne301/`)
+
+- Accept a multipart POST whose only part is `metadata` when `metadata.trigger_type` is
+  `"checkin"`. Same bearer auth, same raw store first (safety rule 1), same idempotency key
+  (`serial_number + image_id`; each check-in has its own `image_id`).
+- A check-in makes **no event and no media**. It updates the camera's latest health and
+  `camera_health` (one row per message, as for photos), processes `ack_command_ids` and
+  `failed_command_ids`, sets "last seen", and answers `200` with the reply body (queued
+  commands), exactly like a photo upload.
+- Keep answering 400 to an image-less upload with any other `trigger_type`.
+- Volume: up to one check-in every 10 seconds per mains camera (8,640 a day). Keep the raw rows
+  for check-ins short (for example 7 days), or trim them to the parse result at once, so
+  `camera_messages` does not grow by millions of rows. Consider not writing a `camera_health`
+  row for a check-in whose health equals the last one.
+
+Example (metadata part only):
+
+```json
+{
+  "metadata": { "image_id": "cam01_1795852941_a3f10043", "timestamp": 1795852941, "trigger_type": "checkin" },
+  "device_info": { "device_name": "NE301-278C51", "serial_number": "SN202500001" },
+  "ai_result": null,
+  "health": { "power_source": "mains", "network": "wifi", "rssi_dbm": -61, "fw_version": "us-v4.3.1-1",
+              "sd_status": "ok", "sd_free_mb": 28110, "uptime_s": 86422 },
+  "ack_command_ids": [ "c-6" ],
+  "sitesentry": { "armed": false, "schedule": "ok", "detect": true, "record_while_disarmed": false,
+                  "power_mode": "full_speed" }
+}
+```
+
+## 2. New trigger types (`src/gateway/ne301/parse.ts`, `src/gateway/types.ts`)
+
+`trigger()` maps unknown values to `"other"` today. Add:
+
+| `trigger_type` | Meaning | Portal |
+|---|---|---|
+| `detect` | Detect mode: the camera's AI saw a person or vehicle while the site was armed (or with "Record during business hours" ticked) | Treat like `pir` (a movement photo): normal event and alarm path, the server still judges armed, class, level and zone |
+| `checkin` | No photo, metadata only | See item 1: no event |
+| `live` | A live snapshot (`live_snapshots` command), sent once, never retried | Not an event. Keep only the latest frame per camera (overwrite one Storage object, or a short ring), never in `event_media`, never alerting, not kept by retention rules. Idempotency still applies |
+
+`remote` (a `capture` command), `rtc` and `schedule` are unchanged.
+
+**Burst grouping:** in the camera's instant upload mode each burst photo is uploaded before the
+next is taken, so the three photos of a detect burst can span about 3 to 10 seconds. "Group
+burst photos into one event: same camera, within a few seconds" should allow about 15 seconds
+for `detect` photos. The second and third photo may not show the person (they are taken as
+evidence regardless); the event's outcome must keep "events only move up", as it does.
+
+## 3. Upload fields (`src/gateway/ne301/parse.ts`)
+
+- `health.csq` (new, 0 to 31, cellular only). `health.network` values: `lte`, `3g`, `2g`, `5g`,
+  `cellular`, `wifi`, `halow`, `ethernet`. Both are optional; today's parser keeps `network` as
+  text and ignores `csq` (add it to `CameraHealth` if the Cameras page should show it).
+- `health.power_source` is `mains` or `battery` (never `solar`: the board cannot tell a solar
+  regulator from a mains adaptor on its power input). Battery fields are sent only on battery.
+- `failed_command_ids` entries are always `{ "id", "reason" }` objects.
+- New optional top-level `sitesentry` object: `armed` (true, false or null), `schedule`
+  (`none`, `ok`, `expired`, `clock_not_set`), `detect`, `record_while_disarmed`, `power_mode`
+  (`full_speed`, `low_power`), `live`, `safe_mode`. Suggested: show it to staff on the camera
+  page; raise a staff warning for `schedule: "expired"` or `"clock_not_set"` and for
+  `safe_mode: true` (the camera restarted 3 times in a row and turned detect mode off).
+- `image_id` is now `cam01_<seconds>_<boot tag><sequence>` (for example
+  `cam01_1795852931_a3f10042`, up to about 30 characters). Unique per photo; nothing in the
+  portal should parse it.
+- `ai_result` is now filled in on instant-mode webhook uploads (stock firmware sent null there).
+- A failed upload is now retried by the camera (stock marked it sent). Expect a few more
+  duplicate POSTs; the idempotency key already handles them.
+
+## 4. New commands (`src/gateway/types.ts` `CAMERA_COMMAND_TYPES`, `src/commands/validate.ts`, `src/gateway/ne301/reply.ts`)
+
+The camera refuses anything outside these shapes and limits, so the portal must validate to
+the same limits (safety rule 6). Defaults in brackets apply when a field is left out.
+
+| Type | Wire fields | Limits | Who and when |
+|---|---|---|---|
+| `set_schedule` | `hours_enabled`, `days[]`, `pressed`, `tz` (below); or `clear: true` | `days` up to 7, `day` 0 to 6 once each; `tz.offsets` 1 to 32 rules in time order, `offset_min` -720 to 840 | Queued by the server, not by a person (below) |
+| `set_detect` | `enabled` (required), `record_while_disarmed`, `interval_ms` (1000), `burst` (3), `burst_gap_ms` (1000), `cooldown_s` (30) | `interval_ms` 500 to 10000, `burst` 1 to 5, `burst_gap_ms` 500 to 5000, `cooldown_s` 5 to 600 | Staff (detect mode on or off); `record_while_disarmed` follows the per-camera "Record during business hours" tick box (staff and client admins), so send `set_detect` again when it changes |
+| `report_health` | none | | Staff ("Refresh health" on the camera page) |
+| `set_checkin_interval` | `enabled` (true), `mains_s` (10), `battery_s` (1800) | `mains_s` 5 to 3600, `battery_s` 300 to 86400 | Staff |
+| `live_snapshots` | `interval_s` (2), `duration_s` (60) | `interval_s` 1 to 10, `duration_s` 0 to 120 (0 stops) | Staff and client admins, from a "Live view" button |
+
+Existing commands are unchanged (`capture` 1 to 3, `set_check_time` HH:MM, `set_confidence`
+0.30 to 0.90, `reboot`). `upload_original` is answered failed, "not supported yet", until
+patch 4 is built: keep the "Get from camera SD card" button hidden.
+
+Every queued command is audited (safety rule 8), including the server-queued `set_schedule`
+(as `created_by` the system).
+
+## 5. Sending the schedule (`set_schedule`)
+
+```json
+{ "id": "<new uuid>", "type": "set_schedule",
+  "hours_enabled": true,
+  "days": [ { "day": 0, "open": true, "opens": "08:00", "closes": "17:00", "rearm_at": "20:00" }, "...": "one per site_hours row" ],
+  "pressed": { "armed": false, "at": 1795852931.4 },
+  "tz": { "zone": "Australia/Sydney",
+          "offsets": [ { "from": 1795852920, "offset_min": 660 }, { "from": 1806768000, "offset_min": 600 } ],
+          "valid_until": 1801036920 } }
+```
+
+- `days`: the site's `site_hours` rows as stored (`day`, `is_open` as `open`, `opens`, `closes`,
+  `rearm_at`). Send the strings as the database holds them; the camera reads them with the same
+  `minutesOfDay` rule.
+- `hours_enabled`: the Business hours switch now.
+- `pressed`: the latest `site_mode_changes` row with a press (or the state recorded when the
+  switch flipped), `at` in seconds since 1970 UTC (fractions allowed). `null` if none.
+- `tz.offsets`: the offset now (`from` = now rounded down to the minute), then one rule at every
+  change of the site zone's offset up to `valid_until`. With the helpers already in
+  `src/rules/site-time.ts` (`offsetMinutes`) and `arming.ts` (`clockChanges`), walking day by day
+  to `valid_until` gives the list. Build it in `src/gateway/ne301/` (only the gateway knows the
+  camera's format). Suggested `valid_until`: now plus 60 days.
+- **When to queue it**, for every camera on the site that reports a fork `fw_version`:
+  - when the hours, a re-arm time, the Business hours switch or the site's time zone change, and
+    on every Arm or Disarm press;
+  - when the newest acknowledged `set_schedule` for that camera is older than 7 days (keeps
+    `valid_until` far away);
+  - when a fork camera first reports, or reports `sitesentry.schedule` `none` or `expired`.
+- When a newer `set_schedule` is queued, expire the older queued ones for that camera, so a
+  camera never applies a stale schedule after a newer one. If two end up in one reply, put the
+  newest last (the camera applies them in order).
+- The camera counts the site as **armed** when it has no schedule, when `valid_until` has passed,
+  or when its clock was never set. The server still judges every photo that arrives.
+
+## 6. Home and camera page copy
+
+- DESIGN.md says "Cameras pick this up within 30 minutes" after an Arm or Disarm press. For a
+  **mains fork camera in detect mode** it is **within about 10 seconds** (the check-in interval).
+  A **battery NE301 does not check in on a timer** (that wake is not built yet): it picks up a
+  press at its next upload. Suggested line for a fork mains camera: "Cameras pick this up within
+  a minute."
+- "Take a photo at next check in": on a mains fork camera it lands in about 10 seconds. The
+  button wording can stay.
+- **Live view** button: show it only for a fork camera whose latest health says
+  `power_source: "mains"` and `sitesentry.power_mode: "full_speed"`. Show the newest `live`
+  frame for that camera, refreshing every couple of seconds, with "Live snapshots, every 2
+  seconds" and a Stop button (`duration_s: 0`). The camera refuses on battery with "the camera is
+  on battery power, live view needs mains power": show that reason.
+- Data: a 60 second live view at 2 seconds is about 3 to 4 MB. Check-ins every 10 seconds are
+  roughly 1.5 to 2 GB a month on 4G. **Lucas to decide the 4G check-in interval** (for example
+  `mains_s: 60` on 4G sites, 10 on Wi-Fi or Ethernet), sent with `set_checkin_interval`.
+
+## 7. Staff Cameras page
+
+- Show `sitesentry.armed`, `schedule`, `detect`, `power_mode` beside the health readouts.
+- Controls (staff): detect mode on or off (`set_detect`), check-in interval
+  (`set_checkin_interval`), "Refresh health" (`report_health`).
+- Warnings: `schedule` `expired` or `clock_not_set`; `safe_mode`; a detect-mode camera reporting
+  `power_mode: "low_power"` ("Set Power mode to Full speed on the camera") or
+  `power_source: "battery"` ("Detect mode paused: camera on battery").
+
+## 8. Certificates
+
+The camera now checks the portal's certificate and host name. It trusts only Let's Encrypt
+(ISRG Root X1 and X2), GlobalSign Root R3 and DigiCert Global Root G2, unless a custom CA is
+loaded on the camera. Vercel's certificates come from Let's Encrypt. **Before moving the portal
+to a host or CDN whose certificates chain to another root, add that root to the firmware
+first**, or every fork camera stops uploading (it keeps its photos and sends them once it can
+verify the server again). Cameras must be given the portal's host name in the Webhook URL, never
+an IP address.
