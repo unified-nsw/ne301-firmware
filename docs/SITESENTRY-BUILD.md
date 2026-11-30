@@ -136,6 +136,45 @@ Sample photos with the label, drawn by the camera's own code on the build comput
 `make -C Custom/Services/SiteSentry/test samples PHOTO=<a photo> OUT=<folder>` (needs Python 3
 with Pillow and numpy).
 
+## SiteSentry build: us-v4.3.1-3 (2026-11-30)
+
+Branch `sitesentry` at commit `cc0e64f` (the last code change; the commit after it is
+documentation only), built the same way from a clean tree with `make clean` then
+`make pkg VERSION_BUILD=9003`. No warnings (the App is built with `-Werror`). Fixes check-ins
+after a power source or interval change, adds "Check in now", makes the photo label smaller
+with a size choice and draws it on the live video stream.
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9003_pkg.bin` (load this) | 3994944 | `af0cf23e2f2f4b08f1fe2db3cc681a6dfc5ed31954e26ce477e449152a5273d7` |
+| `ne301_Web_v1.5.0.9003_pkg.bin` (load this with the 9003 App) | 329636 | `870b830a4f00a7d906c09ad258f6dc594d9b5f6d72f424e9cdf81e78bb8d7718` |
+| `ne301_App.bin` | 3992876 | `903f506c624db95e7e99bc6e12ede741cfcb5464b5e2112d6f444f95fe0f5c9f` |
+| `ne301_Web.bin` | 328612 | `dba04d86c0b7da92088c450eab3b2cd1e6f5c43fa178681c9aeb1b6d9f3f937b` |
+
+The App grew by 55,192 bytes over 9002 (about 47 KB of it the three new font sizes). It may use
+4,193,280 bytes, so 200,404 bytes (about 196 KB) are left. `Script/verify_ota_package.py` passes
+on both packages (it prints the App as `4.3.1.43`, the low byte of 9003; the description carries
+the full `4.3.1.9003`).
+
+Host-side tests at the same commit (`make -C Custom/Services/SiteSentry/test`): 211 arming
+checks, 121 command checks, 1277 OSD and power checks, the label call-site check, 43 check-in
+checks and 8 TLS checks, all passing. Web app (`npx vitest run` in `Web/`): 64 pass, 1 fails
+(the same `h264Player.test.ts` failure as upstream). ESLint and `tsc -b` are clean on the
+SiteSentry web files.
+
+Sample photos and live view frames with the label, at every size, day, night and burnt out,
+with phone-width versions: `make -C Custom/Services/SiteSentry/test samples PHOTO=<a photo>
+OUT=<folder>`.
+
+**Commit hooks.** `make pkg` runs `pnpm install` in `Web/`, whose `prepare` script installs
+CamThink's husky hooks into the clone (`core.hooksPath` = `Web/.husky/_`). From then on every
+commit is checked by commitlint (conventional messages such as `fix(osd): ...`, subject lower
+case, at most 72 characters) and ESLint on staged web files. The hooks need `Web/node_modules`
+as installed inside the build image, so commit from inside the image, for example
+`docker run --rm -v "$(pwd)":/workspace -w /workspace camthink/ne301-dev:v4.0 bash -c "git config --global --add safe.directory /workspace && git commit ..."`.
+The commits for 9003 after the first build were made that way. `pnpm install` also leaves a
+`.pnpm-store/` folder in the repository root; it is not committed.
+
 ## Signing, and whether our builds boot
 
 Short answer: **yes, a build from this repository should boot on a CamThink NE301**, because

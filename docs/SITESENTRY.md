@@ -5,8 +5,10 @@ camera alert portal. This page says what the fork changes, every new setting and
 the exact JSON the camera now sends, how to build it, how to load it onto the bench camera, how
 to recover a camera that will not start, and how to test it on the bench.
 
-**Only one camera runs this firmware: the bench camera** (build 4.3.1.9001 since 30 Nov; build
-9002 adds the photo label and the power source setting and has not run on a camera yet).
+**Only one camera runs this firmware: the bench camera** (build 4.3.1.9002 since 30 Nov, tested
+by Lucas: detection works and the label is on every photo; build 9003, release `us-v4.3.1-3`,
+fixes check-ins after a power source change, makes the label smaller with a size choice and
+draws it on the live view too, and has not run on a camera yet).
 Everything was compiled with CamThink's own toolchain and the parts that do not need hardware
 were tested on a computer. Every item in the bench test plan below must pass before a second
 camera gets this firmware.
@@ -48,6 +50,8 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 | Branding | The camera's own web pages say SiteSentry, with the Unified Security logo | Built, screenshots taken |
 | Lucas, 30 Nov | Photo label (OSD) burned into every photo by the camera; `set_osd`; a SiteSentry tab on the camera's Capture settings page | Built (9002), compiled, host tested, sample images checked |
 | Lucas, 30 Nov | Power source setting (`set_power`, web page): auto, mains or battery | Built (9002), compiled, host tested |
+| Bench, 30 Nov | Check-ins follow a change of power source, override or interval at once (9002 kept the old interval); a check-in after every web page change; "Check in now" on the web page | Built (9003), compiled, host tested |
+| Lucas, 30 Nov | Smaller photo label (small, medium, large; small by default), the band only behind the text, and the same label on the camera's live video stream (`set_osd` `size` and `live_view`, web page) | Built (9003), compiled, host tested, sample images checked |
 
 The code is in `Custom/Services/SiteSentry/` (new files) with small, marked hooks in the webhook
 service, the capture path (`system_service.c`), the upload queue and the service list.
@@ -71,9 +75,10 @@ service, the capture path (`system_service.c`), the upload queue and the service
   it (only the allowlist below).
 - **The web pages are rebranded**, and Capture settings has a SiteSentry tab (photo label and
   power source).
-- **Every photo carries the photo label** (build 9002): a bar along the bottom with the logo,
-  the device name (until the portal sends the site and camera names) and the time. Lucas
-  decided the camera draws it, so it is on by default; `set_osd` or the web page turns it off.
+- **Every photo carries the photo label** (build 9002, smaller from 9003): along the bottom,
+  the logo, the device name (until the portal sends the site and camera names) and the time.
+  Lucas decided the camera draws it, so it is on by default; `set_osd` or the web page turns it
+  off. From 9003 the camera's live view (and RTSP and RTMP) carries the same label.
 
 No detect loop, no check-ins and no live view run until the portal turns them on.
 
@@ -112,7 +117,7 @@ Rules the camera keeps:
 | `report_health` | none | Sends a check-in with fresh health straight away (carrying this command's ack) | never |
 | `set_checkin_interval` | `enabled` (default true), `mains_s` 5 to 3600 (10), `battery_s` 300 to 86400 (1800) | Sets how often the camera checks in | a value outside its range |
 | `live_snapshots` | `interval_s` 1 to 10 (2), `duration_s` 0 to 120 (60); 0 stops a running one | Uploads a frame every `interval_s` for `duration_s` | the camera is on battery, or in Low power mode |
-| `set_osd` | `enabled` (true), `site_name` (""), `camera_name` (""), `show_logo` (true), `show_time` (true) | Sets the photo label, see [below](#the-photo-label-osd). Each `set_osd` replaces the whole label setting | a switch that is not true or false; a name that is not text or is over 200 bytes |
+| `set_osd` | `enabled` (true), `site_name` (""), `camera_name` (""), `show_logo` (true), `show_time` (true), `size` (`small`, `medium`, `large`; 9003), `live_view` (true; 9003) | Sets the photo label, see [below](#the-photo-label-osd). Each `set_osd` replaces the whole label setting, except `size` and `live_view`, which keep the camera's value when left out | a switch that is not true or false; a name that is not text or is over 200 bytes; a size that is not small, medium or large |
 | `set_power` | `power`: `"auto"`, `"mains"` or `"battery"` (required) | Sets the power source the camera acts on, see [below](#the-power-source-setting) | any other value |
 
 Examples, as the portal would send them:
@@ -228,7 +233,8 @@ Each field is left out when the hardware cannot report it. Never zero-filled.
 Sent only once the portal has turned something on. `armed` (true, false, or null with no
 schedule), `schedule` (`none`, `ok`, `expired`, `clock_not_set`), `detect`,
 `record_while_disarmed`, `power_mode` (`full_speed` or `low_power`), `osd` (the photo label is
-on; 9002 on), and `live` and `safe_mode` when they apply. For staff screens and the ingest log; nothing depends on it.
+on; 9002 on), `osd_size` and `osd_live_view` (9003 on), and `live` and `safe_mode` when they
+apply. For staff screens and the ingest log; nothing depends on it.
 
 ## Patch 5: the schedule on the camera
 
@@ -372,7 +378,25 @@ command acks, and the reply brings new commands and schedules.
 - Every `mains_s` (default 10 seconds) on mains power, every `battery_s` (default 30 minutes)
   on battery, and only while the camera stays awake (Power mode Full speed). Any upload answered
   2xx counts as a check-in, so a camera that just sent a photo waits a full interval.
-- A check-in that fails is retried less and less often, up to every 5 minutes.
+- A check-in that fails is retried less and less often, up to every 5 minutes. An upload that
+  gets through (a photo, say) starts the normal pace again.
+- **Changes apply at once (9003 fix).** Bench, 30 Nov, build 9002: the camera started on battery
+  (interval 30 minutes), Lucas set Power source to Mains and the portal sent
+  `set_checkin_interval` (mains 10 s, battery 86400 s); detect bursts worked but no check-in
+  came for minutes. The 9002 loop stored an absolute "next check-in" time worked out with the
+  interval of that moment and never recomputed it. Now the due time is worked out on every
+  pass of the loop (5 times a second) from the last check-in, the last upload the portal
+  answered, and the interval in force now (`ss_checkin.c`, host tested through that sequence,
+  interval changes, detect mode on and off, and an hour disarmed with nothing seen). So a change
+  of power source, override or interval takes effect within a second, with no restart.
+- **Check-ins never depend on arming or on detect mode being quiet**: they are how an Arm
+  press, a schedule change or any other command reaches the camera.
+- **On the camera's web page** (Capture settings, SiteSentry): any change made there sends a
+  check-in within a second or two, so the portal sees it. **Check in now** sends one straight
+  away (even in Low power mode or safe mode, as long as the webhook is set up) and shows the
+  result: "Check-ins run every 10 seconds. Last check-in 4 seconds ago: the portal answered."
+  API: `POST /api/v1/sitesentry/checkin`; `GET /api/v1/sitesentry/settings` has a `checkin`
+  block (`webhook`, `running`, `interval_s`, `pending`, `last_s_ago`, `last_ok`).
 - **So on mains, a "Take a photo" request reaches the camera within about 10 seconds**, and the
   photo follows a second or two later.
 - **Battery cameras**: a timed wake every 30 minutes for a check-in is **not built** (it needs a
@@ -406,7 +430,7 @@ separate, riskier patch.
 ## The photo label (OSD)
 
 **Lucas, 30 Nov:** the overlay is drawn by the camera, not added by the portal. Every photo the
-camera encodes carries a bar along the bottom:
+camera encodes carries a label along the bottom:
 
 - **Left:** the red U logo and "SiteSentry".
 - **Middle:** "Site name, Camera name" (just one when only one is set). Until the portal sends
@@ -419,71 +443,135 @@ camera encodes carries a bar along the bottom:
   even after their `valid_until` has passed (the last known offset beats the camera's own
   zone); arming is what fails safe on expiry.
 
-Look: a band of 75% navy (#0F1F3D) over the picture, white bold text, the logo in brand red
-(#E8192C). Text is about 5% of the photo's height: 36 px at 1280x720, 54 px at 1920x1080,
-72 px at 2688x1520; the bar is 48, 72 and 96 px (6 to 7% of the height). The picture is not
-moved or cropped: the bar covers its bottom rows, so `width`, `height` and the AI boxes in the
-upload metadata are unchanged. A long middle is cut to fit with "..."; on a narrow photo the
-middle goes first, then the logo, then the time.
+**Look (9003).** White bold text and the logo in brand red (#E8192C) on pieces of a 75% navy
+(#0F1F3D) band. DECISION (9003): the band is drawn only behind each part (logo and SiteSentry
+from the left edge, the names in the middle, the time to the right edge), with a third of the
+text height of band either side, instead of across the full width. At the small size it covers
+about half the width of the bottom 3.6% of the photo, so less of the picture is hidden, and it
+stays readable on a bright, a dark or a busy picture (checked on day, night and burnt-out
+samples). A long middle fills the space between, and pieces that would touch are joined.
 
-**Where it is drawn.** On the raw frame (RGB565, DCMIPP pipe 1), just before the JPEG encoder
-reads it, in each of the three places a photo is encoded:
+**Sizes (Lucas, 30 Nov: "we need to make the OSD smaller").** The text is a share of the
+photo's height, so it reads the same at every resolution:
+
+| Size | Text | 1280x720 (photos, live view) | 1920x1080 | 2688x1520 |
+|---|---|---|---|---|
+| `small` (default) | about 2.75% | 20 px, band 26 px | 30 px, band 40 px | 42 px, band 56 px |
+| `medium` | about 3.75% | 27 px, band 35 px | 42 px, band 56 px | 54 px, band 72 px |
+| `large` (the 9002 size) | 5% | 36 px, band 48 px | 54 px, band 72 px | 72 px, band 96 px |
+
+Readability on a phone: on a 1280x720 photo shown full width on a 390 point phone screen, the
+small text is about 6 points tall. In a 390 pixel wide render (`-phone.png`) every word and
+digit can still be read, day and night, but it is at the limit and a little soft; medium reads
+cleanly there. A phone actually shows it at 3 times that (1170 pixels, `-phone3x.png`), where
+small is clearly readable. DECISION: small stays the default; if Lucas finds it too small on
+his phone, choose medium on the camera page (or the portal sends `"size": "medium"`).
+
+The picture is not moved or cropped: the label covers part of its bottom rows, so `width`,
+`height` and the AI boxes in the upload metadata are unchanged. A long middle is cut to fit
+with "..."; on a narrow photo the middle goes first, then the logo, then the time.
+
+**Where it is drawn.** On the raw frame (RGB565, DCMIPP pipe 1), just before the encoder reads
+it, in each of the places a frame is encoded:
 
 | Path | Used for | File |
 |---|---|---|
 | `device_service_camera_capture()` | every capture on an awake camera: web, portal `capture`, button, GPIO, detect looks and bursts, live snapshots, the timer while awake | `Custom/Services/Device/device_service.c` |
 | `device_service_camera_capture_fast()` | a timed or PIR wake when the quick snapshot is not running | same file |
 | the quick snapshot thread | a timed, PIR or button wake from sleep (battery cameras) | `Custom/Hal/Quick_Bootstrap/quick_snapshot.c` |
+| the camera node of the video pipeline (9003) | every frame of the live video stream, before the H.264 encoder: the camera's web page live view, and RTSP and RTMP, which share the same stream | `Custom/Core/Video/video_camera_node.c` |
 
 So the stored photo, the uploaded JPEG, the copy with AI boxes (which is made from the same
-frame) and MQTT uploads all carry it. The quick snapshot runs before the services start, so the
-settings and the site's offset rules are also kept in a small binary copy, `/sitesentry_osd.bin`
-(written only when they change, read without parsing); a missing or damaged copy means the
-defaults.
+frame), MQTT uploads and the live stream all carry it. The quick snapshot runs before the
+services start, so the settings and the site's offset rules are also kept in a small binary
+copy, `/sitesentry_osd.bin` (written only when they change, read without parsing); a missing or
+damaged copy, or one from 9002 (version 1), means the defaults until the service starts.
 
-**The AI never sees the bar.** The AI reads DCMIPP pipe 2, a separate 256 x 256 buffer the ISP
-fills from the same sensor frame; the bar is drawn into pipe 1 only. In the stock order the
-JPEG is encoded before the AI runs, but on another buffer, so nothing needed reordering: the AI
-input is the clean frame whatever the order. Detection boxes stay in the clean frame's
-coordinates and the portal draws them on top as before.
+**The AI never sees the label.** The AI reads DCMIPP pipe 2, a separate 256 x 256 buffer the ISP
+fills from the same sensor frame, in image mode (`device_service_camera_capture`) and in video
+mode (`video_ai_node.c`, `CAM_CMD_GET_PIPE2_BUFFER_WITH_FRAME_ID`); the label is drawn into
+pipe 1 only. A host test (`osd_sites.sh`, part of `make test`) fails if the label is ever drawn
+anywhere but the four pipe 1 call sites above, or the live camera node reads pipe 2. Detection
+boxes stay in the clean frame's coordinates and the portal draws them on top as before. In video
+mode with CamThink's "overlay results" on, the AI boxes are drawn on the stream first and the
+label on top.
 
-**The live stream.** The capture locks its frame before drawing (only possible when it is the
-frame's sole user), so the camera's own live stream does not pick up a frame with the bar. When
-the stream already shares that frame, the bar is still drawn (the photo must carry it) and the
-stream may show it for one frame. DECISION.
+**The live view (9003).** Lucas, 30 Nov: "shown on the camera's web page live view", so an
+installer standing at the camera sees it. Same settings and size as the photos, the time ticking
+every second, from the first frame. RTSP and RTMP share that stream, so they carry it too; that
+is expected. "Show label on live view" (`live_view`, default on) turns it off on the stream
+only; it applies only while the photo label is on. Cost per frame is kept small by a cached
+strip: the label's ink (which pixel gets how much white or red) is drawn once into a map of the
+band's rows (32.5 KB at 1280x720 small, from the camera's memory pool); each frame then only
+blends the band pieces and writes the ink pixels, with no font decoding. When the time text
+changes (once a second) only the time's columns of the map are redrawn; the digits all have one
+width, so the layout does not move as the time ticks. Any settings change rebuilds the map.
+The host tests check that a frame labelled from the strip is exactly the same, pixel for pixel,
+as a full redraw, at every size and resolution and across two minutes of ticking.
 
-**Cost.** One pass over the bar's rows (two pixels per 32-bit word, shifts and masks only) plus
-the text and logo pixels. Measured on the build computer with the camera's code
-(`osd_test`): 0.14 ms at 1280x720, 0.16 ms at 1920x1080, 0.27 ms at 2688x1520. The camera's
-Cortex-M55 at 800 MHz, writing to PSRAM, is estimated at 10 to 20 times slower: about 2 to
-5 ms a photo, against about 1 second between detect looks and tens of milliseconds for the JPEG
-encode and the AI. The camera logs the real time for the first photo after a start ("SiteSentry
-OSD: drawn on 1280x720 in N ms") and for any photo that takes 20 ms or more.
+**A photo is never labelled twice.** The camera hands its latest pipe 1 frame to everyone who
+asks, so a photo and the live stream can hold the same buffer at once. Both draw the same label,
+so the first to claim the frame (by buffer and frame id) draws it, the other waits until it is
+drawn (at most 100 ms) and leaves it. DECISION: this replaces 9002's reasoning about the stream
+showing the photo's bar for one frame: with the label on the live view both carry the same
+label anyway. The capture still locks its frame when it is the only user (unchanged), which
+matters only when the label is off on the live view: then a shared frame can show the photo's
+label on the stream for one frame, as in 9002.
+
+**Cost.** Measured on the build computer with the camera's code (`osd_test`):
+
+| | small | medium | large |
+|---|---|---|---|
+| Photo, full redraw, 1280x720 | 0.05 ms | 0.09 ms | 0.13 ms |
+| Photo, full redraw, 2688x1520 | 0.21 ms | 0.18 ms | 0.26 ms |
+| Live view, a frame from the strip, 1280x720 | 0.020 ms | 0.047 ms | 0.074 ms |
+| Live view, the time redrawn (once a second) | 0.011 ms | 0.032 ms | 0.051 ms |
+
+The camera's Cortex-M55 at 800 MHz, writing to PSRAM, is estimated at 10 to 20 times slower:
+about 0.2 to 0.4 ms a live frame at small, against 33 ms between frames at 30 frames a second
+(about 1% of the processor), and 1 to 4 ms a photo. The camera logs the real numbers: for
+photos as in 9002 ("SiteSentry OSD: drawn on 1280x720 in N ms", first photo after a start and
+any photo taking 20 ms or more); for the live view, once 300 frames into each live view
+session: "SiteSentry OSD: live view 1280x720 (small), label N us a frame on average, M us at
+most, over 300 frames (...)", measured with the processor's cycle counter, and any frame
+taking 5 ms or more.
 
 **Font.** Bitmaps rendered once on a computer from Inter Bold (SIL Open Font License 1.1, text
-in `Custom/Services/SiteSentry/OSD-FONT-LICENCE.txt`) by `test/gen_osd_assets.py`, at two
-sizes (27 and 36 px), 2 bits per pixel, characters 32 to 126, scaled by whole numbers. No font
-renderer on the camera. A character the font cannot draw is shown as `?` (one per character).
-Names are trimmed and cut at 40 characters with "...". Bitmaps and code add about 44 KB to the
-App.
+in `Custom/Services/SiteSentry/OSD-FONT-LICENCE.txt`) by `test/gen_osd_assets.py`, at five
+sizes (20, 27, 30, 36 and 42 px; 9002 had 27 and 36), 2 bits per pixel, characters 32 to 126,
+digits all one width, scaled by whole numbers where needed (a size drawn at its own height is
+preferred). No font renderer on the camera. A character the font cannot draw is shown as `?`
+(one per character). Names are trimmed and cut at 40 characters with "...". Bitmaps are 79 KB
+(9002: 32 KB).
 
 **Control.**
 
 ```json
 { "id": "o-1", "type": "set_osd", "enabled": true, "site_name": "Test Yard",
-  "camera_name": "Sim Camera", "show_logo": true, "show_time": true }
+  "camera_name": "Sim Camera", "show_logo": true, "show_time": true,
+  "size": "small", "live_view": true }
 ```
 
 - Every field is optional; a field left out takes its default (`enabled` true, `show_logo` true,
-  `show_time` true, names empty). Each `set_osd` replaces the whole setting.
+  `show_time` true, names empty). Each `set_osd` replaces the whole setting, **except `size`
+  and `live_view`: left out, they keep the camera's current value** (DECISION: an installer
+  often sets them on the camera's own page, and the portal's usual `set_osd` with only the
+  names must not undo that).
+- `size`: `small` (default), `medium` or `large`; anything else is refused: "size must be small,
+  medium or large". `live_view`: true or false (default true).
 - `show_logo` false leaves out the logo and the word SiteSentry (DECISION: the brand block goes
   together), which gives the names more room.
 - Names are UTF-8; anything over 200 bytes is refused, otherwise they are made drawable and cut
   as above, never refused for their content.
-- Kept in `/sitesentry.json` (`"osd"`), so it survives a restart or a sleep.
+- Kept in `/sitesentry.json` (`"osd"`, with `size` and `live_view` always written out), so it
+  survives a restart or a sleep. A 9002 file without them reads as small, on the live view.
 - **On the camera:** Capture settings, tab **SiteSentry**: "Photo label" on or off, with a
-  preview of the text the next photo will carry. Changing it there keeps the names the portal
-  sent. API: `GET /api/v1/sitesentry/settings`, `POST` with `{ "osd_enabled": true|false }`.
+  preview of the text the next photo will carry; **Label size** (Small, Medium, Large); **Show
+  label on live view** ("Shows the same label on the live view, so you can check it while you
+  stand at the camera. RTSP and RTMP streams carry it too."). Changing them there keeps the names
+  the portal sent, and sends a check-in so the portal sees it. API:
+  `GET /api/v1/sitesentry/settings`, `POST` with any of `{ "osd_enabled": true|false }`,
+  `{ "osd_size": "small"|"medium"|"large" }`, `{ "osd_live_view": true|false }`.
 
 ## The power source setting
 
@@ -518,7 +606,7 @@ changes (a command arrives or is reported), never on a timer:
   "schedule": { "hours_enabled": true, "days": [ "..." ], "pressed": { "...": "..." }, "tz": { "...": "..." } },
   "detect": { "enabled": true, "record_while_disarmed": false },
   "checkin": { "mains_s": 10, "battery_s": 1800 },
-  "osd": { "enabled": true, "site_name": "Test Yard", "camera_name": "Sim Camera" },
+  "osd": { "enabled": true, "site_name": "Test Yard", "camera_name": "Sim Camera", "size": "small", "live_view": true },
   "power": { "power": "mains" },
   "guard_starts": 0 }
 ```
@@ -538,16 +626,16 @@ See `docs/SITESENTRY-BUILD.md`. In short, from the repository root:
 
 ```bash
 docker run --rm -v "$(pwd)":/workspace camthink/ne301-dev@sha256:ca9d23863cb09d571380ee94f140f440be3015c084c161a0863274595620b59a \
-  bash -c "make pkg VERSION_BUILD=9002"
-make -C Custom/Services/SiteSentry/test      # host-side tests: arming rule, commands, TLS
+  bash -c "make pkg VERSION_BUILD=9003"
+make -C Custom/Services/SiteSentry/test      # host-side tests: arming, commands, label, check-ins, TLS
 ```
 
 The files Lucas needs are in `build/`:
 
-- `ne301_App_signed_v4.3.1.9002_pkg.bin`: the firmware (App), release `us-v4.3.1-2`.
-- `ne301_Web_v1.5.0.9002_pkg.bin`: the rebranded web pages with the SiteSentry tab. Load it with
-  9002: the 9001 App does not have the SiteSentry settings API, so the tab would show "Could not
-  load the SiteSentry settings" (nothing else breaks).
+- `ne301_App_signed_v4.3.1.9003_pkg.bin`: the firmware (App), release `us-v4.3.1-3`.
+- `ne301_Web_v1.5.0.9003_pkg.bin`: the rebranded web pages with the SiteSentry tab. **Load it
+  with the 9003 App**: the 9003 tab has Label size, Show label on live view and Check in now,
+  which the 9002 App does not answer (the 9002 web package on a 9003 App works, without them).
 
 Never load the FSBL, the Wi-Fi package, the model or `pkg-bundle` from this repository: they
 are unchanged from CamThink's release, and the bundle writes every partition with no way back.
@@ -571,20 +659,20 @@ Before you start:
 1. Connect the computer to the camera's Wi-Fi hotspot (or its network) and open its web page.
    Sign in.
 2. Go to **System Settings**, then **Firmware Upgrade**, then click **Import Firmware**.
-3. Click the **APP File** area and choose `ne301_App_signed_v4.3.1.9002_pkg.bin`.
+3. Click the **APP File** area and choose `ne301_App_signed_v4.3.1.9003_pkg.bin`.
 4. Wait for the upload to finish, then click **Confirm Burn**.
 5. The camera restarts by itself. After 5 to 15 seconds, reconnect to it and sign in again.
-6. **Device Information** should show Software Version `4.3.1.9002`. (The firmware's own name,
-   `us-v4.3.1-2`, is what it reports to the portal.)
+6. **Device Information** should show Software Version `4.3.1.9003`. (The firmware's own name,
+   `us-v4.3.1-3`, is what it reports to the portal.)
 
 The new App goes into the camera's other firmware slot. If it fails to start several times in a
 row, the camera goes back to the previous App by itself. That only covers a fault early in
 start-up; anything later needs the ST-Link (see Recovery).
 
-**The web pages on their own** (optional; the App works with either):
+**The web pages** (load them after the App; the 9003 SiteSentry tab needs the 9003 App):
 
 1. Same page: **System Settings, Firmware Upgrade, Import Firmware**.
-2. Choose `ne301_Web_v1.5.0.9002_pkg.bin` (the dialog takes it as the web package) and confirm.
+2. Choose `ne301_Web_v1.5.0.9003_pkg.bin` (the dialog takes it as the web package) and confirm.
 3. Reload the page: the login page now shows the SiteSentry logo and "SiteSentry camera".
    CamThink's own web package (`ne301_Web_v1.5.0.8_pkg.bin`) puts the stock pages back the same way.
 
@@ -639,7 +727,7 @@ ingest log. Stop at the first failure.
 **B. Stock behaviour unchanged with nothing configured** (load the App and web package)
 
 2. The camera starts, the web page loads and you can sign in. Device Information shows
-   `4.3.1.9002` and "SiteSentry, firmware by CamThink".
+   `4.3.1.9003` and "SiteSentry, firmware by CamThink".
 3. Every stock setting is still there (Wi-Fi, Webhook, timer, AI, power mode).
 4. Take a photo from the web page: it reaches the portal, with `ai_result` filled in (stock
    sent null in instant mode), a long `image_id`, and a `health` block.
@@ -667,7 +755,7 @@ ingest log. Stop at the first failure.
 **E. Health fields (patch 1)**
 
 14. On mains: `power_source` `mains`, no battery fields, `network` and `rssi_dbm` match the
-    camera's Network page, `fw_version` `us-v4.3.1-2`, `sd_status` right for the card, `uptime_s`
+    camera's Network page, `fw_version` `us-v4.3.1-3`, `sd_status` right for the card, `uptime_s`
     counting up.
 15. On battery (unplug external power, wait for a timed or button wake): `power_source`
     `battery`, `battery_pct` and `battery_mv` plausible against the camera's own battery reading.
@@ -741,16 +829,16 @@ ingest log. Stop at the first failure.
 46. With detect mode on, power-cycle the camera 3 times within a few minutes: on the fourth start
     uploads show `safe_mode` true and detect mode is off. Send `set_detect` again: it comes back.
 
-**L. Photo label (9002)**
+**L. Photo label (9002; from 9003 small by default, the band only behind the text)**
 
-47. Take a photo from the web page: the bar is on it, with the U logo, SiteSentry, the device
+47. Take a photo from the web page: the label is on it, with the U logo, SiteSentry, the device
     name and the right local time with seconds. The camera log shows "SiteSentry OSD: drawn on
     1280x720 in N ms": note N (expected under 10).
 48. The person's feet at the bottom of the picture: the AI result still finds the person (the AI
     reads the clean frame), and the box in the portal sits where the person is.
 49. Send `set_osd` with the real site and camera names: the next photo shows them. A name with an
     accent (for example "Café") shows `Caf?`. A 60 character name ends in "...".
-50. Every capture type carries the bar: web, portal `capture`, a detect burst, a live snapshot,
+50. Every capture type carries the label: web, portal `capture`, a detect burst, a live snapshot,
     the daily photo; on a battery camera, a timed wake and a button wake (the quick snapshot).
 51. With a schedule set, the time matches the site's clock; without one, the camera's own time
     zone. A camera whose clock is not set yet (no network time since it lost all power) prints
@@ -771,6 +859,55 @@ ingest log. Stop at the first failure.
 56. Restart the camera: the setting is kept. Send `set_power` `auto` from the portal: back to
     battery behaviour (check-ins at the battery interval, live view refused).
 57. `set_power` `solar`: refused, "power must be auto, mains or battery".
+
+**N. Label size and the live view (9003)**
+
+58. Load 9003 (App and Web). Take a photo: the label is small (text about 20 px high on a
+    1280x720 photo, band about 26 px) with three separate pieces of navy band. Look at it on
+    Lucas's phone, full width: can every word and the time be read? If not, try medium (step 59)
+    and say which size should be the default.
+59. Capture settings, SiteSentry, Label size: Medium, then Large. The next photo has the bigger
+    label each time (Large looks like 9002's text). Back to Small. A restart keeps the choice.
+60. Open the camera's live view (Preview) on the web page, standing in front of the camera: the
+    same label is on the video, the time ticks every second without the time's band jumping in
+    width, and it matches the photo's label (size, names, time zone). Change the size: the live
+    view follows within a second.
+61. The camera log, about 10 seconds into the live view: "SiteSentry OSD: live view 1280x720
+    (small), label N us a frame on average, M us at most". Note N and M (expected under 1000
+    us). Check the live view's frame rate looks the same as on 9002.
+62. Turn "Show label on live view" off: the live view has no label within a second; photos
+    still have it. On again: back on the live view. Turning "Photo label" off removes it from
+    both.
+63. With the live view open, take photos from the web page and send a portal `capture`: each
+    photo has the label once (the band the same shade as on other photos, not darker; a darker
+    band would mean it was drawn twice).
+64. If RTSP or RTMP is set up: the stream carries the label too.
+65. Detect mode with the live view open for 10 minutes: the AI still finds a person whose feet
+    are behind the label, and `inference_time_ms` is the same as on 9002.
+66. Portal sends `set_osd` with only the names: the size and the live view switch stay as the
+    installer set them. `set_osd` with `"size": "huge"`: refused, "size must be small, medium or
+    large".
+
+**O. Check-ins (9003 fix)**
+
+67. Lucas's bench sequence: Power source Automatic (camera reads battery), restart. With a
+    schedule or detect mode on and `set_checkin_interval` mains 10, battery 86400: no regular
+    check-ins on battery (one about 15 seconds after the start). Set Power source to Mains on
+    the web page: a check-in arrives within 2 seconds, then one every 10 seconds, with no
+    restart. Watch for 5 minutes: none missed.
+68. `set_checkin_interval` mains 60 while running: check-ins every minute. mains 5: the next
+    within 5 seconds, then every 5. `enabled` false: they stop; true: they start again.
+69. Disarmed (business hours), detect mode on, nobody in view for 15 minutes: check-ins keep
+    coming every 10 seconds. Press Arm in the portal: the camera shows armed within about 10
+    seconds.
+70. Turn detect mode off and on from the portal while watching the ingest log: check-ins carry
+    on at the same pace throughout.
+71. Capture settings, SiteSentry: **Check in now**: a check-in arrives within a second or two
+    and the page says "Last check-in ... : the portal answered." With a wrong webhook URL:
+    "... the portal did not answer ...". With no webhook set up: the button is greyed out and
+    the page says why.
+72. Any change on the SiteSentry tab (label, size, power source) is followed by a check-in
+    within 2 seconds, so the portal shows the new `sitesentry` and `health` values.
 
 Not tested on the bench for now (not built): the SD archive and `upload_original`, battery
 check-ins on a timed wake, the NE303 PIR gate.
@@ -795,9 +932,12 @@ check-ins on a timed wake, the NE303 PIR gate.
   command).
 - **Burst photos are not exactly 1 second apart** in instant upload mode (see patch 6).
 - **The live view is snapshots**, not video. Real video needs a media server (a later phase).
-- **The App is 3.94 MB** (9002: 3,937,692 bytes) of the 4,193,280 bytes it may use (the 4 MB
-  slot less a 1 KB header): about 250 KB left, so later patches must stay small.
-- **The photo label is drawn only on RGB565 frames** (every capture path today). A build with
+- **The App is 3.99 MB** (9003: 3,992,876 bytes) of the 4,193,280 bytes it may use (the 4 MB
+  slot less a 1 KB header): 200,404 bytes (about 196 KB) left, so later patches must stay
+  small. The label's font bitmaps are 79 KB of that; dropping the 30 and 42 px sizes would give
+  back about 41 KB (1080p and 1520p photos would then use scaled 20 or 27 px text).
+- **The photo label is drawn only on RGB565 frames** (every capture path and the live stream
+  today). A build with
   CamThink's ISP tuning tool (ARGB8888 frames) logs "frame is not RGB565, not drawn".
 - **CamThink's `aws_capture.c` and `http_client_test.c`** carry the same corrupt ISRG Root X1
   copy. They are not used by SiteSentry and are left as they are.

@@ -1,4 +1,4 @@
-# Portal changes needed for SiteSentry firmware us-v4.3.1-2
+# Portal changes needed for SiteSentry firmware us-v4.3.1-3
 
 For the SiteSentry portal team. The firmware fork (`docs/SITESENTRY.md` has the full detail and
 every payload) adds things the portal does not handle yet. Until these are made, a fork camera
@@ -78,6 +78,8 @@ evidence regardless); the event's outcome must keep "events only move up", as it
   left out when unreadable) and `health.power_override` (`auto`, `mains` or `battery`, always
   sent). Store both beside `power_source` and show them to staff (section 10).
 - New in us-v4.3.1-2: `sitesentry.osd` (true when the photo label is on).
+- New in us-v4.3.1-3: `sitesentry.osd_size` (`small`, `medium` or `large`) and
+  `sitesentry.osd_live_view` (true when the label is also on the camera's live video stream).
 - `failed_command_ids` entries are always `{ "id", "reason" }` objects.
 - New optional top-level `sitesentry` object: `armed` (true, false or null), `schedule`
   (`none`, `ok`, `expired`, `clock_not_set`), `detect`, `record_while_disarmed`, `power_mode`
@@ -103,7 +105,7 @@ the same limits (safety rule 6). Defaults in brackets apply when a field is left
 | `report_health` | none | | Staff ("Refresh health" on the camera page) |
 | `set_checkin_interval` | `enabled` (true), `mains_s` (10), `battery_s` (1800) | `mains_s` 5 to 3600, `battery_s` 300 to 86400 | Staff |
 | `live_snapshots` | `interval_s` (2), `duration_s` (60) | `interval_s` 1 to 10, `duration_s` 0 to 120 (0 stops) | Staff and client admins, from a "Live view" button |
-| `set_osd` | `enabled` (true), `site_name` (""), `camera_name` (""), `show_logo` (true), `show_time` (true) | names: text, at most 200 bytes (the camera keeps 40 characters); the switches: true or false | Queued by the server (section 9) |
+| `set_osd` | `enabled` (true), `site_name` (""), `camera_name` (""), `show_logo` (true), `show_time` (true); from us-v4.3.1-3 `size` and `live_view` (left out: the camera keeps its own) | names: text, at most 200 bytes (the camera keeps 40 characters); the switches: true or false; `size`: `small`, `medium` or `large` | Queued by the server (section 9) |
 | `set_power` | `power` (required) | `auto`, `mains` or `battery` | Staff (section 10) |
 
 Existing commands are unchanged (`capture` 1 to 3, `set_check_time` HH:MM, `set_confidence`
@@ -185,11 +187,13 @@ first**, or every fork camera stops uploading (it keeps its photos and sends the
 verify the server again). Cameras must be given the portal's host name in the Webhook URL, never
 an IP address.
 
-## 9. OSD (the photo label, us-v4.3.1-2)
+## 9. OSD (the photo label, us-v4.3.1-2, smaller and on the live view in us-v4.3.1-3)
 
 Lucas, 2026-11-30: the camera burns the label into every photo; the portal does not add one.
-The bar along the bottom shows the logo and SiteSentry, "Site name, Camera name", and the
-site's date and time with seconds. Until the camera receives `set_osd` it shows its device name
+The label along the bottom shows the logo and SiteSentry, "Site name, Camera name", and the
+site's date and time with seconds. From us-v4.3.1-3 it is smaller by default, has a size
+choice, sits on a navy band only behind each piece of text, and is also drawn on the camera's
+live video stream. Until the camera receives `set_osd` it shows its device name
 (for example `NE301-278C51`) in the middle, so **the portal must send the real names**.
 
 ```json
@@ -213,9 +217,42 @@ site's date and time with seconds. Until the camera receives `set_osd` it shows 
   it off on the camera; uploads then say `sitesentry.osd: false`. Show that on the staff camera
   page rather than silently turning it back on.
 - The photo keeps its size and the AI boxes stay in the same coordinates: the bar is drawn over
-  the bottom rows of the picture (about 7% of the height). Nothing changes in how the portal
+  the bottom rows of the picture (from us-v4.3.1-3 at the default small size, 3.6% of the
+  height and only behind the text; large is the old 7%). Nothing changes in how the portal
   draws boxes. The portal should no longer draw its own caption on photos from these cameras.
 - Audit each queued `set_osd` (safety rule 8), created by the system.
+
+**us-v4.3.1-3: `size` and `live_view`** (Lucas, 2026-11-30: "we need to make the OSD smaller,
+and shown on the camera's web page live view").
+
+```json
+{ "id": "<new uuid>", "type": "set_osd", "enabled": true, "site_name": "Test Yard",
+  "camera_name": "Sim Camera", "size": "small", "live_view": true }
+```
+
+- `size`: `small` (the default: text about 2.75% of the photo's height, 20 px on a 1280x720
+  photo), `medium` (3.75%) or `large` (5%, the us-v4.3.1-2 size). Anything else is refused with
+  "size must be small, medium or large".
+- `live_view`: true (default) draws the same label on the camera's live video stream: its own
+  web page's live view, and RTSP and RTMP, which share that stream. It only applies while
+  `enabled` is true. Not a string: "live_view must be true or false".
+- **Unlike the other fields, leaving `size` or `live_view` out keeps the camera's current value**
+  (an installer often sets them on the camera's own page). So the portal can keep sending
+  `set_osd` with only the names, as in us-v4.3.1-2, without undoing the installer's choice.
+  Send them only when staff change them on the camera page; if the portal offers the choice,
+  read the current values from the upload's `sitesentry.osd_size` and `sitesentry.osd_live_view`.
+- An older camera (us-v4.3.1-2) ignores both fields and acks the command; check `fw_version`
+  before offering them.
+- Nothing changes for the AI boxes: the AI still never sees the label, and the picture keeps
+  its size. The label now covers less of the bottom rows (3.6% of the height at small, and only
+  behind the text).
+
+**Check-ins (us-v4.3.1-3 fix).** On us-v4.3.1-2 a camera that started on battery and was then
+set to Mains (or got a shorter `set_checkin_interval`) did not check in again until the old
+interval had run out (up to a day). Fixed: changes now apply within a second. Any change an
+installer makes on the camera's SiteSentry tab also sends a check-in within a second or two,
+and the tab has a "Check in now" button. Expect a few extra check-ins while someone works on a
+camera on site; nothing else changes for the portal.
 
 ## 10. Power source override (`set_power`, us-v4.3.1-2)
 
