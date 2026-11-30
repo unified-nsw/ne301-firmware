@@ -5,7 +5,9 @@
  * Covers: the text (names, the device name standing in, unsupported characters, length caps),
  * the time (site time from the stored offset rules across both daylight saving changes,
  * the camera's own zone, "Time not set"), the layout at every resolution the camera uploads
- * at, the drawing (only the bar is touched, the band colour, any stride), and the cost.
+ * at and every size, the drawing (only the bar is touched, the band colour, any stride), the
+ * cached strip for the live stream (exactly a full redraw, time ticking, only the time
+ * redrawn), frames never labelled twice, the AI's buffer untouched, and the cost.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -129,6 +131,7 @@ static void test_compose(void)
     IT("defaults: on, logo and time, the device name standing in for the names");
     ss_osd_defaults(&c);
     EXPECT(c.enabled && c.show_logo && c.show_time && !c.site_name[0] && !c.camera_name[0]);
+    EXPECT(c.size == SS_OSD_SIZE_SMALL && c.live_view);
     ss_osd_compose(&c, "NE301-278C51", "Mon 30 Nov 2026 10:31:45", &t);
     EXPECT(t.show_brand && strcmp(t.middle, "NE301-278C51") == 0 && strcmp(t.time, "Mon 30 Nov 2026 10:31:45") == 0);
     ss_osd_compose(NULL, "NE301", "x", &t);
@@ -159,14 +162,20 @@ static void test_compose(void)
     EXPECT(strcmp(t.middle, "Cam?ra") == 0);
 }
 
-static ss_osd_text_t text_of(const char *middle, const char *time_text, bool brand)
+static ss_osd_text_t text_sized(const char *middle, const char *time_text, bool brand, ss_osd_size_t size)
 {
     ss_osd_text_t t;
     memset(&t, 0, sizeof(t));
     t.show_brand = brand;
+    t.size = size;
     snprintf(t.middle, sizeof(t.middle), "%s", middle);
     snprintf(t.time, sizeof(t.time), "%s", time_text);
     return t;
+}
+
+static ss_osd_text_t text_of(const char *middle, const char *time_text, bool brand)
+{
+    return text_sized(middle, time_text, brand, SS_OSD_SIZE_SMALL);
 }
 
 static bool inside(int x, int w, int width)
@@ -189,42 +198,92 @@ static void test_layout(void)
 {
     ss_osd_layout_t L;
     ss_osd_text_t t = text_of("Test Yard, Sim Camera", "Mon 30 Nov 2026 10:31:45", true);
-    static const struct { int w, h, cell; } res[] = {
-        { 1280, 720, 36 },    /* every normal capture and live snapshot */
-        { 1920, 1080, 54 },   /* wake-up capture, fast capture resolution 1 */
-        { 2688, 1520, 72 },   /* wake-up capture, fast capture resolution 2 */
-        { 640, 480, 27 },
-        { 960, 540, 27 },
+    /* text height per size: small (default), medium, large (= 9002) */
+    static const struct { int w, h, cell[3], bar[3]; } res[] = {
+        { 1280, 720,  { 20, 27, 36 }, { 26, 35, 48 } },   /* every normal capture, live snapshot and the live stream */
+        { 1920, 1080, { 30, 42, 54 }, { 40, 56, 72 } },   /* wake-up capture, fast capture resolution 1 */
+        { 2688, 1520, { 42, 54, 72 }, { 56, 72, 96 } },   /* wake-up capture, fast capture resolution 2 */
+        { 640, 480,   { 20, 20, 27 }, { 26, 26, 35 } },
+        { 960, 540,   { 20, 20, 27 }, { 26, 26, 35 } },
     };
-    for (size_t i = 0; i < sizeof(res) / sizeof(res[0]); i++) {
-        IT("layout at every upload resolution: about 5% of the height, all parts in order");
+    for (size_t i = 0; i < sizeof(res) / sizeof(res[0]); i++) for (int z = 0; z < 3; z++) {
+        IT("layout at every upload resolution and size: all parts in order, inside the band");
+        t.size = (ss_osd_size_t)z;
         EXPECT(ss_osd_layout(res[i].w, res[i].h, &t, &L));
-        EXPECT(L.cell == res[i].cell);
+        EXPECT(L.cell == res[i].cell[z]);
+        EXPECT(L.bar_h == res[i].bar[z]);
         EXPECT(L.bar_y + L.bar_h == res[i].h);
-        EXPECT(L.bar_h * 100 <= res[i].h * 8);                 /* the bar is under 8% of the height */
+        if (res[i].h >= 720) EXPECT(L.bar_h * 100 <= res[i].h * (z == 0 ? 4 : z == 1 ? 6 : 8));   /* 3.6%, 5.2%, 6.7% at 720p */
         EXPECT(L.text_y >= L.bar_y && L.text_y + L.cell <= res[i].h);
         EXPECT(L.logo_y >= L.bar_y && L.logo_y + L.logo_h <= res[i].h);
         EXPECT(ordered(&L, res[i].w));
         if (res[i].w >= 1280) {
             EXPECT(L.logo_w > 0 && L.brand_w > 0 && L.time_w > 0);
             EXPECT(strcmp(L.middle, "Test Yard, Sim Camera") == 0);
+            /* the band only behind the text: three pieces, apart, at the edges, covering
+             * every part with a margin, and well under the full width */
+            int margin = L.cell / 3, covered = 0;
+            EXPECT(L.box_n == 3);
+            EXPECT(L.box[0].x == 0 && L.box[2].x + L.box[2].w == res[i].w);
+            for (int k = 0; k < L.box_n; k++) covered += L.box[k].w;
+            for (int k = 1; k < L.box_n; k++) EXPECT(L.box[k].x > L.box[k - 1].x + L.box[k - 1].w);
+            EXPECT(L.box[0].x + L.box[0].w >= L.brand_x + L.brand_w + margin && L.logo_x >= margin);
+            EXPECT(L.box[1].x <= L.middle_x - margin && L.box[1].x + L.box[1].w >= L.middle_x + L.middle_w + margin);
+            EXPECT(L.box[2].x <= L.time_x - margin);
+            EXPECT(covered * 100 < res[i].w * (z == 0 ? 55 : z == 1 ? 75 : 95));   /* small: about half the width */
         }
     }
+    t.size = SS_OSD_SIZE_SMALL;
 
-    IT("the text height grows with the photo, in whole-number steps of two drawn sizes");
+    IT("a long middle fills the gap: the pieces join only if they would touch, never overlap");
+    ss_osd_text_t lt0 = text_of("Newcastle Container Terminal North Gate, Loading Dock Camera 3 East", "Sun 05 Apr 2026 02:59:59", true);
+    EXPECT(ss_osd_layout(1280, 720, &lt0, &L));
+    for (int k = 1; k < L.box_n; k++) EXPECT(L.box[k].x > L.box[k - 1].x + L.box[k - 1].w);
+    ss_osd_text_t only = text_of("", "Mon 30 Nov 2026 10:31:45", false);
+    EXPECT(ss_osd_layout(1280, 720, &only, &L) && L.box_n == 1 && L.box[0].x + L.box[0].w == 1280);
+    ss_osd_text_t none = text_of("", "", false);
+    EXPECT(ss_osd_layout(1280, 720, &none, &L) && L.box_n == 0);
+
+    IT("size names");
+    ss_osd_size_t sz;
+    EXPECT(ss_osd_size_parse("small", &sz) && sz == SS_OSD_SIZE_SMALL);
+    EXPECT(ss_osd_size_parse("medium", &sz) && sz == SS_OSD_SIZE_MEDIUM);
+    EXPECT(ss_osd_size_parse("large", &sz) && sz == SS_OSD_SIZE_LARGE);
+    EXPECT(!ss_osd_size_parse("Large", &sz) && !ss_osd_size_parse("tiny", &sz) && !ss_osd_size_parse(NULL, &sz));
+    EXPECT(strcmp(ss_osd_size_name(SS_OSD_SIZE_MEDIUM), "medium") == 0 && strcmp(ss_osd_size_name(SS_OSD_SIZE_DEFAULT), "small") == 0);
+
+    IT("digits all have one width, so the time keeps its width as it ticks");
+    for (int base = 20; base <= 42; base++) {
+        if (base != 20 && base != 27 && base != 30 && base != 36 && base != 42) continue;
+        int w0 = ss_osd_text_width("0", base, 1);
+        for (char d = '1'; d <= '9'; d++) { char one[2] = { d, 0 }; EXPECT(ss_osd_text_width(one, base, 1) == w0); }
+        EXPECT(ss_osd_text_width("Mon 30 Nov 2026 10:31:45", base, 1) == ss_osd_text_width("Mon 30 Nov 2026 18:08:08", base, 1));
+    }
+
+    IT("large is exactly 9002's size; drawn cells are used at their own size where they fit");
     int b, s;
-    ss_osd_pick_size(720, &b, &s);
+    ss_osd_pick_size(720, SS_OSD_SIZE_LARGE, &b, &s);
     EXPECT(b == 36 && s == 1);
-    ss_osd_pick_size(1080, &b, &s);
+    ss_osd_pick_size(1080, SS_OSD_SIZE_LARGE, &b, &s);
     EXPECT(b == 27 && s == 2);
-    ss_osd_pick_size(1520, &b, &s);
+    ss_osd_pick_size(1520, SS_OSD_SIZE_LARGE, &b, &s);
     EXPECT(b == 36 && s == 2);
-    ss_osd_pick_size(2160, &b, &s);
+    ss_osd_pick_size(2160, SS_OSD_SIZE_LARGE, &b, &s);
     EXPECT(b * s == 108);
+    ss_osd_pick_size(1080, SS_OSD_SIZE_MEDIUM, &b, &s);
+    EXPECT(b == 42 && s == 1);               /* not 20 doubled */
+    ss_osd_pick_size(720, SS_OSD_SIZE_SMALL, &b, &s);
+    EXPECT(b == 20 && s == 1);
+    IT("small is noticeably smaller: 2.5 to 3% of the height at every upload resolution");
+    static const int hs[] = { 720, 1080, 1520 };
+    for (int i = 0; i < 3; i++) {
+        ss_osd_pick_size(hs[i], SS_OSD_SIZE_SMALL, &b, &s);
+        EXPECT(b * s * 1000 >= hs[i] * 25 && b * s * 1000 <= hs[i] * 30);
+    }
 
-    IT("a long middle is cut to fit with three full stops, and never runs into the time");
-    ss_osd_text_t lt = text_of("Newcastle Container Terminal North Gate, Loading Dock Camera 3 East",
-                               "Sun 05 Apr 2026 02:59:59", true);
+    IT("a long middle is cut to fit with three full stops, and never runs into the time (large)");
+    ss_osd_text_t lt = text_sized("Newcastle Container Terminal North Gate, Loading Dock Camera 3 East",
+                               "Sun 05 Apr 2026 02:59:59", true, SS_OSD_SIZE_LARGE);
     EXPECT(ss_osd_layout(1280, 720, &lt, &L));
     size_t n = strlen(L.middle);
     EXPECT(n > 10 && strcmp(L.middle + n - 3, "...") == 0);
@@ -235,7 +294,7 @@ static void test_layout(void)
     EXPECT(ss_osd_layout(2688, 1520, &lt, &L) && ordered(&L, 2688));
 
     IT("a middle cut right after a comma drops the comma");
-    ss_osd_text_t ct = text_of("Gate, Gate, Gate, Gate, Gate, Gate, Gate, Gate, Gate, Gate", "Mon 30 Nov 2026 10:31:45", true);
+    ss_osd_text_t ct = text_sized("Gate, Gate, Gate, Gate, Gate, Gate, Gate, Gate, Gate, Gate", "Mon 30 Nov 2026 10:31:45", true, SS_OSD_SIZE_LARGE);
     EXPECT(ss_osd_layout(1280, 720, &ct, &L));
     n = strlen(L.middle);
     EXPECT(n > 3 && strcmp(L.middle + n - 3, "...") == 0 && L.middle[n - 4] != ',' && L.middle[n - 4] != ' ');
@@ -256,12 +315,15 @@ static void test_layout(void)
     ss_osd_text_t ns = text_of("NE301-278C51", "Time not set", true);
     EXPECT(ss_osd_layout(1280, 720, &ns, &L) && L.time_w > 0 && strcmp(L.middle, "NE301-278C51") == 0);
 
-    IT("narrow photos drop the middle, then the brand, and keep the time");
-    EXPECT(ss_osd_layout(640, 480, &t, &L) && ordered(&L, 640) && L.time_w > 0);
-    EXPECT(ss_osd_layout(480, 360, &t, &L) && ordered(&L, 480) && L.time_w > 0 && L.brand_w == 0 && L.logo_w == 0);
-    EXPECT(ss_osd_layout(320, 240, &t, &L) && ordered(&L, 320) && L.time_w == 0);   /* too wide even alone */
+    IT("narrow photos drop the middle, then the brand, and keep the time (large text)");
+    t.size = SS_OSD_SIZE_LARGE;
+    EXPECT(ss_osd_layout(900, 720, &t, &L) && ordered(&L, 900) && L.time_w > 0 && L.brand_w > 0);
+    EXPECT(ss_osd_layout(640, 720, &t, &L) && ordered(&L, 640) && L.time_w > 0 && L.brand_w == 0 && L.logo_w == 0);
+    EXPECT(ss_osd_layout(480, 720, &t, &L) && ordered(&L, 480) && L.time_w == 0);   /* too wide even alone */
     EXPECT(ss_osd_layout(200, 240, &t, &L) && ordered(&L, 200));
+    for (int k = 0; k < L.box_n; k++) EXPECT(L.box[k].x >= 0 && L.box[k].x + L.box[k].w <= 200);
 
+    t.size = SS_OSD_SIZE_SMALL;
     IT("too small for anything: nothing is drawn");
     EXPECT(!ss_osd_layout(63, 480, &t, &L));
     EXPECT(!ss_osd_layout(640, 47, &t, &L));
@@ -298,14 +360,15 @@ static void test_draw(void)
     IT("the band is a quarter of the picture plus three quarters of navy");
     uint16_t white = 0xFFFF, black = 0x0000;
     uint16_t *one = calloc((size_t)w * h, 2);
-    ss_osd_text_t blank = text_of("", "", false);
+    ss_osd_text_t blank = text_of("", "1", false);   /* one piece of band, at the right edge */
     for (int i = 0; i < w * h; i++) one[i] = white;
     ss_osd_draw_rgb565(one, w, h, w, &blank, &L);
-    EXPECT(one[(size_t)(h - 1) * w] == (uint16_t)((7u << 11 | 15u << 5 | 7u) + 0x08A5));
+    EXPECT(one[(size_t)h * w - 1] == (uint16_t)((7u << 11 | 15u << 5 | 7u) + 0x08A5));
+    EXPECT(one[(size_t)(h - 1) * w] == white);        /* outside the band: the picture as it was */
     for (int i = 0; i < w * h; i++) one[i] = black;
     ss_osd_draw_rgb565(one, w, h, w, &blank, &L);
-    EXPECT(one[(size_t)(h - 1) * w] == 0x08A5);
-    EXPECT(one[(size_t)(L.bar_y - 1) * w] == 0);
+    EXPECT(one[(size_t)h * w - 1] == 0x08A5);
+    EXPECT(one[(size_t)(L.bar_y - 1) * w + w - 1] == 0);
 
     IT("text is white and the logo is red, both inside the bar");
     for (int i = 0; i < w * h; i++) one[i] = black;
@@ -337,6 +400,189 @@ static void test_draw(void)
     free(one);
 }
 
+/* a frame that looks like a photo: smooth gradients plus noise, different for each seed */
+static void photo_like(uint16_t *fb, int w, int h, int stride, unsigned seed)
+{
+    uint32_t r = seed * 2654435761u + 1;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < stride; x++) {
+            r = r * 1664525u + 1013904223u;
+            int R = ((x * 31) / (w ? w : 1) + (int)(r >> 29)) & 31;
+            int G = ((y * 63) / (h ? h : 1) + (int)(r >> 26 & 7)) & 63;
+            int B = ((x + y + (int)seed * 7) >> 4) & 31;
+            fb[(size_t)y * stride + x] = (uint16_t)(R << 11 | G << 5 | B);
+        }
+}
+
+static void test_strip(void)
+{
+    static const int res[][2] = { { 1280, 720 }, { 1920, 1080 }, { 2688, 1520 }, { 640, 480 } };
+    static const char *mids[] = { "Test Yard, Sim Camera", "NE301-278C51",
+                                  "Newcastle Container Terminal North Gate, Loading Dock Camera 3 East", "" };
+    for (int ri = 0; ri < 4; ri++) for (int z = 0; z < 3; z++) for (int mi = 0; mi < 4; mi++) for (int brand = 0; brand < 2; brand++) {
+        int w = res[ri][0], h = res[ri][1];
+        IT("the cached strip on a frame is exactly a full redraw (every size, resolution, text)");
+        ss_osd_text_t t = text_sized(mids[mi], mi == 3 ? "Time not set" : "Mon 30 Nov 2026 10:31:45", brand, (ss_osd_size_t)z);
+        size_t need = ss_osd_strip_bytes(w, h, (ss_osd_size_t)z);
+        uint8_t *map = malloc(need);
+        ss_osd_strip_t st;
+        ss_osd_strip_init(&st, map, need);
+        EXPECT(ss_osd_strip_prepare(&st, w, h, &t));
+        uint16_t *a = malloc((size_t)w * h * 2), *b = malloc((size_t)w * h * 2);
+        for (unsigned seed = 1; seed <= 2; seed++) {     /* two different frames, one strip */
+            photo_like(a, w, h, w, seed + (unsigned)ri * 10);
+            memcpy(b, a, (size_t)w * h * 2);
+            ss_osd_draw_rgb565(a, w, h, w, &t, NULL);
+            ss_osd_strip_apply(&st, b, w);
+            EXPECT(memcmp(a, b, (size_t)w * h * 2) == 0);
+        }
+        EXPECT(st.full_builds == 1 && st.time_builds == 0);
+        free(a); free(b); free(map);
+    }
+
+    IT("time ticking: once a second only the time is redrawn, and the frame still matches a full redraw");
+    int w = 1280, h = 720;
+    size_t need = ss_osd_strip_bytes(w, h, SS_OSD_SIZE_SMALL);
+    EXPECT(need == (size_t)26 * 1280);
+    uint8_t *map = malloc(need);
+    ss_osd_strip_t st;
+    ss_osd_strip_init(&st, map, need);
+    uint16_t *a = malloc((size_t)w * h * 2), *b = malloc((size_t)w * h * 2);
+    int64_t t0 = 1795995105;   /* Mon 30 Nov 2026 10:31:45 in Sydney */
+    bool all_match = true;
+    for (int sec = 0; sec < 130; sec++) {               /* over two minute changes */
+        char when[SS_OSD_TIME_BYTES];
+        ss_osd_format_time(t0 + sec, &TZ_SYDNEY, 0, when, sizeof(when));
+        ss_osd_text_t t = text_of("Test Yard, Sim Camera", when, true);
+        for (int f = 0; f < 3; f++) {                    /* a few frames within the second */
+            EXPECT(ss_osd_strip_prepare(&st, w, h, &t));
+            photo_like(a, w, h, w, (unsigned)(sec * 3 + f));
+            memcpy(b, a, (size_t)w * h * 2);
+            ss_osd_draw_rgb565(a, w, h, w, &t, NULL);
+            ss_osd_strip_apply(&st, b, w);
+            if (memcmp(a, b, (size_t)w * h * 2) != 0) all_match = false;
+        }
+    }
+    EXPECT(all_match);
+    EXPECT(st.full_builds == 1);
+    EXPECT(st.time_builds == 129);
+    EXPECT(strcmp(st.time, "Mon 30 Nov 2026 10:33:54") == 0);
+
+    IT("a settings change (size, names, logo) rebuilds the whole strip");
+    ss_osd_text_t t2 = text_of("Other Site, Gate", "Mon 30 Nov 2026 10:33:54", true);
+    EXPECT(ss_osd_strip_prepare(&st, w, h, &t2) && st.full_builds == 2);
+    t2.show_brand = false;
+    EXPECT(ss_osd_strip_prepare(&st, w, h, &t2) && st.full_builds == 3);
+    t2.size = SS_OSD_SIZE_LARGE;
+    EXPECT(!ss_osd_strip_prepare(&st, w, h, &t2) && !st.valid);   /* the map is too small for large */
+    uint8_t *big = malloc(ss_osd_strip_bytes(w, h, SS_OSD_SIZE_LARGE));
+    ss_osd_strip_init(&st, big, ss_osd_strip_bytes(w, h, SS_OSD_SIZE_LARGE));
+    EXPECT(ss_osd_strip_prepare(&st, w, h, &t2) && st.valid && st.L.cell == 36);
+    photo_like(a, w, h, w, 99);
+    memcpy(b, a, (size_t)w * h * 2);
+    ss_osd_draw_rgb565(a, w, h, w, &t2, NULL);
+    ss_osd_strip_apply(&st, b, w);
+    EXPECT(memcmp(a, b, (size_t)w * h * 2) == 0);
+
+    IT("the strip only touches the band's pieces of the bottom rows");
+    photo_like(a, w, h, w, 5);
+    memcpy(b, a, (size_t)w * h * 2);
+    ss_osd_strip_apply(&st, b, w);
+    bool ok = memcmp(a, b, (size_t)st.L.bar_y * w * 2) == 0;
+    for (int y = st.L.bar_y; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            bool in = false;
+            for (int k = 0; k < st.L.box_n; k++) if (x >= st.L.box[k].x && x < st.L.box[k].x + st.L.box[k].w) in = true;
+            if (!in && a[(size_t)y * w + x] != b[(size_t)y * w + x]) ok = false;
+        }
+    EXPECT(ok);
+
+    IT("an invalid strip, a NULL frame or a narrow stride draws nothing");
+    ss_osd_strip_t empty;
+    ss_osd_strip_init(&empty, NULL, 0);
+    EXPECT(!ss_osd_strip_prepare(&empty, w, h, &t2));
+    memcpy(b, a, (size_t)w * h * 2);
+    ss_osd_strip_apply(&empty, b, w);
+    ss_osd_strip_apply(&st, NULL, w);
+    ss_osd_strip_apply(&st, b, w - 1);
+    EXPECT(memcmp(a, b, (size_t)w * h * 2) == 0);
+    EXPECT(ss_osd_strip_bytes(40, 40, SS_OSD_SIZE_SMALL) == 0);
+    free(a); free(b); free(map); free(big);
+}
+
+static void test_marks(void)
+{
+    ss_osd_marks_t m;
+    memset(&m, 0, sizeof(m));
+    int fb1 = 0, fb2 = 0, slot, slot2;
+    IT("no double drawing: the stream labels a frame first, then a photo of that frame does not");
+    EXPECT(ss_osd_mark_claim(&m, &fb1, 100, &slot) == SS_OSD_MARK_YOURS);
+    EXPECT(ss_osd_mark_claim(&m, &fb1, 100, &slot2) == SS_OSD_MARK_DRAWING && slot2 == slot);   /* still drawing: wait */
+    ss_osd_mark_done(&m, slot);
+    EXPECT(ss_osd_mark_claim(&m, &fb1, 100, &slot2) == SS_OSD_MARK_DONE);
+    IT("a photo labels first, then the stream does not");
+    EXPECT(ss_osd_mark_claim(&m, &fb2, 101, &slot) == SS_OSD_MARK_YOURS);
+    ss_osd_mark_done(&m, slot);
+    EXPECT(ss_osd_mark_claim(&m, &fb2, 101, &slot) == SS_OSD_MARK_DONE);
+    IT("the same buffer refilled with a new frame is labelled again");
+    EXPECT(ss_osd_mark_claim(&m, &fb1, 103, &slot) == SS_OSD_MARK_YOURS);
+    ss_osd_mark_done(&m, slot);
+    EXPECT(ss_osd_mark_claim(&m, &fb1, 100, &slot) == SS_OSD_MARK_YOURS);   /* the old entry was dropped */
+    ss_osd_mark_done(&m, slot);
+    IT("a stream of frames through three buffers: each frame labelled exactly once by two users");
+    int bufs[3] = { 0, 0, 0 };
+    int drawn = 0, skipped = 0;
+    for (uint32_t id = 200; id < 260; id++) {
+        int *fb = &bufs[id % 3];
+        for (int user = 0; user < 2; user++) {
+            int st = ss_osd_mark_claim(&m, fb, id, &slot);
+            if (st == SS_OSD_MARK_YOURS) { drawn++; ss_osd_mark_done(&m, slot); } else skipped++;
+        }
+    }
+    EXPECT(drawn == 60 && skipped == 60);
+    IT("drawing twice really would show (so the check matters): the band darkens");
+    int w = 640, h = 480;
+    uint16_t *a = malloc((size_t)w * h * 2), *b = malloc((size_t)w * h * 2);
+    photo_like(a, w, h, w, 3);
+    memcpy(b, a, (size_t)w * h * 2);
+    ss_osd_text_t t = text_of("Test Yard", "Mon 30 Nov 2026 10:31:45", true);
+    ss_osd_draw_rgb565(a, w, h, w, &t, NULL);
+    ss_osd_draw_rgb565(b, w, h, w, &t, NULL);
+    ss_osd_draw_rgb565(b, w, h, w, &t, NULL);
+    EXPECT(memcmp(a, b, (size_t)w * h * 2) != 0);
+    free(a); free(b);
+}
+
+static void test_ai_pipe(void)
+{
+    IT("the AI's buffer (pipe 2, its own memory) is never touched, whatever is drawn on pipe 1");
+    /* pipe 1 (1280x720 RGB565) and pipe 2 (256x256 RGB888) side by side in one block, as
+     * the camera's buffer pool may place them */
+    int w = 1280, h = 720;
+    size_t p1 = (size_t)w * h * 2, p2 = 256u * 256u * 3u;
+    uint8_t *mem = malloc(p1 + p2 + 64);
+    uint16_t *pipe1 = (uint16_t *)(void *)mem;
+    uint8_t *pipe2 = mem + p1;
+    for (size_t i = 0; i < p2; i++) pipe2[i] = (uint8_t)(i * 7 + 3);
+    uint8_t *ref = malloc(p2);
+    memcpy(ref, pipe2, p2);
+    for (int z = 0; z < 3; z++) {
+        ss_osd_text_t t = text_sized("Test Yard, Sim Camera", "Mon 30 Nov 2026 10:31:45", true, (ss_osd_size_t)z);
+        photo_like(pipe1, w, h, w, 7);
+        ss_osd_draw_rgb565(pipe1, w, h, w, &t, NULL);
+        size_t need = ss_osd_strip_bytes(w, h, (ss_osd_size_t)z);
+        uint8_t *map = malloc(need);
+        ss_osd_strip_t st;
+        ss_osd_strip_init(&st, map, need);
+        ss_osd_strip_prepare(&st, w, h, &t);
+        ss_osd_strip_apply(&st, pipe1, w);
+        free(map);
+    }
+    EXPECT(memcmp(pipe2, ref, p2) == 0);
+    free(mem);
+    free(ref);
+}
+
 static double now_ms(void)
 {
     struct timespec ts;
@@ -363,6 +609,55 @@ static void test_cost(void)
         printf("    %4dx%-4d  bar %3d rows (%5.1f%% of the frame)  %.3f ms\n", w, h, L.bar_h,
                100.0 * L.bar_h / h, best);
         free(fb);
+    }
+    printf("  photo label, full redraw, per size (one frame, best of 20):\n");
+    for (int i = 0; i < 3; i++) for (int z = 0; z < 3; z++) {
+        int w = res[i][0], h = res[i][1];
+        ss_osd_text_t tz = t;
+        tz.size = (ss_osd_size_t)z;
+        uint16_t *fb = frame(w, h, w);
+        double best = 1e9;
+        ss_osd_layout_t L;
+        for (int k = 0; k < 20; k++) {
+            double t0 = now_ms();
+            ss_osd_draw_rgb565(fb, w, h, w, &tz, &L);
+            double d = now_ms() - t0;
+            if (d < best) best = d;
+        }
+        printf("    %4dx%-4d  %-6s  text %2d px, bar %2d rows  %.3f ms\n", w, h, ss_osd_size_name(tz.size), L.cell, L.bar_h, best);
+        free(fb);
+    }
+    printf("  live stream 1280x720 at 30 frames a second, cached strip (mean of 3000 frames):\n");
+    for (int z = 0; z < 3; z++) {
+        int w = 1280, h = 720;
+        ss_osd_text_t tz = t;
+        tz.size = (ss_osd_size_t)z;
+        size_t need = ss_osd_strip_bytes(w, h, tz.size);
+        uint8_t *map = malloc(need);
+        ss_osd_strip_t st;
+        ss_osd_strip_init(&st, map, need);
+        uint16_t *fb = frame(w, h, w);
+        double tick = 0, apply = 0, full = 0;
+        for (int f = 0; f < 3000; f++) {
+            if (f % 30 == 0) {                       /* the time text changes once a second */
+                snprintf(tz.time, sizeof(tz.time), "Mon 30 Nov 2026 10:%02d:%02d", 31 + f / 1800, (f / 30) % 60);
+                double t0 = now_ms();
+                ss_osd_strip_prepare(&st, w, h, &tz);
+                tick += now_ms() - t0;
+            }
+            double t0 = now_ms();
+            ss_osd_strip_apply(&st, fb, w);
+            apply += now_ms() - t0;
+        }
+        for (int f = 0; f < 300; f++) {
+            double t0 = now_ms();
+            ss_osd_draw_rgb565(fb, w, h, w, &tz, NULL);
+            full += now_ms() - t0;
+        }
+        printf("    %-6s  strip %5.1f KB  %.4f ms a frame (full redraw %.4f ms), time redraw %.4f ms once a second\n",
+               ss_osd_size_name(tz.size), need / 1024.0, apply / 3000, full / 300, tick / 100);
+        free(fb);
+        free(map);
     }
 }
 
@@ -412,6 +707,47 @@ static void test_set_osd(void)
     snprintf(cmd, sizeof(cmd), "{\"id\":\"o-12\",\"type\":\"set_osd\",\"site_name\":\"%s\"}", big);
     EXPECT(parse_osd(cmd, &c) == 1 && !c.valid);
     EXPECT(strcmp(c.reason, "site_name must be at most 200 bytes") == 0);
+
+    IT("set_osd size and live_view (9003)");
+    EXPECT(parse_osd("{\"id\":\"o-20\",\"type\":\"set_osd\",\"size\":\"large\",\"live_view\":false}", &c) == 1);
+    EXPECT(c.valid && c.u.osd.size == SS_OSD_SIZE_LARGE && !c.u.osd.live_view);
+    EXPECT(parse_osd("{\"id\":\"o-21\",\"type\":\"set_osd\",\"size\":\"medium\"}", &c) == 1 && c.valid && c.u.osd.size == SS_OSD_SIZE_MEDIUM);
+    EXPECT(parse_osd("{\"id\":\"o-22\",\"type\":\"set_osd\",\"size\":\"huge\"}", &c) == 1 && !c.valid);
+    EXPECT(strcmp(c.reason, "size must be small, medium or large") == 0);
+    EXPECT(parse_osd("{\"id\":\"o-23\",\"type\":\"set_osd\",\"size\":2}", &c) == 1 && !c.valid);
+    EXPECT(parse_osd("{\"id\":\"o-24\",\"type\":\"set_osd\",\"live_view\":\"no\"}", &c) == 1 && !c.valid);
+    EXPECT(strcmp(c.reason, "live_view must be true or false") == 0);
+
+    IT("size and live_view left out keep the camera's values; the other fields take their defaults");
+    ss_osd_cfg_t prev;
+    ss_osd_defaults(&prev);
+    prev.size = SS_OSD_SIZE_LARGE;
+    prev.live_view = false;
+    prev.show_logo = false;
+    cJSON *raw = cJSON_Parse("{\"site_name\":\"Yard\"}");
+    ss_osd_cfg_t got;
+    char why0[SS_REASON_LEN];
+    EXPECT(ss_parse_osd(raw, &got, why0, sizeof(why0)));
+    ss_osd_keep_unsent(raw, &prev, &got);
+    EXPECT(got.size == SS_OSD_SIZE_LARGE && !got.live_view && got.show_logo && strcmp(got.site_name, "Yard") == 0);
+    cJSON_Delete(raw);
+    raw = cJSON_Parse("{\"size\":\"small\",\"live_view\":true}");
+    EXPECT(ss_parse_osd(raw, &got, why0, sizeof(why0)));
+    ss_osd_keep_unsent(raw, &prev, &got);
+    EXPECT(got.size == SS_OSD_SIZE_SMALL && got.live_view);
+    cJSON_Delete(raw);
+    raw = cJSON_Parse("{\"size\":null,\"live_view\":null}");
+    EXPECT(ss_parse_osd(raw, &got, why0, sizeof(why0)));
+    ss_osd_keep_unsent(raw, &prev, &got);
+    EXPECT(got.size == SS_OSD_SIZE_LARGE && !got.live_view);
+    cJSON_Delete(raw);
+    ss_osd_keep_unsent(NULL, &prev, &got);
+    EXPECT(got.size == SS_OSD_SIZE_LARGE);
+
+    IT("a 9002 saved copy (no size or live_view) reads back as small, on the live view");
+    raw = cJSON_Parse("{\"enabled\":true,\"site_name\":\"Test Yard\"}");
+    EXPECT(ss_parse_osd(raw, &got, why0, sizeof(why0)) && got.size == SS_OSD_SIZE_SMALL && got.live_view);
+    cJSON_Delete(raw);
 
     IT("the saved copy reads back the same (it is re-read at start-up)");
     cJSON *o = cJSON_Parse("{\"enabled\":true,\"site_name\":\"Test Yard\",\"camera_name\":\"Sim Camera\",\"show_logo\":false}");
@@ -492,6 +828,9 @@ int main(void)
     test_compose();
     test_layout();
     test_draw();
+    test_strip();
+    test_marks();
+    test_ai_pipe();
     test_set_osd();
     test_power();
     test_cost();

@@ -8,8 +8,10 @@ Font: Inter Bold (SIL Open Font License 1.1, see OSD-FONT-LICENCE.txt), a clean,
 sans. Characters 32 to 126 only, each 2 bits per pixel (4 levels of coverage, so the edges are
 smooth), proportional widths. The size is chosen so letters, digits and common punctuation fit
 the cell; the tops and tails of '$' and '|' may lose a pixel.
-Two cell heights are made, 27 and 36 pixels; the firmware scales them by 1, 2 or 3 to match
-the photo's height (27, 36, 54, 72, 81, 108).
+Five cell heights are made, 20, 27, 30, 36 and 42 pixels; the firmware scales them by 1, 2 or
+3 to match the photo's height and the label size chosen (small, medium, large). Digits are
+drawn at one width (tabular, each centred in the widest digit's advance), so the time on the
+live view keeps the same width as it ticks.
 
 Logo: the Unified Security red U (Web/public/brand/unified-u.png, the same file as the portal's
 public/brand/unified-u.png), 4 bits of coverage per pixel, drawn in the brand red, at the same
@@ -24,7 +26,7 @@ import string
 import sys
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-CELLS = [27, 36]
+CELLS = [20, 27, 30, 36, 42]
 FIRST, LAST = 32, 126
 LOGO_FILL = 0.86        # logo height as a share of the cell height
 
@@ -58,13 +60,23 @@ def font_bitmaps(path, cell):
     size, f, top, bottom = fit_font(path, cell)
     baseline = -top + (cell - (bottom - top)) // 2      # ink centred in the cell
     widths, offsets, data = [], [], bytearray()
-    for c in range(FIRST, LAST + 1):
-        adv = int(round(f.getlength(chr(c))))
-        box = f.getbbox(chr(c), anchor="ls")
+
+    def natural(ch):
+        adv = int(round(f.getlength(ch)))
+        box = f.getbbox(ch, anchor="ls")
         w = max(adv, box[2]) if box[2] > box[0] else adv
-        w = max(w, 1)
+        return max(w, 1)
+
+    digit_w = max(natural(d) for d in string.digits)
+    for c in range(FIRST, LAST + 1):
+        ch = chr(c)
+        w = natural(ch)
+        x0 = 0
+        if ch in string.digits:            # tabular: every digit as wide as the widest
+            x0 = (digit_w - w) // 2
+            w = digit_w
         img = Image.new("L", (w, cell), 0)
-        ImageDraw.Draw(img).text((0, baseline), chr(c), font=f, fill=255, anchor="ls")
+        ImageDraw.Draw(img).text((x0, baseline), ch, font=f, fill=255, anchor="ls")
         offsets.append(len(data))
         widths.append(w)
         stride = (w + 3) // 4

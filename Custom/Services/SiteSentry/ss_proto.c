@@ -564,7 +564,22 @@ bool ss_parse_osd(const cJSON *obj, ss_osd_cfg_t *out, char *reason, size_t rlen
     if (!opt_bool(obj, "show_time", &out->show_time)) return fail_with(reason, rlen, "show_time must be true or false");
     if (!opt_name(obj, "site_name", out->site_name, sizeof(out->site_name), reason, rlen)) return false;
     if (!opt_name(obj, "camera_name", out->camera_name, sizeof(out->camera_name), reason, rlen)) return false;
+    /* 9003 */
+    const cJSON *sz = cJSON_GetObjectItemCaseSensitive(obj, "size");
+    if (sz && !cJSON_IsNull(sz) && (!cJSON_IsString(sz) || !ss_osd_size_parse(sz->valuestring, &out->size))) {
+        return fail_with(reason, rlen, "size must be small, medium or large");
+    }
+    if (!opt_bool(obj, "live_view", &out->live_view)) return fail_with(reason, rlen, "live_view must be true or false");
     return true;
+}
+
+void ss_osd_keep_unsent(const cJSON *obj, const ss_osd_cfg_t *prev, ss_osd_cfg_t *cfg)
+{
+    if (!cfg || !prev) return;
+    const cJSON *sz = cJSON_IsObject(obj) ? cJSON_GetObjectItemCaseSensitive(obj, "size") : NULL;
+    const cJSON *lv = cJSON_IsObject(obj) ? cJSON_GetObjectItemCaseSensitive(obj, "live_view") : NULL;
+    if (!sz || cJSON_IsNull(sz)) cfg->size = prev->size;
+    if (!lv || cJSON_IsNull(lv)) cfg->live_view = prev->live_view;
 }
 
 bool ss_parse_power(const cJSON *obj, ss_power_override_t *out, char *reason, size_t rlen)

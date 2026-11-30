@@ -122,9 +122,17 @@ typedef struct {
 /**
  * Reads a set_osd payload (also used to reload the saved copy): enabled, show_logo and
  * show_time (true or false, default true), site_name and camera_name (text, default empty;
- * made drawable and cut to SS_OSD_NAME_MAX characters).
+ * made drawable and cut to SS_OSD_NAME_MAX characters), size and live_view (9003).
  */
 bool ss_parse_osd(const cJSON *obj, ss_osd_cfg_t *out, char *reason, size_t reason_len);
+
+/**
+ * 9003: "size" ("small", "medium", "large") and "live_view" (true or false) are also read by
+ * ss_parse_osd (defaults small and true), but unlike the other fields a set_osd that leaves
+ * them out keeps what the camera had (they are often set on the camera's own web page). This
+ * copies them from prev into cfg when obj does not carry them.
+ */
+void ss_osd_keep_unsent(const cJSON *obj, const ss_osd_cfg_t *prev, ss_osd_cfg_t *cfg);
 
 /** Reads a set_power payload: "power": "auto", "mains" or "battery" (required). */
 bool ss_parse_power(const cJSON *obj, ss_power_override_t *out, char *reason, size_t reason_len);
