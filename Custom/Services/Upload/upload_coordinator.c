@@ -2311,6 +2311,25 @@ static aicam_result_t load_ai_result_from_disk(FS_Type_t fs, const char *id,
     return AICAM_OK;
 }
 
+/* SiteSentry fork: free what load_ai_result_from_disk allocated. The webhook service turns the
+ * AI result into JSON when the push is queued, so it can be freed straight after. Stock never
+ * freed it, losing a little memory on every retried webhook upload. */
+static void free_ai_result_from_disk(mqtt_ai_result_t *ai)
+{
+    if (!ai) return;
+    /* od and mpe share a union in pp_result_t: free by type, never both */
+    if (ai->ai_result.type == PP_TYPE_OD && ai->ai_result.od.detects) {
+        for (int i = 0; i < ai->ai_result.od.nb_detect; i++) {
+            if (ai->ai_result.od.detects[i].class_name) buffer_free(ai->ai_result.od.detects[i].class_name);
+        }
+        buffer_free(ai->ai_result.od.detects);
+        ai->ai_result.od.detects = NULL;
+    } else if (ai->ai_result.type == PP_TYPE_MPE && ai->ai_result.mpe.detects) {
+        buffer_free(ai->ai_result.mpe.detects);
+        ai->ai_result.mpe.detects = NULL;
+    }
+}
+
 /* Webhook serial path: load + push + wait_pending + move/retry. */
 static aicam_result_t upload_one_record_webhook(FS_Type_t fs, const char *id)
 {
@@ -2336,16 +2355,13 @@ static aicam_result_t upload_one_record_webhook(FS_Type_t fs, const char *id)
         uint8_t *copy = (uint8_t *)buffer_calloc(1, jpeg_size);
         if (copy) {
             memcpy(copy, jpeg, jpeg_size);
-            aicam_result_t pr = webhook_service_push_capture(copy, jpeg_size, &m, ai_ptr);
-            if (pr == AICAM_OK) {
-                result = (webhook_service_wait_pending(30000) == AICAM_OK) ? AICAM_OK : AICAM_ERROR;
-            } else {
-                buffer_free(copy);
-                result = AICAM_ERROR;
-            }
+            /* SiteSentry fork: this push's own result, not "the queue is empty" */
+            aicam_result_t pr = webhook_service_push_capture_wait(copy, jpeg_size, &m, ai_ptr, 30000);
+            result = (pr == AICAM_OK) ? AICAM_OK : AICAM_ERROR;
         } else {
             result = AICAM_ERROR_NO_MEMORY;
         }
+        if (ai_ptr == &ai_from_disk) free_ai_result_from_disk(&ai_from_disk);
     } else {
         result = AICAM_ERROR_UNAVAILABLE;
     }
@@ -2482,22 +2498,25 @@ static aicam_result_t upload_one_record(FS_Type_t fs, const char *id,
     } else {
         /* Webhook path - keep MVP simple: call existing async push and wait. */
         if (webhook_service_is_enabled()) {
+            /* SiteSentry fork: send the AI result as the MQTT path does (stock passed NULL,
+             * so every INSTANT webhook upload arrived with "ai_result": null). */
+            mqtt_ai_result_t ai_from_disk;
+            const mqtt_ai_result_t *ai_ptr = ai_result_in;
+            if (!ai_ptr && load_ai_result_from_disk(fs, id, &ai_from_disk) == AICAM_OK) {
+                ai_ptr = &ai_from_disk;
+            }
             /* webhook task takes ownership of the buffer, allocate a fresh copy */
             uint8_t *copy = (uint8_t *)buffer_calloc(1, m.size);
             if (copy) {
                 memcpy(copy, jpeg, m.size);
-                aicam_result_t pr = webhook_service_push_capture(copy, m.size, &m, NULL);
-                if (pr == AICAM_OK) {
-                    /* Wait up to 30s for the push to complete */
-                    aicam_result_t wr = webhook_service_wait_pending(30000);
-                    result = (wr == AICAM_OK) ? AICAM_OK : AICAM_ERROR;
-                } else {
-                    buffer_free(copy);
-                    result = AICAM_ERROR;
-                }
+                /* SiteSentry fork: wait for THIS push's own result. Stock waited for the queue
+                 * to empty and counted a failed POST as sent, so it was never retried. */
+                aicam_result_t pr = webhook_service_push_capture_wait(copy, m.size, &m, ai_ptr, 30000);
+                result = (pr == AICAM_OK) ? AICAM_OK : AICAM_ERROR;
             } else {
                 result = AICAM_ERROR_NO_MEMORY;
             }
+            if (ai_ptr == &ai_from_disk) free_ai_result_from_disk(&ai_from_disk);
         } else {
             result = AICAM_ERROR_UNAVAILABLE;
         }
@@ -3295,12 +3314,8 @@ static aicam_result_t direct_publish_capture(const uint8_t *jpeg_buffer,
             uint8_t *copy = (uint8_t *)buffer_calloc(1, jpeg_size);
             if (copy) {
                 memcpy(copy, jpeg_buffer, jpeg_size);
-                aicam_result_t pr = webhook_service_push_capture(copy, jpeg_size, meta_in, ai_result);
-                if (pr == AICAM_OK) {
-                    r = webhook_service_wait_pending(30000);
-                } else {
-                    buffer_free(copy);
-                }
+                /* SiteSentry fork: this push's own result, not "the queue is empty" */
+                r = webhook_service_push_capture_wait(copy, jpeg_size, meta_in, ai_result, 30000);
             }
         }
     }

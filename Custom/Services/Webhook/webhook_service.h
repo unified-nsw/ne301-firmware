@@ -41,6 +41,20 @@ aicam_result_t webhook_service_push_capture(
     const mqtt_ai_result_t *ai_result);
 
 /**
+ * @brief SiteSentry fork: push a capture and wait for the result of THIS push.
+ *        Unlike push_capture + wait_pending (which only waits for the queue to empty and
+ *        reports success even when the POST failed), this returns AICAM_OK only when the
+ *        server answered 2xx, so a failed upload stays queued on the camera and is retried.
+ *        Ownership of jpeg_data always passes to the service, whatever the result.
+ * @return AICAM_OK on a 2xx reply; an error (AICAM_ERROR_TIMEOUT if not finished in time) otherwise
+ */
+aicam_result_t webhook_service_push_capture_wait(
+    uint8_t *jpeg_data, uint32_t jpeg_size,
+    const mqtt_image_metadata_t *metadata,
+    const mqtt_ai_result_t *ai_result,
+    uint32_t timeout_ms);
+
+/**
  * @brief Send a test push with a minimal payload
  */
 aicam_result_t webhook_service_test_push(void);

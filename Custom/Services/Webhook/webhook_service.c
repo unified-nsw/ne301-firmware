@@ -158,11 +158,24 @@ static aicam_result_t webhook_build_tls_config(network_tls_config_t *tls_config,
 
 /* ==================== Types ==================== */
 
+/* SiteSentry fork: a caller that waits for its own push (webhook_service_push_capture_wait)
+ * shares this block with the push task. Both hold a reference; the last one to let go frees it,
+ * so a caller that gives up on a timeout never leaves the task writing to freed memory. */
+typedef struct {
+    volatile int state;     /* WEBHOOK_WAIT_PENDING, _OK or _FAILED */
+    uint8_t refs;           /* guarded by g_webhook.mutex */
+} webhook_waiter_t;
+
+#define WEBHOOK_WAIT_PENDING 0
+#define WEBHOOK_WAIT_OK      1
+#define WEBHOOK_WAIT_FAILED  2
+
 typedef struct {
     uint8_t *jpeg_data;
     uint32_t jpeg_size;
     mqtt_image_metadata_t metadata;
     char *ai_result_json;   /* pre-serialized JSON string (heap), NULL if no AI result */
+    webhook_waiter_t *waiter; /* SiteSentry fork: NULL for fire-and-forget pushes */
 } webhook_push_msg_t;
 
 /* ==================== State ==================== */
@@ -312,10 +325,75 @@ aicam_bool_t webhook_service_is_enabled(void)
 
 /* ==================== Public API ==================== */
 
+static aicam_result_t webhook_enqueue(
+    const uint8_t *jpeg_data, uint32_t jpeg_size,
+    const mqtt_image_metadata_t *metadata,
+    const mqtt_ai_result_t *ai_result,
+    webhook_waiter_t *waiter);
+
 aicam_result_t webhook_service_push_capture(
     const uint8_t *jpeg_data, uint32_t jpeg_size,
     const mqtt_image_metadata_t *metadata,
     const mqtt_ai_result_t *ai_result)
+{
+    return webhook_enqueue(jpeg_data, jpeg_size, metadata, ai_result, NULL);
+}
+
+/* SiteSentry fork: drop one reference to a waiter block, freeing it with the last one. */
+static void webhook_waiter_release(webhook_waiter_t *w)
+{
+    if (!w) return;
+    uint8_t left;
+    osMutexAcquire(g_webhook.mutex, osWaitForever);
+    left = (w->refs > 0) ? --w->refs : 0;
+    osMutexRelease(g_webhook.mutex);
+    if (left == 0) buffer_free(w);
+}
+
+aicam_result_t webhook_service_push_capture_wait(
+    uint8_t *jpeg_data, uint32_t jpeg_size,
+    const mqtt_image_metadata_t *metadata,
+    const mqtt_ai_result_t *ai_result,
+    uint32_t timeout_ms)
+{
+    webhook_waiter_t *w = buffer_calloc(1, sizeof(*w));
+    if (!w) {
+        buffer_free(jpeg_data);
+        return AICAM_ERROR_NO_MEMORY;
+    }
+    w->state = WEBHOOK_WAIT_PENDING;
+    w->refs = 2;   /* this caller and the push task */
+
+    aicam_result_t r = webhook_enqueue(jpeg_data, jpeg_size, metadata, ai_result, w);
+    if (r != AICAM_OK) {
+        /* never reached the task: nothing else holds the buffer or the waiter */
+        buffer_free(jpeg_data);
+        buffer_free(w);
+        return r;
+    }
+
+    uint32_t start = osKernelGetTickCount();
+    while (w->state == WEBHOOK_WAIT_PENDING &&
+           (osKernelGetTickCount() - start) < timeout_ms) {
+        osDelay(50);
+    }
+    int state = w->state;
+    webhook_waiter_release(w);
+
+    if (state == WEBHOOK_WAIT_OK) return AICAM_OK;
+    if (state == WEBHOOK_WAIT_PENDING) {
+        LOG_SVC_WARN("Webhook: push not finished after %lu ms, treated as failed (will be retried)",
+                     (unsigned long)timeout_ms);
+        return AICAM_ERROR_TIMEOUT;
+    }
+    return AICAM_ERROR;
+}
+
+static aicam_result_t webhook_enqueue(
+    const uint8_t *jpeg_data, uint32_t jpeg_size,
+    const mqtt_image_metadata_t *metadata,
+    const mqtt_ai_result_t *ai_result,
+    webhook_waiter_t *waiter)
 {
     if (!jpeg_data || jpeg_size == 0) {
         LOG_SVC_WARN("Webhook push_capture: invalid params (data=%p, size=%lu)",
@@ -345,6 +423,7 @@ aicam_result_t webhook_service_push_capture(
     }
     msg->jpeg_data = (uint8_t *)jpeg_data;
     msg->jpeg_size = jpeg_size;
+    msg->waiter = waiter;
 
     if (metadata) {
         memcpy(&msg->metadata, metadata, sizeof(*metadata));
@@ -494,6 +573,12 @@ static void webhook_push_task(void *arg)
         aicam_result_t ret = webhook_do_push(msg->jpeg_data, msg->jpeg_size,
                                               &msg->metadata, msg->ai_result_json);
         LOG_SVC_INFO("Webhook: push result=%d", ret);
+        /* SiteSentry fork: tell a waiting caller how its own push went */
+        if (msg->waiter) {
+            msg->waiter->state = (ret == AICAM_OK) ? WEBHOOK_WAIT_OK : WEBHOOK_WAIT_FAILED;
+            webhook_waiter_release(msg->waiter);
+            msg->waiter = NULL;
+        }
         g_webhook.push_in_progress = AICAM_FALSE;
         LOG_SVC_INFO("Webhook: push done (total=%lu, fail=%lu)",
                      (unsigned long)g_webhook.push_count, (unsigned long)g_webhook.fail_count);
