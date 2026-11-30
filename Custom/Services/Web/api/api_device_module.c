@@ -2238,7 +2238,8 @@ aicam_result_t device_storage_format_handler(http_handler_context_t *ctx) {
 /**
  * SiteSentry fork: GET/POST /api/v1/sitesentry/settings - the photo label (OSD) and the power
  * source override, for an installer on site. GET returns the settings with a preview of the
- * label's text. POST takes { "osd_enabled": true|false } and/or
+ * label's text. POST takes any of { "osd_enabled": true|false }, { "osd_size":
+ * "small"|"medium"|"large" }, { "osd_live_view": true|false } (9003) and
  * { "power_override": "auto"|"mains"|"battery" }.
  */
 static aicam_result_t sitesentry_settings_handler(http_handler_context_t *ctx) {
@@ -2247,16 +2248,25 @@ static aicam_result_t sitesentry_settings_handler(http_handler_context_t *ctx) {
         cJSON *req = web_api_parse_body(ctx);
         if (!req) return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "Invalid JSON");
         cJSON *osd = cJSON_GetObjectItem(req, "osd_enabled");
+        cJSON *size = cJSON_GetObjectItem(req, "osd_size");
+        cJSON *live = cJSON_GetObjectItem(req, "osd_live_view");
         cJSON *pw = cJSON_GetObjectItem(req, "power_override");
         ss_power_override_t o = SS_POWER_OVERRIDE_AUTO;
-        if ((osd && !cJSON_IsBool(osd)) || (pw && (!cJSON_IsString(pw) || !ss_power_override_parse(pw->valuestring, &o))) ||
-            (!osd && !pw)) {
+        ss_osd_size_t sz = SS_OSD_SIZE_DEFAULT;
+        if ((osd && !cJSON_IsBool(osd)) || (live && !cJSON_IsBool(live)) ||
+            (size && (!cJSON_IsString(size) || !ss_osd_size_parse(size->valuestring, &sz))) ||
+            (pw && (!cJSON_IsString(pw) || !ss_power_override_parse(pw->valuestring, &o))) ||
+            (!osd && !size && !live && !pw)) {
             cJSON_Delete(req);
             return api_response_error(ctx, API_ERROR_INVALID_REQUEST,
-                                      "Send osd_enabled (true or false) or power_override (auto, mains or battery)");
+                                      "Send osd_enabled or osd_live_view (true or false), osd_size (small, medium or large) "
+                                      "or power_override (auto, mains or battery)");
         }
         aicam_result_t r = AICAM_OK;
-        if (osd) r = ss_settings_set_osd_enabled(cJSON_IsTrue(osd) ? AICAM_TRUE : AICAM_FALSE);
+        if (osd || size || live) {
+            r = ss_settings_set_osd(osd ? (cJSON_IsTrue(osd) ? 1 : 0) : -1, size ? (int)sz : -1,
+                                    live ? (cJSON_IsTrue(live) ? 1 : 0) : -1);
+        }
         if (pw && r == AICAM_OK) r = ss_settings_set_power(o);
         cJSON_Delete(req);
         if (r != AICAM_OK) return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Could not save the setting");

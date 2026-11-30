@@ -1,9 +1,18 @@
 import { describe, it, expect } from 'vitest';
-import { POWER_OPTIONS, POWER_HELP, powerReading, labelNote, checkinStatus } from '@/pages/captureSettings/sitesentry-text';
+import {
+  POWER_OPTIONS, POWER_HELP, SIZE_OPTIONS, LIVE_VIEW_HELP, powerReading, labelNote, checkinStatus,
+} from '@/pages/captureSettings/sitesentry-text';
 
 const osd = {
-  enabled: true, configured: false, show_logo: true, show_time: true,
-  site_name: '', camera_name: '', preview: { brand: 'SiteSentry', middle: 'NE301-278C51', time: 'Time not set' },
+  enabled: true,
+  configured: false,
+  show_logo: true,
+  show_time: true,
+  size: 'small' as const,
+  live_view: true,
+  site_name: '',
+  camera_name: '',
+  preview: { brand: 'SiteSentry', middle: 'NE301-278C51', time: 'Time not set' },
 };
 
 describe('SiteSentry settings wording', () => {
@@ -35,8 +44,15 @@ describe('SiteSentry settings wording', () => {
     expect(checkinStatus({ ...c, webhook: false })).toBe('The webhook is not set up, so the camera cannot check in.');
   });
 
+  it('offers the three label sizes, small first (the default)', () => {
+    expect(SIZE_OPTIONS.map((o) => o.value)).toEqual(['small', 'medium', 'large']);
+    expect(SIZE_OPTIONS.map((o) => o.label)).toEqual(['Small', 'Medium', 'Large']);
+    expect(LIVE_VIEW_HELP).toMatch(/live view/);
+  });
+
   it('never uses em dashes or en dashes', () => {
-    const all = [POWER_HELP, ...POWER_OPTIONS.map((o) => o.label), labelNote(osd), labelNote({ ...osd, enabled: false })].join(' ');
+    const all = [POWER_HELP, LIVE_VIEW_HELP, ...SIZE_OPTIONS.map((o) => o.label), ...POWER_OPTIONS.map((o) => o.label), labelNote(osd), labelNote({ ...osd, enabled: false }),
+      checkinStatus({ webhook: true, running: true, interval_s: 10, pending: false, last_s_ago: 300, last_ok: false })].join(' ');
     expect(all).not.toMatch(/[\u2013\u2014]/);
   });
 });

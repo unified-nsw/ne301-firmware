@@ -5,6 +5,7 @@
  */
 
 #include "video_camera_node.h"
+#include "ss_osd_glue.h"   /* SiteSentry fork: the label on the live stream */
 #include "video_frame_mgr.h"
 #include "debug.h"
 #include "buffer_mgr.h"
@@ -493,6 +494,12 @@ static aicam_result_t video_camera_capture_frame_zero_copy(video_camera_node_dat
         }
     }
     
+    // SiteSentry fork (9003): the photo label on the live stream too (web page live view,
+    // RTSP and RTMP share this stream), drawn on top of any AI boxes, just before the H.264
+    // encoder reads the frame. Pipe 1 only: the AI reads pipe 2 and never sees it.
+    ss_osd_draw_live(data->current_buffer, data->config.width, data->config.height, data->config.bpp,
+                     data->config.format == DCMIPP_PIXEL_PACKER_FORMAT_RGB565_1, data->frame_id);
+
     // Prepare frame information
     video_frame_info_t frame_info = {
         .width = data->config.width,

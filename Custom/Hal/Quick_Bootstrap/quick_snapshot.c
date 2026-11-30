@@ -415,7 +415,7 @@ static void qs_snapshot_thread(void *argument)
     if (s_main_fb && s_main_fb_size > 0) {
         uint32_t ow = 0, oh = 0;
         qs_get_pipe1_wh(&s_cfg, &ow, &oh);
-        if ((size_t)ow * oh * 2u <= s_main_fb_size) ss_osd_draw_frame(s_main_fb, ow, oh, 2, true);
+        if ((size_t)ow * oh * 2u <= s_main_fb_size) ss_osd_draw_frame(s_main_fb, ow, oh, 2, true, false, 0);
         qt_prof_step(&prof, "[QS] snap:osd ");
     }
 

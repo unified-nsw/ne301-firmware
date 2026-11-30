@@ -80,8 +80,12 @@ void ss_service_load_state(void);
  * (OSD) with a preview of its text, and the power source override. Caller owns the JSON.
  */
 cJSON *ss_settings_json(void);
-/** Turns the photo label on or off (the names and other settings from the portal are kept). */
-aicam_result_t ss_settings_set_osd_enabled(aicam_bool_t enabled);
+/**
+ * Changes the photo label from the camera's web page; each argument is -1 to keep it as it is.
+ * enabled 0 or 1; size an ss_osd_size_t; live_view 0 or 1 (9003). The names and the other
+ * settings from the portal are kept.
+ */
+aicam_result_t ss_settings_set_osd(int enabled, int size, int live_view);
 /** Sets the power source override: auto, mains or battery. */
 aicam_result_t ss_settings_set_power(ss_power_override_t o);
 /**

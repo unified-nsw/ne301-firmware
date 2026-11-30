@@ -1,5 +1,5 @@
 // SiteSentry fork: wording for the SiteSentry tab (kept apart so it is tested)
-import type { PowerOverride, SiteSentrySettings } from '@/services/api/sitesentry';
+import type { LabelSize, PowerOverride, SiteSentrySettings } from '@/services/api/sitesentry';
 
 export const POWER_OPTIONS: { value: PowerOverride; label: string }[] = [
   { value: 'auto', label: 'Automatic' },
@@ -7,8 +7,15 @@ export const POWER_OPTIONS: { value: PowerOverride; label: string }[] = [
   { value: 'battery', label: 'Battery' },
 ];
 
-export const POWER_HELP =
-  'Choose Mains if this camera has no battery or is always plugged in. Choosing Mains on a battery camera will drain the battery.';
+export const SIZE_OPTIONS: { value: LabelSize; label: string }[] = [
+  { value: 'small', label: 'Small' },
+  { value: 'medium', label: 'Medium' },
+  { value: 'large', label: 'Large' },
+];
+
+export const LIVE_VIEW_HELP = 'Shows the same label on the live view, so you can check it while you stand at the camera. RTSP and RTMP streams carry it too.';
+
+export const POWER_HELP = 'Choose Mains if this camera has no battery or is always plugged in. Choosing Mains on a battery camera will drain the battery.';
 
 export function powerReading(p: SiteSentrySettings['power']['detected']): string {
   if (p === 'mains') return 'Mains or USB power';

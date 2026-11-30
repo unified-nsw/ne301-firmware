@@ -9,8 +9,10 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select';
 import { toast } from 'sonner';
-import sitesentry, { type PowerOverride, type SiteSentrySettings } from '@/services/api/sitesentry';
-import { POWER_OPTIONS, POWER_HELP, powerReading, labelNote, checkinStatus } from './sitesentry-text';
+import sitesentry, { type LabelSize, type PowerOverride, type SiteSentrySettings } from '@/services/api/sitesentry';
+import {
+  POWER_OPTIONS, POWER_HELP, SIZE_OPTIONS, LIVE_VIEW_HELP, powerReading, labelNote, checkinStatus,
+} from './sitesentry-text';
 
 export default function SiteSentrySettingsTab() {
   const [data, setData] = useState<SiteSentrySettings | null>(null);
@@ -94,25 +96,52 @@ export default function SiteSentrySettingsTab() {
         />
       </div>
       <p className="text-sm text-text-secondary -mt-2">
-        A bar along the bottom of every photo with the site, the camera and the time it was taken.
+        A label along the bottom of every photo with the site, the camera and the time it was taken.
       </p>
       {osd.enabled && (
         <div
-          className="flex items-center gap-3 rounded px-3 py-2 text-white text-xs sm:text-sm font-bold overflow-hidden whitespace-nowrap"
-          style={{ background: '#0F1F3D' }}
+          className="flex items-center justify-between gap-3 rounded text-white text-xs sm:text-sm font-bold overflow-hidden whitespace-nowrap"
+          style={{ background: '#8a8170' }}
           aria-label="Preview of the photo label"
         >
           {osd.preview.brand && (
-            <span className="flex items-center gap-1 shrink-0">
+            <span className="flex items-center gap-1 shrink-0 px-2 py-1" style={{ background: '#0F1F3D' }}>
               <img src="/brand/unified-u.png" alt="" className="h-4 w-auto" />
               {osd.preview.brand}
             </span>
           )}
-          <span className="flex-1 text-center truncate">{osd.preview.middle}</span>
-          {osd.preview.time && <span className="shrink-0">{osd.preview.time}</span>}
+          <span className="min-w-0 truncate px-2 py-1" style={{ background: '#0F1F3D' }}>{osd.preview.middle}</span>
+          {osd.preview.time && <span className="shrink-0 px-2 py-1" style={{ background: '#0F1F3D' }}>{osd.preview.time}</span>}
         </div>
       )}
       <p className="text-sm text-text-secondary">{labelNote(osd)} Changes apply to the next photo.</p>
+      <div className="flex justify-between items-center gap-4">
+        <Label>Label size</Label>
+        <Select
+          value={osd.size}
+          disabled={saving || !osd.enabled}
+          onValueChange={(v) => save(() => sitesentry.setOsdSize(v as LabelSize))}
+        >
+          <SelectTrigger className="border-0 shadow-none focus-visible:ring-0 w-fit">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {SIZE_OPTIONS.map((o) => (
+              <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="flex justify-between items-center gap-4">
+        <Label htmlFor="ss-live">Show label on live view</Label>
+        <Switch
+          id="ss-live"
+          checked={osd.live_view}
+          disabled={saving || !osd.enabled}
+          onCheckedChange={(v) => save(() => sitesentry.setOsdLiveView(v))}
+        />
+      </div>
+      <p className="text-sm text-text-secondary -mt-2">{LIVE_VIEW_HELP}</p>
       <div>
         <Button variant="outline" size="sm" onClick={load} disabled={loading}>Refresh preview</Button>
       </div>

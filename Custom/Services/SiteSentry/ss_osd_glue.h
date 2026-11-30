@@ -4,8 +4,11 @@
  *
  * ss_osd_draw_frame() is called by every capture path just before the JPEG encoder reads the
  * frame: device_service_camera_capture() and _capture_fast() (Custom/Services/Device) and the
- * quick snapshot on a wake from sleep (Custom/Hal/Quick_Bootstrap). The AI never sees the
- * bar: it reads DCMIPP pipe 2, a separate buffer the ISP fills from the same sensor frame.
+ * quick snapshot on a wake from sleep (Custom/Hal/Quick_Bootstrap). ss_osd_draw_live() is
+ * called by the camera node of the video pipeline (Custom/Core/Video/video_camera_node.c)
+ * before each frame goes to the H.264 encoder. The AI never sees the label: in image mode and
+ * in video mode it reads DCMIPP pipe 2, a separate buffer the ISP fills from the same sensor
+ * frame; the label is drawn into pipe 1 only.
  *
  * Plain C types only, so the HAL can include it.
  */
@@ -21,12 +24,27 @@ extern "C" {
 #endif
 
 /**
- * Draws the OSD bar into a frame in place (when the OSD is on). Only RGB565 frames
+ * Draws the photo label into a frame in place (when the label is on). Only RGB565 frames
  * (bpp 2, is_rgb565 true) are drawn on; anything else is left alone. Safe from any task,
  * including the quick snapshot thread that runs before the services start (the settings are
  * then read from a small file the SiteSentry service keeps, /sitesentry_osd.bin).
+ * have_id and frame_id: the camera buffer's frame id, when the buffer came with one. Such a
+ * buffer may be shared with the live stream; if the stream labelled it already it is not
+ * labelled again (9003).
  */
-void ss_osd_draw_frame(uint8_t *fb, uint32_t width, uint32_t height, uint32_t bpp, bool is_rgb565);
+void ss_osd_draw_frame(uint8_t *fb, uint32_t width, uint32_t height, uint32_t bpp, bool is_rgb565,
+                       bool have_id, uint32_t frame_id);
+
+/**
+ * 9003: the same label on a frame of the live video stream (the camera's web page live view,
+ * and RTSP and RTMP, which share that stream), just before the H.264 encoder reads it.
+ * Called by the camera node for every frame; draws when the label and "live_view" are on.
+ * Drawn from a cached strip: the text is rebuilt once a second, the rest is a band blend and
+ * a copy of the ink. Logs its real cost per frame after the first 300 frames of a live view.
+ * One caller thread only (the camera pipeline's).
+ */
+void ss_osd_draw_live(uint8_t *fb, uint32_t width, uint32_t height, uint32_t bpp, bool is_rgb565,
+                      uint32_t frame_id);
 
 /**
  * The SiteSentry service gives the glue the settings and the site's offset rules (tz NULL:

@@ -428,17 +428,32 @@ static void do_set_checkin(const ss_command_t *c, const cJSON *raw)
                  c->u.checkin.mains_s, (unsigned long)c->u.checkin.battery_s);
 }
 
+/* the saved copy of the label settings, with size and live_view always written out (mutex held) */
+static void osd_json_set_locked(cJSON *base)
+{
+    if (g_ss.osd_json) cJSON_Delete(g_ss.osd_json);
+    g_ss.osd_json = base ? base : cJSON_CreateObject();
+    if (!g_ss.osd_json) return;
+    cJSON_DeleteItemFromObjectCaseSensitive(g_ss.osd_json, "size");
+    cJSON_DeleteItemFromObjectCaseSensitive(g_ss.osd_json, "live_view");
+    cJSON_AddStringToObject(g_ss.osd_json, "size", ss_osd_size_name(g_ss.osd.size));
+    cJSON_AddBoolToObject(g_ss.osd_json, "live_view", g_ss.osd.live_view);
+}
+
 static void do_set_osd(const ss_command_t *c, const cJSON *raw)
 {
     if (!lock()) return;
-    g_ss.osd = c->u.osd;
-    if (g_ss.osd_json) cJSON_Delete(g_ss.osd_json);
-    g_ss.osd_json = settings_copy(raw);
+    state_load_locked();
+    ss_osd_cfg_t cfg = c->u.osd;
+    /* 9003: size and live_view keep the camera's values when the portal leaves them out */
+    ss_osd_keep_unsent(raw, &g_ss.osd, &cfg);
+    g_ss.osd = cfg;
+    osd_json_set_locked(settings_copy(raw));
     osd_sync_locked();
     record_locked(c->id, AICAM_TRUE, NULL);
     unlock();
-    LOG_SVC_INFO("SiteSentry: photo label %s (%s / %s)", c->u.osd.enabled ? "on" : "off",
-                 c->u.osd.site_name, c->u.osd.camera_name);
+    LOG_SVC_INFO("SiteSentry: photo label %s, %s, live view %s (%s / %s)", cfg.enabled ? "on" : "off",
+                 ss_osd_size_name(cfg.size), cfg.live_view ? "on" : "off", cfg.site_name, cfg.camera_name);
 }
 
 /* the power override, from set_power or the web page (mutex held) */
@@ -848,6 +863,8 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
             if (g_ss.live_until_ms) cJSON_AddBoolToObject(st, "live", AICAM_TRUE);
             cJSON_AddStringToObject(st, "power_mode", stays_awake() ? "full_speed" : "low_power");
             cJSON_AddBoolToObject(st, "osd", g_ss.osd.enabled);
+            cJSON_AddStringToObject(st, "osd_size", ss_osd_size_name(g_ss.osd.size));
+            cJSON_AddBoolToObject(st, "osd_live_view", g_ss.osd.enabled && g_ss.osd.live_view);
             cJSON_AddItemToObject(root, "sitesentry", st);
         }
     }
@@ -1065,6 +1082,8 @@ cJSON *ss_settings_json(void)
         cJSON_AddBoolToObject(o, "configured", configured);
         cJSON_AddBoolToObject(o, "show_logo", osd.show_logo);
         cJSON_AddBoolToObject(o, "show_time", osd.show_time);
+        cJSON_AddStringToObject(o, "size", ss_osd_size_name(osd.size));
+        cJSON_AddBoolToObject(o, "live_view", osd.live_view);
         cJSON_AddStringToObject(o, "site_name", osd.site_name);
         cJSON_AddStringToObject(o, "camera_name", osd.camera_name);
         ss_osd_text_t t;
@@ -1103,22 +1122,29 @@ cJSON *ss_settings_json(void)
     return root;
 }
 
-aicam_result_t ss_settings_set_osd_enabled(aicam_bool_t enabled)
+aicam_result_t ss_settings_set_osd(int enabled, int size, int live_view)
 {
     if (!lock()) return AICAM_ERROR;
     state_load_locked();
-    g_ss.osd.enabled = enabled ? true : false;
-    /* keep what the portal sent (names, logo, time) and change only the switch */
-    if (!g_ss.osd_json) g_ss.osd_json = cJSON_CreateObject();
-    if (g_ss.osd_json) {
-        cJSON_DeleteItemFromObjectCaseSensitive(g_ss.osd_json, "enabled");
-        cJSON_AddBoolToObject(g_ss.osd_json, "enabled", enabled);
+    if (enabled >= 0) g_ss.osd.enabled = enabled ? true : false;
+    if (size >= 0 && size <= SS_OSD_SIZE_LARGE) g_ss.osd.size = (ss_osd_size_t)size;
+    if (live_view >= 0) g_ss.osd.live_view = live_view ? true : false;
+    /* keep what the portal sent (names, logo, time) and change only what was set here */
+    cJSON *base = g_ss.osd_json;
+    g_ss.osd_json = NULL;
+    if (!base) base = cJSON_CreateObject();
+    if (base && enabled >= 0) {
+        cJSON_DeleteItemFromObjectCaseSensitive(base, "enabled");
+        cJSON_AddBoolToObject(base, "enabled", g_ss.osd.enabled);
     }
+    osd_json_set_locked(base);
     osd_sync_locked();
     aicam_result_t r = state_save_locked();
+    ss_osd_cfg_t now = g_ss.osd;
     unlock();
     g_ss.checkin_now = AICAM_TRUE;   /* so the portal sees the change within a second or two */
-    LOG_SVC_INFO("SiteSentry: photo label turned %s on the camera's web page", enabled ? "on" : "off");
+    LOG_SVC_INFO("SiteSentry: photo label set on the camera's web page: %s, %s, live view %s",
+                 now.enabled ? "on" : "off", ss_osd_size_name(now.size), now.live_view ? "on" : "off");
     return r;
 }
 

@@ -2,6 +2,7 @@
 import request from "../request";
 
 export type PowerOverride = 'auto' | 'mains' | 'battery';
+export type LabelSize = 'small' | 'medium' | 'large';
 
 export interface SiteSentrySettings {
   osd: {
@@ -10,6 +11,10 @@ export interface SiteSentrySettings {
     configured: boolean;
     show_logo: boolean;
     show_time: boolean;
+    /** text height: small (about 2.75% of the picture's height), medium, large (build 9002's) */
+    size: LabelSize;
+    /** the same label on the live view (and RTSP and RTMP, which share it) */
+    live_view: boolean;
     site_name: string;
     camera_name: string;
     /** the text the next photo would carry */
@@ -35,10 +40,10 @@ export interface SiteSentrySettings {
 
 const sitesentry = {
   getSettings: () => request.get<SiteSentrySettings>('/api/v1/sitesentry/settings'),
-  setOsdEnabled: (enabled: boolean) =>
-    request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { osd_enabled: enabled }),
-  setPowerOverride: (power: PowerOverride) =>
-    request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { power_override: power }),
+  setOsdEnabled: (enabled: boolean) => request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { osd_enabled: enabled }),
+  setOsdSize: (size: LabelSize) => request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { osd_size: size }),
+  setOsdLiveView: (on: boolean) => request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { osd_live_view: on }),
+  setPowerOverride: (power: PowerOverride) => request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { power_override: power }),
   checkInNow: () => request.post<SiteSentrySettings>('/api/v1/sitesentry/checkin', {}),
 };
 

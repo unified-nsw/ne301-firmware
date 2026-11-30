@@ -1904,14 +1904,16 @@ aicam_result_t device_service_camera_capture(uint8_t **buffer, int *out_len,
         goto cleanup;
     }
 
-    // SiteSentry fork: burn the OSD bar into the photo just before it is encoded. Lock the
-    // frame first (it only locks when this capture is its sole user) so the live stream does
-    // not pick up this frame with the bar on it; if the stream already shares it, the bar is
-    // drawn anyway (the photo must carry it) and the stream may show it for one frame.
-    // The AI reads pipe 2 (input_frame_buffer), a separate buffer: it never sees the bar.
+    // SiteSentry fork: burn the photo label in just before it is encoded. The live stream
+    // carries the same label (9003), so a frame it shares is labelled once, by whichever
+    // gets to it first (ss_osd_draw_frame checks the frame id). The lock (taken only when
+    // this capture is the frame's sole user) keeps the stream off this frame, which matters
+    // only when the label is off on the live view.
+    // The AI reads pipe 2 (input_frame_buffer), a separate buffer: it never sees the label.
     osd_locked = (device_ioctl(g_device_service.camera_device, CAM_CMD_LOCK_PIPE1_BUFFER, fb, 0) == AICAM_OK);
     ss_osd_draw_frame(fb, (uint32_t)pipe_param.width, (uint32_t)pipe_param.height, (uint32_t)pipe_param.bpp,
-                      pipe_param.format == DCMIPP_PIXEL_PACKER_FORMAT_RGB565_1);
+                      pipe_param.format == DCMIPP_PIXEL_PACKER_FORMAT_RGB565_1,
+                      buffer_result == AICAM_OK, captured_frame_id);
 
     // 4. JPEG encode
     ret = device_ioctl(g_device_service.jpeg_device, JPEGC_CMD_INPUT_ENC_BUFFER, fb, fb_len);
@@ -2298,10 +2300,11 @@ aicam_result_t device_service_camera_capture_fast(uint8_t **buffer, int *out_len
         goto cleanup;
     }
 
-    // SiteSentry fork: the OSD bar, as in device_service_camera_capture (AI reads pipe 2)
+    // SiteSentry fork: the photo label, as in device_service_camera_capture (AI reads pipe 2)
     osd_locked = (device_ioctl(g_device_service.camera_device, CAM_CMD_LOCK_PIPE1_BUFFER, fb, 0) == AICAM_OK);
     ss_osd_draw_frame(fb, (uint32_t)pipe_param.width, (uint32_t)pipe_param.height, (uint32_t)pipe_param.bpp,
-                      pipe_param.format == DCMIPP_PIXEL_PACKER_FORMAT_RGB565_1);
+                      pipe_param.format == DCMIPP_PIXEL_PACKER_FORMAT_RGB565_1,
+                      buffer_result == AICAM_OK, captured_frame_id);
 
     // 10. JPEG encode (same as device_service_camera_capture)
     ret = device_ioctl(g_device_service.jpeg_device, JPEGC_CMD_INPUT_ENC_BUFFER, fb, fb_len);

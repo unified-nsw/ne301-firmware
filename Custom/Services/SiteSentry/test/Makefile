@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd checkin samples
+.PHONY: all test clean tls arming proto osd osdsites checkin samples
 all: test
-test: arming proto osd checkin tls
+test: arming proto osd osdsites checkin tls
 
 $(B):
 	@mkdir -p $(B)
@@ -76,6 +76,10 @@ $(B)/osd_test: osd_test.c tz_fixtures.h $(PROTO_DEPS) | $(B)
 
 osd: $(B)/osd_test
 	@$(B)/osd_test
+
+# the label is drawn only on pipe 1, never on the AI's pipe 2
+osdsites:
+	@sh osd_sites.sh $(ROOT)
 
 $(B)/osd_sample: osd_sample.c $(SS)/ss_osd.c $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_arming.c | $(B)
 	@$(CC) $(CFLAGS) -O2 -I$(SS) osd_sample.c $(SS)/ss_osd.c $(SS)/ss_arming.c -o $@
