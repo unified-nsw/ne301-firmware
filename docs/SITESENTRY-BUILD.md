@@ -1,0 +1,121 @@
+# Building the NE301 firmware (SiteSentry fork)
+
+How the firmware in this repository is built, written down so any build can be repeated exactly.
+This file is part of Unified Security's SiteSentry fork of CamThink's NE301 firmware. See
+`CHANGES.md` for every change from upstream and `docs/SITESENTRY.md` for what the changes do.
+
+## The build environment
+
+CamThink's own build image, pulled from Docker Hub:
+
+| | |
+|---|---|
+| Image | `camthink/ne301-dev:v4.0` |
+| Digest | `sha256:ca9d23863cb09d571380ee94f140f440be3015c084c161a0863274595620b59a` |
+| Image created | 2026-06-22 |
+| What is inside | Arm GNU toolchain 13.3, Node 20 and pnpm, STM32CubeProgrammer 2.19.0 (with `STM32_SigningTool_CLI` 2.19.0), STEdgeAI 4.0.1 |
+| Size on disk | about 7.5 GB |
+
+Always pull by digest so the toolchain cannot change under us:
+
+```bash
+docker pull camthink/ne301-dev@sha256:ca9d23863cb09d571380ee94f140f440be3015c084c161a0863274595620b59a
+```
+
+## The commands
+
+From the repository root (the folder with `Makefile` in it):
+
+```bash
+docker run --rm -v "$(pwd)":/workspace camthink/ne301-dev:v4.0 \
+  bash -c "make pkg VERSION_BUILD=9001 && make wakecore"
+```
+
+- **`make` on its own only prints version information** (the first target in the Makefile comes
+  from `version.mk`). Use `make all` to compile, or `make pkg` to compile, sign and package in one
+  go. CamThink's README says `make` builds everything; in v4.3.1 it does not.
+- `make pkg` builds FSBL, App, Web and Model, signs FSBL and App, and wraps each in an OTA
+  package (1 KB header) that the camera's web page accepts. It also packages the Wi-Fi module
+  firmware that ships in the repository.
+- `make wakecore` builds the STM32U0 power controller firmware. We never change it and never load it.
+- `make pkg-bundle` makes a single "full" bundle. **Do not use it on a camera**: it writes every
+  partition directly with no A/B fallback (see "Loading" in `docs/SITESENTRY.md`).
+- `VERSION_BUILD=9001`: the fourth number of the App version comes from the git commit count,
+  and our clone is shallow, so without this the App would call itself `4.3.1.1` while CamThink's
+  release on the cameras is `4.3.1.107`. v4.3.1 does not refuse an older version over the web page
+  (`validate_version` is off in `api_ota_module.c`), but a high build number keeps our builds
+  obviously ours and safe if a later CamThink release turns that check on. Our own release name
+  (`us-v4.3.1-N`, reported to the portal as `health.fw_version`) is set in
+  `Custom/Services/SiteSentry/ss_version.h`.
+- Behind a proxy (as in Claude's build sandbox), add `--network host -e HTTPS_PROXY=...` and mount
+  the proxy's CA certificate, with `npm_config_cafile` and `NODE_EXTRA_CA_CERTS` pointing at it,
+  so `pnpm install` can fetch the web app's packages. Nothing else in the build uses the network.
+
+## First build: unmodified upstream (2026-11-30)
+
+Upstream `camthink-ai/ne301` at `main` `2f853989` (firmware v4.3.1), built in the image above on a
+4 core build machine with `make pkg`, then `make wakecore` and `make pkg-bundle`. Everything built,
+including the AI model (STEdgeAI is inside the image). Time: about 3 minutes 45 seconds for
+`make pkg` from a clean tree (the web app's `pnpm install` included), under 1 minute for WakeCore
+and the bundle.
+
+That build ran before `VERSION_BUILD` was set, so the App is `4.3.1.1`.
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_FSBL.bin` | 84284 | `c141fc9ca44e17ee6359d7448be72a73e32d906ea8fa74efb02e7d6d4a172aae` |
+| `ne301_FSBL_signed.bin` | 85312 | `cfd2ef691464a061b46c9cf141262dcb68d5747971a37a2d592f37fd90e8361d` |
+| `ne301_FSBL_signed_v1.0.3.1_pkg.bin` | 86336 | `cd1b0970aeb882895ccefbd2393d48091da2057e3d86d6dce2a973b4a5f9f959` |
+| `ne301_App.bin` | 3859052 | `f6f986886bbd3b206b8f6ba19d2b40a635f360b599b20812019f5cb899568cdc` |
+| `ne301_App_signed.bin` | 3860096 | `d5844c6fb7c1b2406e2dcfe42283ae1d8a32033160d8abc2e3aaf64e5643f345` |
+| `ne301_App_signed_v4.3.1.1_pkg.bin` | 3861120 | `d5e168cb0820e3db2377f4a5f72c97e41814a784f4d8672cf5b5e5cba0fbee32` |
+| `ne301_Web.bin` | 283809 | `84eacb7873ed6c832c43db4f413999ae9f8d204f129214eeab48a7be9065c2a2` |
+| `ne301_Web_v1.5.0.8_pkg.bin` | 284833 | `a5eeb722b9a6b83eb5f3883b6a72ac0910dc28c9d0caf40bb8cfd35bc99a2b68` |
+| `ne301_Model.bin` | 3250280 | `30a85acacdae5fb7f393b41da6b4d195fcee23682c561e465b4176464fb1ae77` |
+| `ne301_Model_v4.0.0.0_pkg.bin` | 3251304 | `5d1b8e08dc14bd6deadad15e7288a15864ebe75a5e1d571baf8771c769c02463` |
+| `ne301_Wifi_flash.bin` | 1770944 | `880561d0d6c23705f5261a4fc83e968986b927305e4ab72f1cd46bbf6b6df35f` |
+| `ne301_Wifi_flash_v2.16.5.108_pkg.bin` | 1771968 | `08ec57a39e50dfb5589f091bc46797052fc62c041a0eb585769d942e45a96547` |
+| `ne301_WakeCore.bin` | 98176 | not recorded (never loaded) |
+| `ne301_Full_v4.3.1.1_bundle.bin` | 9259657 | not recorded (never to be loaded) |
+
+The hashes will not match a later build byte for byte: the OTA package header carries the build
+time, and the version header carries the build date. Compare file sizes and the `*.bin` files
+inside a package, not the package hashes.
+
+## Signing, and whether our builds boot
+
+Short answer: **yes, a build from this repository should boot on a CamThink NE301**, because
+nothing on the camera checks a cryptographic signature. This is from reading the code, not from a
+camera; the bench camera is the proof.
+
+- `make sign` runs `STM32_SigningTool_CLI -s -bin <file> -nk -t fsbl|ssbl -hv 2.3`. `-nk` means
+  "no key": the tool adds the STM32N6 image header (version 2.3) and the entry point, and no
+  signature. So there is no private key anywhere, and CamThink's own builds are made the same way.
+- The FSBL (first stage boot loader) is started by the STM32N6 boot ROM. A header without a
+  signature is accepted while the chip has not been switched to secure boot (its security
+  fuses are not closed). CamThink ships unsigned FSBLs, so their cameras cannot be closed. **We
+  never rebuild or load the FSBL anyway**: it does not change in this fork.
+- The FSBL then starts the App from slot A or B (`FSBL/Core/Src/boot.c`,
+  `check_and_select_boot_slot` in `Custom/Core/System/upgrade_manager.c`). It checks the slot's
+  status and boot count, not a signature.
+- The web upgrade page checks the package header: a CRC32 of the image, that the package is
+  for the NE301 (model `0x3010`), and that it fits the partition. Signature checking is off
+  (`validate_signature = AICAM_FALSE` in `Custom/Services/Web/api/api_ota_module.c`).
+- An App loaded through the web page goes into the other slot and is marked "pending
+  verification". If it fails to start more than the allowed number of times, the FSBL goes
+  back to the previous App by itself. **Limit:** the App marks itself as started successfully
+  early in its start-up (`Custom/Hal/driver_core.c`), so a fault that happens later (for example
+  in a service started after that point) will not trigger the automatic fallback. That is why
+  every SiteSentry feature is off until the portal turns it on, and why the fork has a start-up
+  guard (see `docs/SITESENTRY.md`). The way back from a camera that will not start is the ST-Link
+  (see "Recovery" in `docs/SITESENTRY.md`).
+
+## Building parts on their own
+
+```bash
+make app VERSION_BUILD=9001      # App only (then make pkg-app to sign and package it)
+make pkg-web                     # web pages only: build/ne301_Web_v1.5.0.8_pkg.bin
+make -C Custom/Services/SiteSentry/test   # host-side unit tests (needs only gcc and make)
+```
+
+The host-side tests need no Docker image: any Linux or Mac with `gcc` and `make` runs them.
