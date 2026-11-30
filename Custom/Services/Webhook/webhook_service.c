@@ -974,7 +974,8 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
     buffer_free(body);
 
     ss_webhook_upload_done(accepted, reply, (size_t)reply_len, ss_sent);
-    if (reply) buffer_free(reply);
+    /* SiteSentry fork: a reply can carry a live video stream key or a clip upload address */
+    if (reply) { memset(reply, 0, (size_t)reply_len); buffer_free(reply); }
     if (ss_sent) buffer_free(ss_sent);
 
     if (ret != 0) {

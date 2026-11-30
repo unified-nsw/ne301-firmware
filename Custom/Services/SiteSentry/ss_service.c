@@ -27,6 +27,7 @@
 #include "ss_osd_glue.h"
 #include "ss_checkin.h"
 #include "ss_clip_glue.h"
+#include "ss_live_glue.h"
 #include "webhook_service.h"
 #include "debug.h"
 #include "cmsis_os2.h"
@@ -561,6 +562,14 @@ static void do_live(const ss_command_t *c)
     LOG_SVC_INFO("SiteSentry: live snapshots every %us for %us", c->u.live.interval_s, c->u.live.duration_s);
 }
 
+/* us-v4.3.1-6: live video on demand (ss_live_glue.c). Acked when accepted; whether the stream
+ * connects is reported as sitesentry.live_stream, with a check-in at once. */
+static void do_live_stream(ss_command_t *c)
+{
+    const char *refuse = ss_live_glue_command(&c->u.live_stream);   /* wipes the key */
+    record(c->id, refuse == NULL, refuse);
+}
+
 static void do_capture(const ss_command_t *c)
 {
     int taken = 0;
@@ -938,6 +947,13 @@ void ss_service_checkin_soon(void)
     if (g_ss.initialized && webhook_service_is_enabled()) g_ss.checkin_now = AICAM_TRUE;
 }
 
+const char *ss_service_live_gate(void)
+{
+    /* the power source the SiteSentry task last read (every 10 s, at once after set_power) */
+    ss_power_t p = g_ss.power_read_at ? g_ss.power : ss_health_power_source();
+    return ss_live_gate(p, stays_awake() ? true : false);
+}
+
 aicam_result_t ss_push_direct(const uint8_t *jpeg, uint32_t size, const mqtt_image_metadata_t *meta,
                               const mqtt_ai_result_t *ai)
 {
@@ -963,7 +979,8 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
     state_load_locked();
     ss_ledger_add_to_upload(&g_ss.ledger, root, sent);
     /* what the camera is doing, so staff can see it (the portal may ignore it) */
-    if (g_ss.have_schedule || g_ss.detect.enabled || g_ss.checkin.enabled || g_ss.guard_tripped) {
+    if (g_ss.have_schedule || g_ss.detect.enabled || g_ss.checkin.enabled || g_ss.guard_tripped ||
+        ss_live_glue_state() != SS_LIVE_OFF) {
         cJSON *st = cJSON_CreateObject();
         if (st) {
             int armed = g_ss.armed_cache;
@@ -982,6 +999,8 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
             /* 9005: "off", "on", "paused_on_battery" or "paused_low_battery" (solar) */
             cJSON_AddStringToObject(st, "clips_state", ss_power_clips_state(g_ss.clips.enabled, power,
                                     g_ss.clips_low_battery));
+            /* us-v4.3.1-6: "off", "starting", "on" or "failed" (with live_stream_reason) */
+            ss_live_glue_status(st);
             cJSON_AddItemToObject(root, "sitesentry", st);
         }
     }
@@ -1085,6 +1104,7 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
         case SS_CMD_SET_CLIPS: do_set_clips(c); break;
         case SS_CMD_REPORT_HEALTH: do_report_health(c); break;
         case SS_CMD_LIVE_SNAPSHOTS: do_live(c); break;
+        case SS_CMD_LIVE_STREAM: do_live_stream(c); break;
         case SS_CMD_CAPTURE:
         case SS_CMD_REBOOT:
             if (!hand_to_task(c)) LOG_SVC_WARN("SiteSentry: command %s not queued, will be retried", c->id);
@@ -1095,6 +1115,8 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
         }
     }
     if (raw_root) cJSON_Delete(raw_root);
+    /* a live_stream command holds a stream password: nothing of it stays in freed memory */
+    memset(cmds, 0, SS_REPLY_MAX_COMMANDS * sizeof(ss_command_t));
     buffer_free(cmds);
 }
 
@@ -1142,6 +1164,8 @@ aicam_result_t ss_service_start(void)
     g_ss.state = SERVICE_STATE_RUNNING;
     /* alarm clips: their own task, so a slow upload never holds up detection or check-ins */
     ss_clip_start();
+    /* live video on demand: its own task, so connecting never holds up uploads or detection */
+    ss_live_glue_start();
     if (lock()) {
         state_load_locked();
         ss_clips_cfg_t cfg = g_ss.clips;
@@ -1155,6 +1179,7 @@ aicam_result_t ss_service_start(void)
 aicam_result_t ss_service_stop(void)
 {
     if (!g_ss.running) return AICAM_OK;
+    ss_live_glue_stop();
     ss_clip_stop();
     g_ss.running = AICAM_FALSE;
     ss_command_t *stop = NULL;

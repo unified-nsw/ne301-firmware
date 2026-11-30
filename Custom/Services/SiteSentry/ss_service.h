@@ -72,6 +72,12 @@ aicam_bool_t ss_burst_active(void);
 void ss_service_checkin_soon(void);
 
 /**
+ * us-v4.3.1-6, live_stream: NULL while live video is allowed (mains or solar power, Power mode
+ * Full speed: the same gate as detect mode), else the reason (ss_live_gate).
+ */
+const char *ss_service_live_gate(void);
+
+/**
  * Sends a live snapshot straight to the webhook and waits for the answer. It is not stored on
  * the camera and not retried: a live frame that does not arrive is simply replaced by the next.
  * jpeg is not taken over (the caller still frees it).

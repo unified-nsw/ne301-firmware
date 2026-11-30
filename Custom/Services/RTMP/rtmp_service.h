@@ -165,6 +165,43 @@ rtmp_stream_state_t rtmp_service_get_stream_state(void);
  */
 const char* rtmp_stream_state_to_string(rtmp_stream_state_t state);
 
+/* ==================== SiteSentry fork: portal streams (live_stream) ==================== */
+
+/**
+ * @brief Why a portal stream could not start (rtmp_service_start_portal_stream)
+ */
+typedef enum {
+    RTMP_PORTAL_OK = 0,
+    RTMP_PORTAL_BUSY,       ///< a stream is already running (the installer's own)
+    RTMP_PORTAL_MEMORY,     ///< no memory for the send queue or the publisher
+    RTMP_PORTAL_CONNECT,    ///< could not connect (name, TCP, TLS, RTMP handshake)
+    RTMP_PORTAL_PUBLISH,    ///< the server refused the publish (stream key)
+    RTMP_PORTAL_VIDEO,      ///< the video hub (live stream) could not be joined
+    RTMP_PORTAL_OTHER
+} rtmp_portal_result_t;
+
+/**
+ * @brief SiteSentry fork (us-v4.3.1-6): start a stream to an address the SiteSentry portal gave
+ *        (reply command live_stream). The address is used for this stream only: it is never
+ *        saved to flash and never replaces the installer's RTMP settings (url, stream key,
+ *        enable), and it is logged with its password hidden. Refused (RTMP_PORTAL_BUSY) while the
+ *        installer's own stream runs. Blocks while connecting. Reconnects as a stock stream does.
+ * @param url  "rtmp://host[:port]/app" or "rtmps://..." (TLS needs RTMP_SetTLSOps)
+ * @param stream_key the stream name with its query, for example "cam?user=cam&pass=..."
+ * @param why  optional: why it failed
+ */
+aicam_result_t rtmp_service_start_portal_stream(const char *url, const char *stream_key, rtmp_portal_result_t *why);
+
+/**
+ * @brief SiteSentry fork: stop the portal's stream (nothing happens to an installer's stream)
+ */
+aicam_result_t rtmp_service_stop_portal_stream(void);
+
+/**
+ * @brief SiteSentry fork: TRUE while the stream running (or connecting) is the portal's
+ */
+aicam_bool_t rtmp_service_is_portal_stream(void);
+
 /* ==================== Configuration ==================== */
 
 /**

@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include "Hal/drtc.h"
 #include "common_utils.h"
+#include "ss_live.h"   /* SiteSentry fork: ss_live_mask, the stream address with its secrets hidden */
 
 /* ==================== Configuration ==================== */
 
@@ -39,10 +40,14 @@
 /* Async send queue configuration */
 #define RTMP_SEND_QUEUE_SIZE            8      // Frame queue size
 #define RTMP_MAX_FRAME_SIZE             (512*1024)  // Max frame size 512KB
-#define RTMP_SEND_TASK_STACK_SIZE       (4096 * 2)
+/* SiteSentry fork: was 4096 * 2. This task reconnects after a drop, and an rtmps:// reconnect
+ * runs the TLS handshake and librtmp's 4 KB SendConnectPacket here (us-v4.3.1-6). In PSRAM. */
+#define RTMP_SEND_TASK_STACK_SIZE       (4096 * 4)
 #define RTMP_SEND_TASK_PRIORITY         osPriorityNormal
 
-#define RTMP_AUTOSTART_TASK_STACK_SIZE  (4096 * 2)
+/* SiteSentry fork: was 4096 * 2; the installer's own stream can now be rtmps:// (TLS handshake
+ * and librtmp's connect on this stack) */
+#define RTMP_AUTOSTART_TASK_STACK_SIZE  (4096 * 4)
 #define RTMP_AUTOSTART_TASK_PRIORITY    osPriorityNormal
 #define RTMP_AUTOSTART_STA_SLICE_MS     30000   // one wait slice for STA
 #define RTMP_AUTOSTART_STA_BUDGET_MS    900000  // give up after 15 min without STA
@@ -122,6 +127,10 @@ typedef struct {
 
     osThreadId_t autostart_task_handle;
     aicam_bool_t autostart_task_running;
+
+    // SiteSentry fork: the stream running is the portal's (live_stream), not the installer's
+    volatile aicam_bool_t portal;
+    rtmp_portal_result_t portal_why;
 } rtmp_service_context_t;
 
 static rtmp_service_context_t g_rtmp_ctx = {0};
@@ -782,6 +791,11 @@ static void rtmp_autostart_task(void *argument)
                 LOG_SVC_INFO("RTMP auto-start: rtmp_enable cleared, standing down");
                 break;
             }
+            /* SiteSentry fork: a portal stream (live_stream) is short; wait for it to end
+             * rather than stand down, so the installer's switch still takes effect. */
+            while (g_rtmp_ctx.portal && g_rtmp_ctx.autostart_task_running && g_rtmp_ctx.running) {
+                osDelay(1000);
+            }
             // Someone called the API first; leave their stream alone. ERROR
             // is retryable, matching rtmp_service_start_stream's entry check.
             if (g_rtmp_ctx.stream_state != RTMP_STREAM_STATE_IDLE &&
@@ -917,7 +931,58 @@ service_state_t rtmp_service_get_state(void)
 
 /* ==================== Stream Control Functions ==================== */
 
+static aicam_result_t start_stream_to(const char *full_url, const char *masked_url, aicam_bool_t portal);
+
 aicam_result_t rtmp_service_start_stream(void)
+{
+    if (g_rtmp_ctx.config.url[0] == '\0') {
+        LOG_SVC_ERROR("RTMP URL not configured");
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+    // Build full URL
+    char full_url[RTMP_MAX_URL_LENGTH + RTMP_MAX_STREAM_KEY_LENGTH + 2];
+    build_full_url(full_url, sizeof(full_url));
+    /* SiteSentry fork: log the address with its stream key hidden */
+    char masked[RTMP_MAX_URL_LENGTH + 8];
+    ss_live_mask(g_rtmp_ctx.config.url, g_rtmp_ctx.config.stream_key, masked, sizeof(masked));
+    aicam_result_t r = start_stream_to(full_url, masked, AICAM_FALSE);
+    memset(full_url, 0, sizeof(full_url));
+    return r;
+}
+
+/* SiteSentry fork (us-v4.3.1-6): see rtmp_service.h */
+aicam_result_t rtmp_service_start_portal_stream(const char *url, const char *stream_key, rtmp_portal_result_t *why)
+{
+    if (why) *why = RTMP_PORTAL_OTHER;
+    if (!url || !url[0] || !stream_key || !stream_key[0]) return AICAM_ERROR_INVALID_PARAM;
+    char full_url[sizeof(((rtmp_pub_config_t *)0)->url)];
+    size_t ul = strlen(url);
+    int n = snprintf(full_url, sizeof(full_url), "%s%s%s", url, (ul > 0 && url[ul - 1] == '/') ? "" : "/", stream_key);
+    if (n <= 0 || n >= (int)sizeof(full_url)) {
+        memset(full_url, 0, sizeof(full_url));
+        return AICAM_ERROR_INVALID_PARAM;
+    }
+    char masked[SS_LIVE_FULL_MAX];
+    ss_live_mask(url, stream_key, masked, sizeof(masked));
+    g_rtmp_ctx.portal_why = RTMP_PORTAL_OTHER;
+    aicam_result_t r = start_stream_to(full_url, masked, AICAM_TRUE);
+    memset(full_url, 0, sizeof(full_url));
+    if (why) *why = (r == AICAM_OK) ? RTMP_PORTAL_OK : g_rtmp_ctx.portal_why;
+    return r;
+}
+
+aicam_result_t rtmp_service_stop_portal_stream(void)
+{
+    if (!g_rtmp_ctx.portal) return AICAM_OK;
+    return rtmp_service_stop_stream();
+}
+
+aicam_bool_t rtmp_service_is_portal_stream(void)
+{
+    return g_rtmp_ctx.portal;
+}
+
+static aicam_result_t start_stream_to(const char *full_url, const char *masked_url, aicam_bool_t portal)
 {
     if (!g_rtmp_ctx.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
@@ -931,17 +996,14 @@ aicam_result_t rtmp_service_start_stream(void)
     if (g_rtmp_ctx.stream_state != RTMP_STREAM_STATE_IDLE &&
         g_rtmp_ctx.stream_state != RTMP_STREAM_STATE_ERROR) {
         LOG_SVC_WARN("Stream already active, state: %d", g_rtmp_ctx.stream_state);
+        g_rtmp_ctx.portal_why = RTMP_PORTAL_BUSY;
         return AICAM_ERROR_BUSY;
-    }
-
-    if (g_rtmp_ctx.config.url[0] == '\0') {
-        LOG_SVC_ERROR("RTMP URL not configured");
-        return AICAM_ERROR_INVALID_PARAM;
     }
 
     // Check Video Hub
     if (!video_hub_is_initialized()) {
         LOG_SVC_ERROR("Video Hub not initialized");
+        g_rtmp_ctx.portal_why = RTMP_PORTAL_VIDEO;
         return AICAM_ERROR_NOT_INITIALIZED;
     }
 
@@ -953,11 +1015,14 @@ aicam_result_t rtmp_service_start_stream(void)
         g_rtmp_ctx.stream_state != RTMP_STREAM_STATE_ERROR) {
         osMutexRelease(g_rtmp_ctx.mutex);
         LOG_SVC_WARN("Stream already active, state: %d", g_rtmp_ctx.stream_state);
+        g_rtmp_ctx.portal_why = RTMP_PORTAL_BUSY;
         return AICAM_ERROR_BUSY;
     }
 
-    LOG_SVC_INFO("Starting RTMP stream (%s mode)", 
-                 g_rtmp_ctx.config.async_send ? "async" : "sync");
+    /* SiteSentry fork: whose stream this is, from here until it stops (a failed start clears it) */
+    g_rtmp_ctx.portal = portal;
+    LOG_SVC_INFO("Starting RTMP stream (%s mode)%s", 
+                 g_rtmp_ctx.config.async_send ? "async" : "sync", portal ? " for the SiteSentry portal" : "");
     g_rtmp_ctx.stream_state = RTMP_STREAM_STATE_CONNECTING;
 
     // Initialize send queue (only for async mode)
@@ -965,14 +1030,12 @@ aicam_result_t rtmp_service_start_stream(void)
         if (send_queue_init(&g_rtmp_ctx.send_queue) != AICAM_OK) {
             LOG_SVC_ERROR("Failed to init send queue");
             g_rtmp_ctx.stream_state = RTMP_STREAM_STATE_ERROR;
+            g_rtmp_ctx.portal = AICAM_FALSE;
+            g_rtmp_ctx.portal_why = RTMP_PORTAL_MEMORY;
             osMutexRelease(g_rtmp_ctx.mutex);
             return AICAM_ERROR;
         }
     }
-
-    // Build full URL
-    char full_url[RTMP_MAX_URL_LENGTH + RTMP_MAX_STREAM_KEY_LENGTH + 2];
-    build_full_url(full_url, sizeof(full_url));
 
     // Create publisher
     rtmp_pub_config_t pub_config = {0};
@@ -996,18 +1059,21 @@ aicam_result_t rtmp_service_start_stream(void)
 
 
     g_rtmp_ctx.publisher = rtmp_publisher_create(&pub_config);
+    memset(pub_config.url, 0, sizeof(pub_config.url));   /* SiteSentry fork: holds the stream key */
     if (!g_rtmp_ctx.publisher) {
         LOG_SVC_ERROR("Failed to create RTMP publisher");
         if (g_rtmp_ctx.config.async_send) {
             send_queue_deinit(&g_rtmp_ctx.send_queue);
         }
         g_rtmp_ctx.stream_state = RTMP_STREAM_STATE_ERROR;
+        g_rtmp_ctx.portal = AICAM_FALSE;
+        g_rtmp_ctx.portal_why = RTMP_PORTAL_MEMORY;
         osMutexRelease(g_rtmp_ctx.mutex);
         return AICAM_ERROR;
     }
 
-    // Connect to RTMP server
-    LOG_SVC_INFO("Connecting to %s", full_url);
+    // Connect to RTMP server (SiteSentry fork: the stream key's secrets are not logged)
+    LOG_SVC_INFO("Connecting to %s", masked_url ? masked_url : "(address hidden)");
     int ret = rtmp_publisher_connect(g_rtmp_ctx.publisher);
     if (ret != RTMP_PUB_OK) {
         LOG_SVC_ERROR("Failed to connect: %d", ret);
@@ -1017,6 +1083,9 @@ aicam_result_t rtmp_service_start_stream(void)
             send_queue_deinit(&g_rtmp_ctx.send_queue);
         }
         g_rtmp_ctx.stream_state = RTMP_STREAM_STATE_ERROR;
+        g_rtmp_ctx.portal = AICAM_FALSE;
+        g_rtmp_ctx.portal_why = (ret == RTMP_PUB_ERR_PUBLISH_FAILED) ? RTMP_PORTAL_PUBLISH :
+                                (ret == RTMP_PUB_ERR_MEMORY) ? RTMP_PORTAL_MEMORY : RTMP_PORTAL_CONNECT;
         osMutexRelease(g_rtmp_ctx.mutex);
         return AICAM_ERROR;
     }
@@ -1053,6 +1122,8 @@ aicam_result_t rtmp_service_start_stream(void)
             g_rtmp_ctx.publisher = NULL;
             send_queue_deinit(&g_rtmp_ctx.send_queue);
             g_rtmp_ctx.stream_state = RTMP_STREAM_STATE_ERROR;
+            g_rtmp_ctx.portal = AICAM_FALSE;
+            g_rtmp_ctx.portal_why = RTMP_PORTAL_OTHER;
             osMutexRelease(g_rtmp_ctx.mutex);
             return AICAM_ERROR;
         }
@@ -1078,6 +1149,8 @@ aicam_result_t rtmp_service_start_stream(void)
         rtmp_publisher_destroy(g_rtmp_ctx.publisher);
         g_rtmp_ctx.publisher = NULL;
         g_rtmp_ctx.stream_state = RTMP_STREAM_STATE_ERROR;
+        g_rtmp_ctx.portal = AICAM_FALSE;
+        g_rtmp_ctx.portal_why = RTMP_PORTAL_VIDEO;
         osMutexRelease(g_rtmp_ctx.mutex);
         return AICAM_ERROR;
     }
@@ -1163,6 +1236,7 @@ aicam_result_t rtmp_service_stop_stream(void)
 
     osMutexAcquire(g_rtmp_ctx.mutex, osWaitForever);
     g_rtmp_ctx.stream_state = RTMP_STREAM_STATE_IDLE;
+    g_rtmp_ctx.portal = AICAM_FALSE;   /* SiteSentry fork */
     osMutexRelease(g_rtmp_ctx.mutex);
     
     notify_event(RTMP_EVENT_STREAM_STOPPED, 0, NULL);

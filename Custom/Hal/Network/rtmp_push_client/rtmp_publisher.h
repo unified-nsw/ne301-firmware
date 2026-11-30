@@ -35,7 +35,8 @@ typedef enum {
  * @brief RTMP publisher configuration
  */
 typedef struct {
-    char url[128];                  // RTMP URL (e.g., "rtmp://example.com/live/stream")
+    char url[512];                  // RTMP URL (e.g., "rtmp://example.com/live/stream"). SiteSentry fork: was 128,
+                                    // too short for a portal stream key with a one-time token (live_stream)
     uint32_t width;                // Video width
     uint32_t height;               // Video height
     uint32_t fps;                  // Frame rate

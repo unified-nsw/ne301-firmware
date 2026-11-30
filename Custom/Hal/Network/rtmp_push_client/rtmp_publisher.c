@@ -196,6 +196,7 @@ void rtmp_publisher_destroy(rtmp_publisher_t *pub)
         hal_mem_free(pub->pps_data);
     }
     
+    memset(pub->config.url, 0, sizeof(pub->config.url));   /* SiteSentry fork: may hold a stream password */
     hal_mem_free(pub);
 }
 
@@ -224,6 +225,7 @@ rtmp_pub_err_t rtmp_publisher_connect(rtmp_publisher_t *pub)
     strcpy(url, pub->config.url);
     
     if (!RTMP_SetupURL(pub->rtmp, url)) {
+        memset(url, 0, url_len);   /* SiteSentry fork: the URL can carry a stream password */
         hal_mem_free(url);
         return RTMP_PUB_ERR_INIT_FAILED;
     }
@@ -250,9 +252,11 @@ rtmp_pub_err_t rtmp_publisher_connect(rtmp_publisher_t *pub)
     // serializes hostname/app/tcUrl from the url buffer; after that the buffer is no longer accessed.
     if (!RTMP_Connect(pub->rtmp, NULL)) {
         RTMP_Close(pub->rtmp);
+        memset(url, 0, url_len);
         hal_mem_free(url);
         return RTMP_PUB_ERR_CONNECT_FAILED;
     }
+    memset(url, 0, url_len);
     hal_mem_free(url);
     
     // Verify RTMP_FEATURE_WRITE is still set after Connect
@@ -262,9 +266,8 @@ rtmp_pub_err_t rtmp_publisher_connect(rtmp_publisher_t *pub)
     // Log RTMP state before ConnectStream
     RTMP_Log(RTMP_LOGINFO, "Before ConnectStream: protocol flags=0x%x, stream_id=%d", 
              pub->rtmp->Link.protocol, pub->rtmp->m_stream_id);
-    RTMP_Log(RTMP_LOGINFO, "RTMP URL: %s, playpath: %.*s, app: %.*s", 
-             pub->config.url,
-             pub->rtmp->Link.playpath.av_len, pub->rtmp->Link.playpath.av_val ? pub->rtmp->Link.playpath.av_val : "(null)",
+    /* SiteSentry fork: the app only; the URL and the play path carry the stream key */
+    RTMP_Log(RTMP_LOGINFO, "RTMP app: %.*s",
              pub->rtmp->Link.app.av_len, pub->rtmp->Link.app.av_val ? pub->rtmp->Link.app.av_val : "(null)");
     
     if (!RTMP_ConnectStream(pub->rtmp, 0)) {
