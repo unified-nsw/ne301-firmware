@@ -73,6 +73,7 @@ static ss_cmd_type_t type_of(const char *t)
     if (strcmp(t, "live_snapshots") == 0) return SS_CMD_LIVE_SNAPSHOTS;
     if (strcmp(t, "set_osd") == 0) return SS_CMD_SET_OSD;
     if (strcmp(t, "set_power") == 0) return SS_CMD_SET_POWER;
+    if (strcmp(t, "set_clips") == 0) return SS_CMD_SET_CLIPS;
     return SS_CMD_UNKNOWN;
 }
 
@@ -137,6 +138,9 @@ bool ss_parse_command(const cJSON *obj, ss_command_t *c)
         break;
     case SS_CMD_SET_POWER:
         if (!ss_parse_power(obj, &c->u.power, c->reason, sizeof(c->reason))) c->valid = false;
+        break;
+    case SS_CMD_SET_CLIPS:
+        if (!ss_parse_clips(obj, &c->u.clips, c->reason, sizeof(c->reason))) c->valid = false;
         break;
     default:
         refuse(c, "unknown command");
@@ -591,5 +595,39 @@ bool ss_parse_power(const cJSON *obj, ss_power_override_t *out, char *reason, si
         *out = SS_POWER_OVERRIDE_AUTO;
         return fail_with(reason, rlen, "power must be auto, mains or battery");
     }
+    return true;
+}
+
+/* ---------- alarm clips ---------- */
+
+void ss_clips_defaults(ss_clips_cfg_t *c)
+{
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+    c->duration_s = SS_CLIPS_DURATION_DEFAULT_S;
+    c->pre_s = SS_CLIPS_PRE_DEFAULT_S;
+    c->max_mb = SS_CLIPS_MAX_MB_DEFAULT;
+}
+
+bool ss_parse_clips(const cJSON *obj, ss_clips_cfg_t *out, char *reason, size_t rlen)
+{
+    if (!out) return false;
+    ss_clips_defaults(out);
+    if (!cJSON_IsObject(obj)) return fail_with(reason, rlen, "clip settings are not an object");
+    const cJSON *en = cJSON_GetObjectItemCaseSensitive(obj, "enabled");
+    if (!cJSON_IsBool(en)) return fail_with(reason, rlen, "enabled must be true or false");
+    out->enabled = cJSON_IsTrue(en);
+    long v = out->duration_s;
+    if (!opt_int(obj, "duration_s", SS_CLIPS_DURATION_MIN_S, SS_CLIPS_DURATION_MAX_S, &v))
+        return fail_with(reason, rlen, "duration_s must be 5 to 15");
+    out->duration_s = (uint8_t)v;
+    v = out->pre_s;
+    if (!opt_int(obj, "pre_s", 0, SS_CLIPS_PRE_MAX_S, &v)) return fail_with(reason, rlen, "pre_s must be 0 to 3");
+    out->pre_s = (uint8_t)v;
+    v = out->max_mb;
+    if (!opt_int(obj, "max_mb", SS_CLIPS_MAX_MB_MIN, SS_CLIPS_MAX_MB_MAX, &v))
+        return fail_with(reason, rlen, "max_mb must be 1 to 8");
+    out->max_mb = (uint8_t)v;
+    /* pre_s is at most 3 and duration_s at least 5, so the clip always has time after the detection */
     return true;
 }

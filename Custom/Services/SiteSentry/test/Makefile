@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4
 all: test
-test: arming proto osd osdsites checkin tls
+test: arming proto osd osdsites checkin clip clipmp4 tls
 
 $(B):
 	@mkdir -p $(B)
@@ -68,6 +68,20 @@ $(B)/checkin_test: checkin_test.c $(SS)/ss_checkin.c $(SS)/ss_checkin.h $(SS)/ss
 
 checkin: $(B)/checkin_test
 	@$(B)/checkin_test
+
+# ---------- alarm clips: recorder, clip list, set_clips, MP4 muxer ----------
+CLIP_SRCS := $(SS)/ss_clip.c $(SS)/ss_mp4.c $(PROTO_SRCS)
+CLIP_DEPS := $(CLIP_SRCS) $(SS)/ss_clip.h $(SS)/ss_mp4.h $(PROTO_DEPS)
+
+$(B)/clip_test: clip_test.c $(CLIP_DEPS) | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) clip_test.c $(CLIP_SRCS) -lm -o $@
+
+clip: $(B)/clip_test
+	@$(B)/clip_test
+
+# clips from a real H.264 stream, checked with ffprobe and decoded with ffmpeg (skipped without them)
+clipmp4: $(B)/clip_test
+	@sh clip_mp4.sh $(B)/clip_test $(B)/clip
 
 # ---------- the on-screen display (OSD) and the power override ----------
 # -O2 here so the cost printed is close to the camera's own build (-O2 as well)

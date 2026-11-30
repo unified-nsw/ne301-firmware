@@ -53,6 +53,7 @@ typedef enum {
     SS_CMD_LIVE_SNAPSHOTS,       /* Lucas 2026-11-30: a frame every few seconds, mains only */
     SS_CMD_SET_OSD,              /* Lucas 2026-11-30: the bar the camera burns into every photo */
     SS_CMD_SET_POWER,            /* Lucas 2026-11-30: power source override (auto, mains, battery) */
+    SS_CMD_SET_CLIPS,            /* Lucas 2026-11-30: a short video clip with each detect burst */
 } ss_cmd_type_t;
 
 /* ---------- patch 5: the site's arming schedule on the camera ---------- */
@@ -141,6 +142,31 @@ void ss_checkin_defaults(ss_checkin_cfg_t *c);
 bool ss_parse_checkin(const cJSON *obj, ss_checkin_cfg_t *out, char *reason, size_t reason_len);
 bool ss_parse_live(const cJSON *obj, ss_live_cfg_t *out, char *reason, size_t reason_len);
 
+/* ---------- alarm clips (Lucas, 2026-11-30: "playback of events") ---------- */
+
+#define SS_CLIPS_DURATION_DEFAULT_S 10
+#define SS_CLIPS_DURATION_MIN_S     5
+#define SS_CLIPS_DURATION_MAX_S     15
+#define SS_CLIPS_PRE_DEFAULT_S      2
+#define SS_CLIPS_PRE_MAX_S          3
+#define SS_CLIPS_MAX_MB_DEFAULT     4
+#define SS_CLIPS_MAX_MB_MIN         1
+#define SS_CLIPS_MAX_MB_MAX         8
+
+typedef struct {
+    bool enabled;                /* off by default */
+    uint8_t duration_s;          /* the whole clip, the lead-in included */
+    uint8_t pre_s;               /* lead-in before the detection, from the rolling buffer */
+    uint8_t max_mb;              /* the clip's size limit, and the memory kept for it */
+} ss_clips_cfg_t;
+
+void ss_clips_defaults(ss_clips_cfg_t *c);
+/**
+ * Reads a set_clips payload (also the saved copy): enabled (required), duration_s 5 to 15
+ * (10), pre_s 0 to 3 (2), max_mb 1 to 8 (4).
+ */
+bool ss_parse_clips(const cJSON *obj, ss_clips_cfg_t *out, char *reason, size_t reason_len);
+
 /** The default detect settings (off). */
 void ss_detect_defaults(ss_detect_cfg_t *d);
 
@@ -165,6 +191,7 @@ typedef struct {
         ss_live_cfg_t live;
         ss_osd_cfg_t osd;
         ss_power_override_t power;
+        ss_clips_cfg_t clips;
     } u;
 } ss_command_t;
 
@@ -203,10 +230,20 @@ typedef struct {
     uint8_t pending_count;
 } ss_ledger_t;
 
+/** Alarm clips: the image ids one upload reported in clip_done and clips_lost (ss_clip.h). */
+#define SS_CLIP_REPORT_MAX 4
+typedef struct {
+    char done[SS_CLIP_REPORT_MAX][SS_ID_LEN];
+    uint8_t done_count;
+    char lost[SS_CLIP_REPORT_MAX][SS_ID_LEN];
+    uint8_t lost_count;
+} ss_clip_sent_t;
+
 /** The ids carried by one upload, so they can be cleared when it is answered 2xx. */
 typedef struct {
     char ids[SS_PENDING_MAX][SS_ID_LEN];
     uint8_t count;
+    ss_clip_sent_t clips;        /* alarm clips reported in the same upload */
 } ss_sent_t;
 
 void ss_ledger_init(ss_ledger_t *l);
