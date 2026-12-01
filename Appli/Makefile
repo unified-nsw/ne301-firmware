@@ -228,6 +228,9 @@ C_SOURCES += ../Custom/Services/SiteSentry/ss_wake.c
 C_SOURCES += ../Custom/Services/SiteSentry/ss_wake_mqtt.c
 C_SOURCES += ../Custom/Services/SiteSentry/ss_wake_glue.c
 C_SOURCES += ../Custom/Services/SiteSentry/ss_venc.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_image.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_image_isp.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_image_glue.c
 C_SOURCES += ../Custom/Services/Upload/upload_coordinator.c
 C_SOURCES += ../Custom/Services/System/system_service.c
 # video_stream_hub moved to Core/Video

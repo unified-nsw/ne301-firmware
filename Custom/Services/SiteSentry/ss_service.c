@@ -32,6 +32,11 @@
 #include "ss_wake_glue.h"
 #include "ss_venc.h"
 #include "enc.h"                  /* us-v4.3.1-10: enc_set_video_quality, enc_get_video_report */
+#include "ss_image.h"
+#include "ss_image_glue.h"        /* us-v4.3.1-11: set_image, sitesentry.image */
+#include "ss_image_isp.h"
+#include "camera.h"               /* us-v4.3.1-11: camera_fill_isp_iq_scene */
+#include "device_service.h"       /* us-v4.3.1-11: isp_mode, the ISP tuning hot-swap */
 #include "webhook_service.h"
 #include "debug.h"
 #include "cmsis_os2.h"
@@ -595,6 +600,83 @@ static void do_set_video(const ss_command_t *c)
     LOG_SVC_INFO("SiteSentry: video quality %s", ss_video_quality_name(c->u.video));
 }
 
+/* us-v4.3.1-11: image colour and exposure. scene is the stock isp_mode, set through the device
+ * service exactly as the camera's own web page sets it (kept in the stock image configuration, so the
+ * page shows it). wb and anti_flicker are kept in NVS (ss_image_glue.c; the stock firmware keeps
+ * neither outside a custom tuning) and go into the indoor and outdoor tunings, live and at every
+ * camera start. DECISION: while the installer's custom tuning is in use, wb and anti_flicker are
+ * refused unless scene comes with them, so a custom tuning is only ever replaced on purpose. The
+ * device service is called without the SiteSentry lock held (it takes the camera's). */
+static void do_set_image(const ss_command_t *c)
+{
+    const ss_image_cmd_t *cmd = &c->u.image;
+    image_config_t ic;
+    if (device_service_image_get_config(&ic) != AICAM_OK) {
+        record(c->id, AICAM_FALSE, SS_IMAGE_WHY_READ);
+        return;
+    }
+    if ((cmd->has_wb || cmd->has_flicker) && !cmd->has_scene && ic.isp_mode == IMAGE_ISP_MODE_CUSTOM) {
+        record(c->id, AICAM_FALSE, SS_IMAGE_WHY_CUSTOM);
+        return;
+    }
+
+    ss_image_cfg_t old_cfg, cfg;
+    ss_image_glue_get(&old_cfg);
+    cfg = old_cfg;
+    ss_image_merge(&cfg, cmd);
+
+    /* the preset's profile, from the tuning the scene will use (the same sensor tuning in both) */
+    char label[32] = "";
+    const char *prof = NULL;
+    uint32_t prof_k = 0;
+    if (cfg.wb != SS_WB_AUTO) {
+        ISP_IQParamTypeDef *iq = (ISP_IQParamTypeDef *)buffer_calloc(1, sizeof(ISP_IQParamTypeDef));
+        if (!iq) { record(c->id, AICAM_FALSE, SS_IMAGE_WHY_READ); return; }
+        camera_fill_isp_iq_scene(CAM_IQ_SCENE_INDOOR, iq);
+        int p = ss_image_iq_pick_profile(iq, cfg.wb);
+        if (p >= 0) {
+            memcpy(label, iq->AWBAlgo.label[p], sizeof(label) - 1);
+            label[sizeof(label) - 1] = '\0';
+            prof = label;
+            prof_k = iq->AWBAlgo.referenceColorTemp[p];
+        }
+        buffer_free(iq);
+        if (p < 0 && cmd->has_wb) {
+            record(c->id, AICAM_FALSE, SS_IMAGE_WHY_NO_PROFILE);
+            return;
+        }
+    }
+
+    bool cfg_changed = cfg.wb != old_cfg.wb || cfg.flicker != old_cfg.flicker ||
+                       cfg.wb_set != old_cfg.wb_set || cfg.flicker_set != old_cfg.flicker_set;
+    if (cfg_changed && ss_image_glue_set(&cfg) != AICAM_OK) {
+        record(c->id, AICAM_FALSE, SS_IMAGE_WHY_SAVE);
+        return;
+    }
+
+    aicam_result_t r = AICAM_OK;
+    bool scene_changed = cmd->has_scene && ic.isp_mode != (uint32_t)cmd->scene;
+    if (scene_changed) {
+        /* the stock path: kept in the image configuration, the tuning rebuilt (with the setting
+         * above) and hot-swapped */
+        ic.isp_mode = (uint32_t)cmd->scene;
+        r = device_service_image_set_config(&ic);
+        if (r != AICAM_OK) {
+            record(c->id, AICAM_FALSE, SS_IMAGE_WHY_SCENE_FAILED);
+            return;
+        }
+    } else if (cfg_changed) {
+        (void)device_service_image_reapply_isp();   /* a failure is logged; the next start has it */
+    }
+
+    record(c->id, AICAM_TRUE, NULL);
+    LOG_SVC_INFO("SiteSentry: image %s (set_image %s): wb %s%s%s%s, anti_flicker %s%s",
+                 ss_isp_mode_name(ic.isp_mode), c->id, ss_wb_name(cfg.wb),
+                 prof ? " (" : "", prof ? prof : "", prof ? ")" : "",
+                 ss_flicker_name(cfg.flicker), cfg.flicker_set ? "" : " (default)");
+    if (prof) LOG_SVC_INFO("SiteSentry: white balance fixed on profile %s, %u K", prof, (unsigned)prof_k);
+}
+
 static void do_report_health(const ss_command_t *c)
 {
     /* the ack goes in the check-in this asks for, with the fresh health */
@@ -1115,13 +1197,17 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
     /* us-v4.3.1-10: the encoder's numbers, while it runs (waits up to 200 ms for a frame; not under the lock) */
     ss_venc_report_t video;
     enc_get_video_report(&video);
+    /* us-v4.3.1-11: the image setting, and the ISP's numbers while the camera runs (not under the lock) */
+    ss_image_report_t image;
+    ss_image_glue_report(&image);
+    bool image_set = ss_image_glue_is_set();
     if (!lock()) return;
     state_load_locked();
     ss_ledger_add_to_upload(&g_ss.ledger, root, sent);
     /* what the camera is doing, so staff can see it (the portal may ignore it) */
     if (g_ss.have_schedule || g_ss.detect.enabled || g_ss.checkin.enabled || g_ss.guard_tripped ||
         ss_live_glue_state() != SS_LIVE_OFF || ss_wake_glue_state() != SS_WAKE_OFF ||
-        video.running || g_ss.video != SS_VIDEO_STANDARD) {
+        video.running || g_ss.video != SS_VIDEO_STANDARD || image.running || image_set) {
         cJSON *st = cJSON_CreateObject();
         if (st) {
             int armed = g_ss.armed_cache;
@@ -1147,6 +1233,8 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
             /* us-v4.3.1-10: the setting, and the encoder's numbers while it runs */
             cJSON_AddStringToObject(st, "video_quality", ss_video_quality_name(g_ss.video));
             ss_venc_report_json(st, &video);
+            /* us-v4.3.1-11: white balance, anti-flicker, the exposure and the sensor's frame rate */
+            ss_image_report_json(st, &image);
             cJSON_AddItemToObject(root, "sitesentry", st);
         }
     }
@@ -1253,6 +1341,7 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
         case SS_CMD_LIVE_STREAM: do_live_stream(c); break;
         case SS_CMD_SET_WAKE: do_set_wake(c); break;
         case SS_CMD_SET_VIDEO: do_set_video(c); break;
+        case SS_CMD_SET_IMAGE: do_set_image(c); break;
         case SS_CMD_CAPTURE:
         case SS_CMD_REBOOT:
             if (!hand_to_task(c)) LOG_SVC_WARN("SiteSentry: command %s not queued, will be retried", c->id);

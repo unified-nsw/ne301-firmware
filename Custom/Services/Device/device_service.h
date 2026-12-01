@@ -238,6 +238,16 @@ aicam_result_t device_service_image_get_config(image_config_t *config);
 aicam_result_t device_service_image_set_config(const image_config_t *config);
 
 /**
+ * @brief SiteSentry fork (us-v4.3.1-11): rebuild the ISP tuning for the image configuration in
+ *        force (the fork's set_image white balance and anti-flicker go in through
+ *        camera_fill_isp_iq_scene) and hot-swap it, as device_service_image_set_config does for
+ *        isp_mode, without changing or saving the image configuration. A stopped camera takes it at
+ *        its next start.
+ * @return aicam_result_t Operation result
+ */
+aicam_result_t device_service_image_reapply_isp(void);
+
+/**
  * @brief Reload ISP tuning block from JSON/NVS into the device service cache (e.g. after HTTP import).
  */
 aicam_result_t device_service_reload_isp_config_from_storage(void);

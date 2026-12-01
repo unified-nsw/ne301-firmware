@@ -10,6 +10,8 @@
 #include "isp_param_conf.h"
 #include "isp_api.h"
 #include "isp_core.h"
+#include "ss_image_glue.h"       /* SiteSentry fork (us-v4.3.1-11): set_image on the ISP */
+#include "ss_image_isp.h"
 
 // Constant definitions
 #define CAMERA_TASK_DELAY_MS            0
@@ -592,6 +594,10 @@ void camera_fill_isp_iq_scene(cam_iq_scene_t scene, ISP_IQParamTypeDef *out_iq)
             out_iq->statAreaStatic.YSize = 1329U;
         }
     }
+    /* SiteSentry fork (us-v4.3.1-11): the set_image white balance preset and anti-flicker (50 Hz
+     * when never set) on the built-in indoor and outdoor tunings. The installer's custom tuning
+     * does not come through here and is never changed. */
+    ss_image_glue_overlay(out_iq);
 }
 
 #define CAMERA_ISP_COEFF_UNIT   100000000
@@ -693,17 +699,48 @@ int camera_apply_isp_iq_runtime(ISP_HandleTypeDef *hIsp, ISP_IQParamTypeDef *iq)
     /* AEC/AWB-managed blocks — only apply when algorithms are off.
        Mirror ISP_Start() conditions: gain/colorConv only when AWB disabled. */
     if (!iq->AWBAlgo.enable) {
+        /* SiteSentry fork (us-v4.3.1-11): when the automatic white balance was running, the gains and
+           matrix in the ISP are its own, not the cached fixed ones, so write them even if equal. */
+        aicam_bool_t awb_was_on = cached->AWBAlgo.enable ? AICAM_TRUE : AICAM_FALSE;
         if (iq->ispGainStatic.enable &&
-            memcmp(&iq->ispGainStatic, &cached->ispGainStatic, sizeof(iq->ispGainStatic)) != 0) {
+            (awb_was_on || memcmp(&iq->ispGainStatic, &cached->ispGainStatic, sizeof(iq->ispGainStatic)) != 0)) {
             ISP_SVC_ISP_SetGain(hIsp, &iq->ispGainStatic);
             cached->ispGainStatic = iq->ispGainStatic;
         }
         if (iq->colorConvStatic.enable &&
-            memcmp(&iq->colorConvStatic, &cached->colorConvStatic, sizeof(iq->colorConvStatic)) != 0) {
+            (awb_was_on || memcmp(&iq->colorConvStatic, &cached->colorConvStatic, sizeof(iq->colorConvStatic)) != 0)) {
             ISP_SVC_ISP_SetColorConv(hIsp, &iq->colorConvStatic);
             cached->colorConvStatic = iq->colorConvStatic;
         }
         cached->AWBAlgo.enable = 0;
+        /* a white balance preset: note its colour temperature as ISP_SetWBRefMode does, for
+           GET /api/v1/isp/awb */
+        {
+            int p = ss_image_iq_manual_profile(iq);
+            if (p >= 0) {
+                (void)ISP_SVC_Misc_SetWBRefMode(hIsp, iq->AWBAlgo.referenceColorTemp[p]);
+            }
+        }
+    } else if (!cached->AWBAlgo.enable) {
+        /* SiteSentry fork (us-v4.3.1-11): back to automatic white balance (a preset set back to
+           auto, or grayscale turned off). CamThink left the algorithm off and the old fixed gains
+           and matrix (or grayscale's) in place until the next restart. Start from what a fresh start
+           in auto has (gain stage and matrix off, as ISP_Start leaves them) and restart the
+           algorithm with this tuning's profiles, as ST's tuning tool does (ISP_AWB_ENABLE_RECONFIGURE). */
+        ISP_ISPGainTypeDef off_gain = { 0 };
+        ISP_ColorConvTypeDef off_ccm = { 0 };
+        ISP_SVC_ISP_SetGain(hIsp, &off_gain);
+        ISP_SVC_ISP_SetColorConv(hIsp, &off_ccm);
+        cached->ispGainStatic = iq->ispGainStatic;
+        cached->colorConvStatic = iq->colorConvStatic;
+        cached->AWBAlgo = iq->AWBAlgo;
+        cached->AWBAlgo.enable = ISP_AWB_ENABLE_RECONFIGURE;
+    }
+
+    /* SiteSentry fork (us-v4.3.1-11): anti-flicker was not hot-swapped; the exposure control reads it
+       from the cache at every step (isp_ae_algo.c) */
+    if (iq->AECAlgo.antiFlickerFreq != cached->AECAlgo.antiFlickerFreq) {
+        cached->AECAlgo.antiFlickerFreq = iq->AECAlgo.antiFlickerFreq;
     }
 
     if (memcmp(&iq->AECAlgo.exposureCompensation, &cached->AECAlgo.exposureCompensation,
@@ -1407,6 +1444,9 @@ static void cameraProcess(void *argument)
             //osMutexAcquire(camera->mtx_id, osWaitForever);
             CMW_CAMERA_Run();
             //osMutexRelease(camera->mtx_id);
+            /* SiteSentry fork (us-v4.3.1-11): frames a second, the image log line, and the preset's
+               note for GET /api/v1/isp/awb after a start; in this thread, as the ISP's algorithms */
+            ss_image_glue_frame(CMW_CAMERA_GetISPHandle(), (uint32_t)camera->current_frame_id);
 #endif
         }
         // if (g_camera.current_frame_id % 30 == 0) {

@@ -1475,6 +1475,26 @@ aicam_result_t device_service_image_set_config(const image_config_t *config)
     return AICAM_OK;
 }
 
+aicam_result_t device_service_image_reapply_isp(void)
+{
+    if (!g_device_service.initialized) {
+        return AICAM_ERROR_NOT_INITIALIZED;
+    }
+    if (!g_device_service.camera_initialized || !g_device_service.camera_device) {
+        return AICAM_OK;   /* built with the new setting at the camera's next start */
+    }
+    ISP_IQParamTypeDef iq = {0};
+    device_service_build_isp_iq_param(&g_device_service.camera_config.image_config, &iq);
+    aicam_result_t result = device_ioctl(g_device_service.camera_device,
+                                         CAM_CMD_APPLY_ISP_IQ,
+                                         (uint8_t *)&iq,
+                                         sizeof(ISP_IQParamTypeDef));
+    if (result != AICAM_OK) {
+        LOG_SVC_ERROR("Failed to re-apply ISP IQ: %d", result);
+    }
+    return result;
+}
+
 aicam_result_t device_service_reload_isp_config_from_storage(void)
 {
     if (!g_device_service.initialized) {
