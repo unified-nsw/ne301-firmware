@@ -341,3 +341,45 @@ the camera's own configuration** (`config-ccm-psk-tls1_2.h` and the `-DMBEDTLS_*
 P-256 PKA) are software, the PKA through a P-256 stand-in (`host_pka_p256.c`). Built with 9006's
 `ecdsa_alt.c` and `ecdh_alt.c`, 26 of the chain checks fail with verify flags 0x8, as the bench
 camera did. Commits made inside the image, with CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-8 (2026-12-01)
+
+Branch `sitesentry` at commit `4800d43` (the release commit; the commit after it is
+documentation only), built the same way from a clean tree with `make clean` then
+`make pkg VERSION_BUILD=9008`, behind the build sandbox's proxy: about 3 minutes 20 seconds. No
+warnings (the App is built with `-Werror`). Adds instant wake (`set_wake`, `sitesentry.wake`): a
+mains or solar camera keeps an MQTT-over-TLS connection to the portal's wake server and checks in
+within about a second when woken. The web pages are unchanged: the web package is still
+`1.5.0.9005` (rebuilt, same size).
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9008_pkg.bin` (load this) | 4056352 | `4011dec41f72b57533a3c0f2640bb5f45c167761d389a347a422f9cb36ff5c78` |
+| `ne301_Web_v1.5.0.9005_pkg.bin` (unchanged web pages; a camera with 9005's needs nothing new) | 330304 | `9471b8101389d8f890bf25778e830659f480cdc8d0873b74e5844097c8ded1fd` |
+| `ne301_App.bin` | 4054292 | `9d9707e1deae7d646836628c995d609d521dfbf3d5e523af3d9b53d5b62372da` |
+| `ne301_Web.bin` | 329280 | `cf8cdcdf97ca5e7a994c700d931dc04b714b8a685337b08c55d59543427e27ff` |
+
+The App grew by 10,656 bytes over 9007 (from the link map: `ss_wake.o` 4.7 KB, `ss_wake_glue.o`
+2.7 KB, `ss_wake_mqtt.o` 1.8 KB, the rest the command in `ss_proto.c` and the hooks in
+`ss_service.c`; CamThink's MQTT client and TLS layer were already linked for the stock MQTT
+service). It may use 4,193,280 bytes, so 138,988 bytes (about 136 KB) are left. New fixed memory:
+about 0.9 KB of internal RAM and the wake task's 8 KB stack in PSRAM. While the wake is connected:
+about 125 KB from the PSRAM pool (measured on the build computer) and the MQTT client task's 16 KB
+stack from the FreeRTOS compatibility heap, all freed while it is not connected (see "Instant wake
+(9008)" in `docs/SITESENTRY.md`). `Script/verify_ota_package.py` passes on both packages (it
+prints the App as `4.3.1.48`, the low byte of 9008; the description carries the full
+`4.3.1.9008`).
+
+Host-side tests at the same commit (`make -C Custom/Services/SiteSentry/test`, about 3 minutes):
+211 arming checks, 121 command checks, 1611 OSD and power checks, the label call-site check, 52
+check-in checks, 297 clip checks (301 with the real stream), the real H.264 clip checks, 283 live
+stream checks, **334 instant wake checks (new)**, 8 TLS checks, 80 certificate chain checks, 7
+RTMPS certificate checks, 5 RTMP and RTMPS publishing checks and **52 instant wake end to end
+checks (new)**, all passing. The end to end checks build CamThink's MQTT client
+(`ms_mqtt_client.c`, `mqtt_outbox.c`), its TLS layer (`ms_network.c`) and the Paho packet code for
+the computer, with mbedTLS in the camera's configuration and the camera's eight built-in roots, and
+run them against mosquitto over TLS with a test CA; only the RTOS calls are stand-ins
+(`test/wake_shim/`, pthreads, with recursive mutexes as ThreadX's are). They need `mosquitto` and
+`mosquitto_passwd` (Ubuntu: `apt-get install mosquitto mosquitto-clients`; skipped without them),
+`python3`, and `valgrind` for the leak check (skipped without it). Commits made inside the image,
+with CamThink's commit hooks on.
