@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc image
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc image awb imagesites
 all: test
-test: arming proto osd osdsites checkin clip clipmp4 live wake venc image tls chains rtmps wakee2e
+test: arming proto osd osdsites checkin clip clipmp4 live wake venc image awb imagesites tls chains rtmps wakee2e
 
 $(B):
 	@mkdir -p $(B)
@@ -193,6 +193,31 @@ $(B)/image_test: image_test.c $(SS)/ss_image_isp.c $(SS)/ss_image_isp.h $(PROTO_
 image: $(B)/image_test
 	@echo "== Image colour and exposure (us-v4.3.1-11) =="
 	@$(B)/image_test
+
+# ---------- automatic white balance that starts (us-v4.3.1-12) ----------
+# ST's own automatic white balance run frame by frame on the camera's tuning as wb auto gives it:
+# ISP_Algo_AWB_Process (isp_algo.c), isp_awb_algo.c and ISP_SVC_Stats_EvaluateUp (cut out of
+# isp_services.c as it is), all unchanged; only the ISP hardware is simulated (awb_test.c).
+ISP_SVCS  := $(ISP)/isp/Src/isp_services.c
+$(B)/isp_st/evaluate_up.c: $(ISP_SVCS) | $(B)
+	@mkdir -p $(B)/isp_st
+	@{ echo '#include "isp_services.h"'; sed -n '/^ISP_StatusTypeDef ISP_SVC_Stats_EvaluateUp(/,/^}/p' $<; } > $@
+	@grep -q 'Revert gain' $@ || { echo "ISP_SVC_Stats_EvaluateUp was not found in $<"; rm -f $@; exit 1; }
+$(B)/isp_st/evaluate_up.o: $(B)/isp_st/evaluate_up.c
+	@$(CC) -std=gnu11 -O1 -w $(ISP_INC) -c $< -o $@
+
+$(B)/awb_test: awb_test.c $(SS)/ss_image_isp.c $(SS)/ss_image_isp.h $(PROTO_DEPS) $(B)/iq_camera.inc $(B)/iq_st_judge.inc \
+		$(B)/isp_st/isp_awb_algo.o $(B)/isp_st/isp_algo.o $(B)/isp_st/evaluate_up.o isp_shim/isp_conf.h | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) $(ISP_INC) awb_test.c $(SS)/ss_image_isp.c $(PROTO_SRCS) \
+		$(B)/isp_st/isp_awb_algo.o $(B)/isp_st/isp_algo.o $(B)/isp_st/evaluate_up.o -lm -o $@
+
+awb: $(B)/awb_test
+	@echo "== Automatic white balance on the camera's tuning (us-v4.3.1-12) =="
+	@$(B)/awb_test
+
+# the white balance list is changed only for the built-in tunings: never on the installer's custom one
+imagesites:
+	@sh image_sites.sh $(ROOT)
 
 # the real connection: CamThink's MQTT client and TLS layer, the fork's ss_wake_mqtt.c and
 # ss_wake.c, mbedTLS with the camera's configuration; only the RTOS calls are wake_shim/.

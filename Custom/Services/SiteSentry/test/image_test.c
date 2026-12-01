@@ -13,7 +13,9 @@
  *   1. ISP_AWB_Init refuses the camera's tuning (ISP_ERR_AWB): the automatic white balance never
  *      starts, so no white balance is applied at all.
  *   2. the exposure control never sets an exposure longer than one frame at 30 fps.
- * Not part of the firmware.
+ * us-v4.3.1-12: wb auto now gives the automatic white balance only the measured profiles
+ * (A, TL84, D50), which ST's ISP_AWB_Init accepts; the presets and the custom tuning are as in 9011.
+ * awb_test.c runs ST's algorithm frame by frame on it. Not part of the firmware.
  */
 #include <stdio.h>
 #include <string.h>
@@ -369,8 +371,9 @@ static void test_overlay(void)
     ISP_IQParamTypeDef iq = ISP_IQParamCacheInit_IMX335;
     ss_image_cfg_t cfg; ss_image_defaults(&cfg);
     CHECK(ss_image_overlay_iq(&iq, &cfg) == -1 && iq.AWBAlgo.enable == 1 && iq.ispGainStatic.enable == 0 &&
-          iq.colorConvStatic.enable == 0 && iq.AECAlgo.antiFlickerFreq == ANTIFLICKER_50HZ,
-          "never set: automatic white balance as stock, anti-flicker 50");
+          iq.colorConvStatic.enable == 0 && iq.AECAlgo.antiFlickerFreq == ANTIFLICKER_50HZ &&
+          iq.AWBAlgo.referenceColorTemp[3] == 0,
+          "never set: automatic white balance on (its list ending at D50, 9012), anti-flicker 50");
     CHECK(ss_image_iq_manual_profile(&iq) == -1, "auto reads back as no profile");
 
     /* grayscale (camera_apply_grayscale_iq) after a preset: not read back as a profile */
@@ -386,6 +389,128 @@ static void test_overlay(void)
     CHECK(ss_image_overlay_iq(&bare, &cfg) == -1 && bare.AWBAlgo.enable == 1 && bare.AECAlgo.antiFlickerFreq == 60,
           "no profile: white balance untouched");
     CHECK(ss_image_overlay_iq(NULL, &cfg) == -1 && ss_image_overlay_iq(&bare, NULL) == -1, "NULLs");
+}
+
+/* ---------- us-v4.3.1-12: the list automatic white balance is given ---------- */
+
+static bool same_profile(const ISP_AWBAlgoTypeDef *x, int i, const ISP_AWBAlgoTypeDef *y, int j)
+{
+    return strcmp(x->label[i], y->label[j]) == 0 && x->referenceColorTemp[i] == y->referenceColorTemp[j] &&
+           x->ispGainR[i] == y->ispGainR[j] && x->ispGainG[i] == y->ispGainG[j] && x->ispGainB[i] == y->ispGainB[j] &&
+           memcmp(x->coeff[i], y->coeff[j], sizeof(x->coeff[i])) == 0 &&
+           memcmp(x->referenceRGB[i], y->referenceRGB[j], sizeof(x->referenceRGB[i])) == 0;
+}
+
+static bool slot_free(const ISP_AWBAlgoTypeDef *a, int i)
+{
+    static const int32_t zero_ccm[3][3];
+    static const uint8_t zero_rgb[3];
+    return a->referenceColorTemp[i] == 0 && a->ispGainR[i] == 0 && a->ispGainG[i] == 0 && a->ispGainB[i] == 0 &&
+           memcmp(a->coeff[i], zero_ccm, sizeof(zero_ccm)) == 0 && memcmp(a->referenceRGB[i], zero_rgb, 3) == 0;
+}
+
+static void test_auto_list(void)
+{
+    printf("== 9012: the profiles automatic white balance is given (wb auto, built-in tunings) ==\n");
+    const ISP_IQParamTypeDef *cam = &ISP_IQParamCacheInit_IMX335;
+    char dropped[48], why[64];
+
+    /* the camera's tuning, as camera_fill_isp_iq_scene gives it for wb auto (never set) */
+    ISP_IQParamTypeDef iq = *cam;
+    ss_image_cfg_t cfg; ss_image_defaults(&cfg);
+    CHECK(ss_image_overlay_iq(&iq, &cfg) == -1, "auto picks no profile");
+    const ISP_AWBAlgoTypeDef *a = &iq.AWBAlgo;
+    CHECK(same_profile(a, 0, &cam->AWBAlgo, 0) && same_profile(a, 1, &cam->AWBAlgo, 1) &&
+          same_profile(a, 2, &cam->AWBAlgo, 2), "A, TL84 and D50 as CamThink has them, every number unchanged");
+    CHECK(slot_free(a, 3) && strcmp(a->label[3], "Free slot") == 0, "D65's slot is a free slot: the list ends at D50");
+    CHECK(slot_free(a, 4) && same_profile(a, 4, &cam->AWBAlgo, 4), "the fifth slot as it was");
+    CHECK(a->enable == 1 && iq.ispGainStatic.enable == 0 && iq.colorConvStatic.enable == 0,
+          "automatic white balance on, fixed gains and matrix off, as stock");
+    ISP_AWBAlgoTypeDef st = *a;
+    CHECK(ISP_AWB_Init(&st) == ISP_OK, "ST's ISP_AWB_Init accepts it (9011: ISP_ERR_AWB)");
+    CHECK(ss_image_iq_awb_check(&iq, why, sizeof(why)) && why[0] == '\0', "the fork's check agrees: awb_ok true");
+    /* nothing else in the tuning moves */
+    ISP_IQParamTypeDef ref = *cam;
+    ISP_IQParamTypeDef cmp = iq;
+    cmp.AWBAlgo = ref.AWBAlgo;
+    cmp.AECAlgo.antiFlickerFreq = ref.AECAlgo.antiFlickerFreq;
+    CHECK(memcmp(&cmp, &ref, sizeof(cmp)) == 0, "only the white balance list and anti-flicker change");
+
+    /* the function itself */
+    iq = *cam;
+    CHECK(ss_image_iq_awb_drop_unreferenced(&iq, dropped, sizeof(dropped)) == 1 && strcmp(dropped, "D65 (6500 K)") == 0,
+          "one left out: \"%s\"", dropped);
+    CHECK(ss_image_iq_awb_drop_unreferenced(&iq, dropped, sizeof(dropped)) == 0 && dropped[0] == '\0',
+          "a second time: nothing more");
+    ISP_IQParamTypeDef judge = IQ_ST_JUDGE, minil = IQ_ST_MINILBOX;
+    CHECK(ss_image_iq_awb_drop_unreferenced(&judge, dropped, sizeof(dropped)) == 0 &&
+          memcmp(&judge, &IQ_ST_JUDGE, sizeof(judge)) == 0 &&
+          ss_image_iq_awb_drop_unreferenced(&minil, dropped, sizeof(dropped)) == 0 &&
+          memcmp(&minil, &IQ_ST_MINILBOX, sizeof(minil)) == 0, "ST's two tunings (all measured): untouched");
+
+    /* an unmeasured profile in the middle: taken out, the later ones move up */
+    iq = *cam;
+    memset(iq.AWBAlgo.referenceRGB[1], 0, 3);   /* TL84 unmeasured too */
+    CHECK(ss_image_iq_awb_drop_unreferenced(&iq, dropped, sizeof(dropped)) == 2 &&
+          strcmp(dropped, "TL84 (4000 K), D65 (6500 K)") == 0, "two left out: \"%s\"", dropped);
+    CHECK(same_profile(&iq.AWBAlgo, 0, &cam->AWBAlgo, 0) && same_profile(&iq.AWBAlgo, 1, &cam->AWBAlgo, 2) &&
+          slot_free(&iq.AWBAlgo, 2) && slot_free(&iq.AWBAlgo, 3), "A then D50, then free slots");
+    st = iq.AWBAlgo;
+    CHECK(ISP_AWB_Init(&st) == ISP_OK, "and ST's code starts on it");
+    iq = *cam;
+    uint32_t t4[5] = { 2856, 4000, 5000, 6500, 7500 };
+    memcpy(iq.AWBAlgo.referenceColorTemp, t4, sizeof(t4));
+    iq.AWBAlgo.ispGainR[4] = 1; iq.AWBAlgo.referenceRGB[4][0] = 30; iq.AWBAlgo.referenceRGB[4][1] = 66; iq.AWBAlgo.referenceRGB[4][2] = 60;
+    snprintf(iq.AWBAlgo.label[4], 32, "X");
+    CHECK(ss_image_iq_awb_drop_unreferenced(&iq, NULL, 0) == 1 && same_profile(&iq.AWBAlgo, 3, &cam->AWBAlgo, 3) == false &&
+          iq.AWBAlgo.referenceColorTemp[3] == 7500 && strcmp(iq.AWBAlgo.label[3], "X") == 0 && slot_free(&iq.AWBAlgo, 4),
+          "a profile after the unmeasured one moves up into its slot");
+
+    /* what is not taken out */
+    iq = *cam;
+    iq.AWBAlgo.referenceRGB[3][0] = 40; iq.AWBAlgo.referenceRGB[3][2] = 30;   /* green missing: damaged, not unmeasured */
+    CHECK(ss_image_iq_awb_drop_unreferenced(&iq, dropped, sizeof(dropped)) == 0 && iq.AWBAlgo.referenceColorTemp[3] == 6500,
+          "a reference with one zero is not \"unmeasured\": kept");
+    st = iq.AWBAlgo;
+    CHECK(ISP_AWB_Init(&st) == ISP_ERR_AWB && !ss_image_iq_awb_check(&iq, why, sizeof(why)) &&
+          strcmp(why, "profile D65 (6500 K) has no reference colour") == 0, "so it is still refused and reported: %s", why);
+    iq = *cam;
+    for (int i = 0; i < 5; i++) memset(iq.AWBAlgo.referenceRGB[i], 0, 3);
+    ISP_IQParamTypeDef before = iq;
+    CHECK(ss_image_iq_awb_drop_unreferenced(&iq, dropped, sizeof(dropped)) == 0 && memcmp(&iq, &before, sizeof(iq)) == 0,
+          "none measured: left alone (reported as it is, not as \"no profiles\")");
+    CHECK(!ss_image_iq_awb_check(&iq, why, sizeof(why)) && strcmp(why, "profile A (2856 K) has no reference colour") == 0,
+          "%s", why);
+    CHECK(ss_image_iq_awb_drop_unreferenced(NULL, dropped, sizeof(dropped)) == 0 && dropped[0] == '\0', "NULL");
+    iq = *cam;
+    char tiny[6];
+    CHECK(ss_image_iq_awb_drop_unreferenced(&iq, tiny, sizeof(tiny)) == 1 && strlen(tiny) < sizeof(tiny),
+          "a small buffer is cut short, not overrun");
+
+    /* the presets keep every profile: daylight is still D65, as in 9011 */
+    const ss_wb_t wb[] = { SS_WB_WARM, SS_WB_OFFICE, SS_WB_NEUTRAL, SS_WB_DAYLIGHT };
+    for (int i = 0; i < 4; i++) {
+        iq = *cam;
+        ss_image_defaults(&cfg); cfg.wb = wb[i]; cfg.wb_set = true;
+        int p = ss_image_overlay_iq(&iq, &cfg);
+        CHECK(p == i && memcmp(&iq.AWBAlgo.label, &cam->AWBAlgo.label, sizeof(iq.AWBAlgo.label)) == 0 &&
+              memcmp(iq.AWBAlgo.referenceColorTemp, cam->AWBAlgo.referenceColorTemp, sizeof(iq.AWBAlgo.referenceColorTemp)) == 0 &&
+              memcmp(iq.AWBAlgo.referenceRGB, cam->AWBAlgo.referenceRGB, sizeof(iq.AWBAlgo.referenceRGB)) == 0,
+              "%s: %s, every profile kept", ss_wb_name(wb[i]), cam->AWBAlgo.label[p < 0 ? 0 : p]);
+    }
+    iq = *cam;
+    ss_image_defaults(&cfg); cfg.wb = SS_WB_DAYLIGHT; cfg.wb_set = true;
+    ss_image_overlay_iq(&iq, &cfg);
+    CHECK(iq.ispGainStatic.ispGainR == 245000000 && iq.ispGainStatic.ispGainB == 155000000 &&
+          ss_image_iq_pick_profile(cam, SS_WB_DAYLIGHT) == 3, "daylight: D65's gains 2.45, 1.00, 1.55 as in 9011");
+
+    /* the installer's custom tuning never goes through the overlay (image_sites.sh checks the
+     * code): one saved from a 9011 camera, with D65 unmeasured, is still refused and reported */
+    ISP_IQParamTypeDef custom = *cam;
+    st = custom.AWBAlgo;
+    CHECK(ISP_AWB_Init(&st) == ISP_ERR_AWB && !ss_image_iq_awb_check(&custom, why, sizeof(why)) &&
+          strcmp(why, "profile D65 (6500 K) has no reference colour") == 0,
+          "a custom tuning as it is: awb_ok false, \"%s\"", why);
 }
 
 /* ---------- ST's exposure control on the camera's tuning ---------- */
@@ -519,6 +644,7 @@ int main(void)
     test_profiles();
     test_awb_check();
     test_overlay();
+    test_auto_list();
     test_exposure();
     test_report();
     if (failures) printf("%d of %d image checks FAILED\n", failures, checks);
