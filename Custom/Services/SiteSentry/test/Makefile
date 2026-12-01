@@ -177,8 +177,13 @@ $(B)/wake_e2e: wake_e2e.c $(B)/gen_ca.h wake_shim/freertos_shim.c $(SS)/ss_wake_
 	@$(CC) $(CFLAGS) $(WAKE_INC) -I$(B) $(MBED_CFG) wake_e2e.c wake_shim/freertos_shim.c $(SS)/ss_wake_mqtt.c $(SS)/ss_wake.c \
 	  $(SS)/ss_power.c $(SS)/ss_tls_why.c $(CJSON_DIR)/cJSON.c $(WAKE_CAM_OBJS) $(MBED_OBJS) $(MBED_LIBS) -lm -o $@
 
+# us-v4.3.1-9: the same against NanoMQ 0.25.7, the portal's wake server (NANOMQ=<path to the
+# nanomq binary>; skipped when it is not found)
+NANOMQ    ?= $(shell command -v nanomq 2>/dev/null)
+
 wakee2e: $(B)/wake_e2e
 	@sh wake_e2e.sh $(abspath $(B)/wake_e2e) $(abspath $(B)/wake)
+	@sh wake_nanomq.sh $(abspath $(B)/wake_e2e) $(abspath $(B)/nanomq) "$(NANOMQ)"
 
 # ---------- the on-screen display (OSD) and the power override ----------
 # -O2 here so the cost printed is close to the camera's own build (-O2 as well)

@@ -142,6 +142,14 @@ const char *ss_wake_state_name(ss_wake_state_t s);
 #define SS_WAKE_WHY_MEMORY    "not enough memory on the camera for instant wake"
 #define SS_WAKE_WHY_FAILED    "instant wake could not start"
 
+/**
+ * A SUBACK return code that refuses the subscription: 0x80 or above. MQTT 3.1.1 has only 0x80
+ * ("failure"); MQTT 5 reason codes 0x80 and up are all refusals, and some brokers send those on
+ * 3.1.1 too (NanoMQ 0.25.7 answers a subscription its access list refuses with 0x87, "not
+ * authorized"). 0x00 to 0x02 are the granted QoS.
+ */
+bool ss_wake_suback_refused(uint8_t code);
+
 /** What the MQTT connection is doing, as the glue sees it. */
 typedef enum {
     SS_WAKE_LINK_NONE = 0,      /* no client running */

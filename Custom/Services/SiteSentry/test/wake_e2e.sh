@@ -103,10 +103,15 @@ else echo "  FAIL  no subscription in the broker log"; fail=1; fi
 
 run "Instant wake: a wrong wake key" connect "$DIR/ca.pem" localhost $P "$CAM" "${KEY2}" "$TOPIC" "the wake server refused the camera's login"
 run "Instant wake: another camera's topic (mosquitto's access list)" foreign "$DIR/ca.pem" localhost $P "$CAM" "$KEY" "ss/$CAM2/wake" $PP portal "$PKEY"
-python3 "$HERE/wake_fake_broker.py" $PF "$DIR/srv.pem" "$DIR/srv.key" &
-sleep 1
-run "Instant wake: a server that refuses the subscription (SUBACK 0x80)" connect "$DIR/ca.pem" localhost $PF "$CAM" "$KEY" "$TOPIC" "the wake server refused the camera's topic"
-wait
+for code in 80 87 8F 00 01 02; do
+  python3 "$HERE/wake_fake_broker.py" $PF "$DIR/srv.pem" "$DIR/srv.key" $code &
+  sleep 1
+  case $code in
+    8*) run "Instant wake: a server that refuses the subscription (SUBACK 0x$code)" connect "$DIR/ca.pem" localhost $PF "$CAM" "$KEY" "$TOPIC" "the wake server refused the camera's topic" ;;
+    *)  run "Instant wake: a server that grants the subscription (SUBACK 0x$code)" connect "$DIR/ca.pem" localhost $PF "$CAM" "$KEY" "$TOPIC" connected ;;
+  esac
+  wait
+done
 run "Instant wake: a certificate from an unknown root" connect "$DIR/ca.pem" localhost $PO "$CAM" "$KEY" "$TOPIC" "the wake server's certificate was refused (not from a trusted root)"
 run "Instant wake: a certificate for another name" connect "$DIR/ca.pem" localhost $PN "$CAM" "$KEY" "$TOPIC" "the wake server's certificate was refused (wrong host name)"
 run "Instant wake: no server" connect "$DIR/ca.pem" localhost 48899 "$CAM" "$KEY" "$TOPIC" "could not reach the wake server"
@@ -131,6 +136,8 @@ sleep 1
 export WAKE_BROKER_STOP="kill \$(cat $DIR/lost.pid) && sleep 0.2"
 export WAKE_BROKER_START="mosquitto -c $DIR/lost.conf -d"
 run "Instant wake: the wake server goes away and comes back" lost "$DIR/ca.pem" localhost $PL "$CAM" "$KEY" "$TOPIC"
+export WAKE_INTRUDER="mosquitto_sub -h localhost -p $P --cafile $DIR/ca.pem -u $CAM -P not-the-key-0123456789 -i $CAM -t x -C 1 -W 2 >/dev/null 2>&1"
+run "Instant wake: a refused login with the camera's client id" takeover "$DIR/ca.pem" localhost $P "$CAM" "$KEY" "$TOPIC"
 [ -s lost.pid ] && kill "$(cat lost.pid)" 2>/dev/null
 pkill -f "mosquitto -c main.conf" 2>/dev/null
 

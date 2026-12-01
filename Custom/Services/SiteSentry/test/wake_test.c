@@ -481,6 +481,19 @@ static void test_states(void)
     CHECK(strcmp(cr, SS_WAKE_WHY_CERT) == 0, "no flags: %s", cr);
 }
 
+static void test_suback(void)
+{
+    printf("== instant wake: SUBACK return codes ==\n");
+    CHECK(!ss_wake_suback_refused(0x00) && !ss_wake_suback_refused(0x01) && !ss_wake_suback_refused(0x02),
+          "0x00, 0x01, 0x02: granted");
+    CHECK(ss_wake_suback_refused(0x80), "0x80 (MQTT 3.1.1 failure): refused");
+    CHECK(ss_wake_suback_refused(0x87), "0x87 (not authorized, NanoMQ 0.25.7): refused");
+    CHECK(ss_wake_suback_refused(0x8F), "0x8F (topic filter invalid): refused");
+    int refused = 0;
+    for (int c = 0; c < 256; c++) if (ss_wake_suback_refused((uint8_t)c)) refused++;
+    CHECK(refused == 128 && ss_wake_suback_refused(0xFF) && !ss_wake_suback_refused(0x7F), "every code from 0x80 up refused, none below");
+}
+
 static void test_backoff(void)
 {
     printf("== instant wake: reconnect back-off (5 s, 10 s, 30 s, then every 60 s) ==\n");
@@ -638,6 +651,7 @@ int main(void)
     test_mask();
     test_gate();
     test_states();
+    test_suback();
     test_backoff();
     test_coalesce();
     if (failures == 0) printf("All %d instant wake checks passed\n", checks);

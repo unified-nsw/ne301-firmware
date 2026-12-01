@@ -435,6 +435,34 @@ static int run_lost(char **av)
     return 0;
 }
 
+/* someone else logs in with the camera's client id and a wrong key ($WAKE_INTRUDER). Some brokers
+ * (NanoMQ 0.25.7) drop the camera's own connection for it; either way the camera must be connected
+ * again after its back-off */
+static int run_takeover(char **av)
+{
+    camera_start(av[1], av[2], atoi(av[3]), av[4], av[5], av[6]);
+    char reason[SS_WAKE_REASON_LEN];
+    CHECK(wait_settled(25000, reason, sizeof(reason)) == SS_WAKE_CONNECTED, "connected");
+    const char *intruder = getenv("WAKE_INTRUDER");
+    if (!intruder) { CHECK(0, "WAKE_INTRUDER set"); camera_stop(); return 1; }
+    int n0 = g_notices;
+    if (system(intruder) != 0) { /* the refused login itself fails, as it should */ }
+    bool dropped = false;
+    for (int i = 0; i < 40; i++) {
+        usleep(50000);
+        if (state_now(NULL, 0) != SS_WAKE_CONNECTED || g_notices != n0) { dropped = true; break; }
+    }
+    char r2[SS_WAKE_REASON_LEN];
+    state_now(r2, sizeof(r2));
+    printf("        a refused login with the camera's client id %s the camera's connection%s%s\n",
+           dropped ? "dropped" : "did not drop", dropped ? ": " : "", dropped ? r2 : "");
+    ss_wake_state_t s = SS_WAKE_FAILED;
+    for (int i = 0; i < 300 && s != SS_WAKE_CONNECTED; i++) { usleep(50000); s = state_now(NULL, 0); }
+    CHECK(s == SS_WAKE_CONNECTED, "connected again after the back-off (fails safe)");
+    camera_stop();
+    return 0;
+}
+
 /* for valgrind: connect, 3 wakes, 6 rounds of off and on, stop; everything must be freed */
 static int run_rounds(char **av)
 {
@@ -492,6 +520,7 @@ int main(int ac, char **av)
     else if (ac == 8 && strcmp(av[1], "lost") == 0) r = run_lost(av + 1);
     else if (ac == 11 && strcmp(av[1], "foreign") == 0) r = run_foreign(av + 1);
     else if (ac == 11 && strcmp(av[1], "rounds") == 0) r = run_rounds(av + 1);
+    else if (ac == 8 && strcmp(av[1], "takeover") == 0) r = run_takeover(av + 1);
     else {
         fprintf(stderr, "usage: see the top of wake_e2e.c\n");
         return 2;

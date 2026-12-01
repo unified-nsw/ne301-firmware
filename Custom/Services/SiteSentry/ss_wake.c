@@ -184,6 +184,11 @@ const char *ss_wake_gate(ss_power_t effective, bool stays_awake, bool safe_mode,
     return NULL;
 }
 
+bool ss_wake_suback_refused(uint8_t code)
+{
+    return code >= 0x80;
+}
+
 /* ---------- the state machine ---------- */
 
 const char *ss_wake_state_name(ss_wake_state_t s)

@@ -96,8 +96,9 @@ static void on_event(ms_mqtt_event_data_t *ev, void *user_arg)
         break;
     }
     case MQTT_EVENT_SUBSCRIBED:
-        /* SUBACK return code: 0x80 is a refusal (the server's access list) */
-        if (ev->data_len >= 1 && ev->data && ev->data[0] == 0x80) went_down(SS_WAKE_WHY_TOPIC);
+        /* SUBACK return code: 0x80 or above is a refusal (the server's access list; NanoMQ
+         * 0.25.7 sends 0x87 even on MQTT 3.1.1) */
+        if (ev->data_len >= 1 && ev->data && ss_wake_suback_refused(ev->data[0])) went_down(SS_WAKE_WHY_TOPIC);
         else if (g_wm.link == SS_WAKE_LINK_CONNECTING) g_wm.link = SS_WAKE_LINK_UP;
         break;
     case MQTT_EVENT_DATA:
