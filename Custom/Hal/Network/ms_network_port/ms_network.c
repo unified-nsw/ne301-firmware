@@ -6,6 +6,7 @@
 #include "mbedtls/debug.h"
 #include "Log/debug.h"
 #include "ms_network.h"
+#include "ss_tls_why.h"   /* SiteSentry fork: refused certificate reasons in words */
 
 /// @brief Network receive data
 /// @param network_ Network handle
@@ -464,11 +465,14 @@ int ms_network_connect(ms_network_handle_t network, const char *host, uint16_t p
         while ((ret = mbedtls_ssl_handshake(&network->ssl)) != 0) {
             if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
                 LOG_DRV_ERROR("TLS handshake failed(ret = %d).", ret);
-                /* SiteSentry fork: say why when the server's certificate was refused
-                 * (0x04 = wrong host name, 0x08 = not from a trusted root) */
+                /* SiteSentry fork: say why when the server's certificate was refused, in
+                 * words (us-v4.3.1-7) and as mbedTLS's verify flags */
                 if (ret == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
-                    LOG_DRV_ERROR("TLS server certificate refused for %s (verify flags 0x%x).",
-                                  host, (unsigned int)mbedtls_ssl_get_verify_result(&network->ssl));
+                    uint32_t vflags = mbedtls_ssl_get_verify_result(&network->ssl);
+                    char why[SS_TLS_WHY_MAX + 1];
+                    ss_tls_why(vflags, 0, why, sizeof(why));
+                    LOG_DRV_ERROR("TLS server certificate refused for %s: %s (verify flags 0x%x).",
+                                  host, why[0] ? why : "no reason given", (unsigned int)vflags);
                 }
                 ret = NET_ERR_TLS_HANDSHAKE;
                 goto ms_network_connect_end;

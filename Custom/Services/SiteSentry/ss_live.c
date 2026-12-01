@@ -3,6 +3,7 @@
  * @brief SiteSentry fork (us-v4.3.1-6): live_stream, the pure part. See ss_live.h.
  */
 #include "ss_live.h"
+#include "ss_tls_why.h"
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
@@ -305,4 +306,16 @@ bool ss_live_take_notify(ss_live_t *l)
     if (!l || !l->notify) return false;
     l->notify = false;
     return true;
+}
+
+/* SiteSentry fork (us-v4.3.1-7): the certificate reason says why, in a few words */
+void ss_live_cert_reason(uint32_t verify_flags, char *out, size_t n)
+{
+    char why[SS_TLS_WHY_MAX + 1];
+    if (!out || n == 0) return;
+    if (ss_tls_why(verify_flags, 2, why, sizeof(why)) == 0) {
+        snprintf(out, n, "%s", SS_LIVE_WHY_CERT);
+        return;
+    }
+    snprintf(out, n, "%s (%s)", SS_LIVE_WHY_CERT, why);
 }

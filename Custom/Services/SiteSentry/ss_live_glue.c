@@ -105,7 +105,13 @@ static const char *reason_for(rtmp_portal_result_t why, bool tls)
     case RTMP_PORTAL_PUBLISH: return SS_LIVE_WHY_REFUSED;
     case RTMP_PORTAL_VIDEO:   return SS_LIVE_WHY_VIDEO;
     case RTMP_PORTAL_CONNECT:
-        if (tls && ss_rtmps_last_error() == SS_RTMPS_ERR_CERT) return SS_LIVE_WHY_CERT;
+        if (tls && ss_rtmps_last_error() == SS_RTMPS_ERR_CERT) {
+            /* us-v4.3.1-7: with a hint, "... refused (not from a trusted root)". Only the live
+             * video worker task calls this, so one buffer is enough. */
+            static char cert_reason[SS_LIVE_REASON_LEN];
+            ss_live_cert_reason(ss_rtmps_last_verify_flags(), cert_reason, sizeof(cert_reason));
+            return cert_reason;
+        }
         return SS_LIVE_WHY_UNREACHED;
     default:                  return SS_LIVE_WHY_FAILED;
     }

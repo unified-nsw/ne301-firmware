@@ -35,7 +35,9 @@ extern "C" {
 #define SS_STREAM_DURATION_MIN_S   30
 #define SS_STREAM_DURATION_MAX_S   600
 #define SS_STREAM_DURATION_DEFAULT_S 120
-#define SS_LIVE_REASON_LEN       64     /* as SS_REASON_LEN */
+/* live_stream_reason: up to 127 characters (was 64 until us-v4.3.1-6; the portal takes 200).
+ * The certificate reason with its hint is the longest, under 100. */
+#define SS_LIVE_REASON_LEN       128
 /* url + "/" + key, and room for the masked form */
 #define SS_LIVE_FULL_MAX         (SS_LIVE_URL_MAX + 1 + SS_LIVE_KEY_MAX + 1)
 
@@ -140,6 +142,13 @@ ss_live_do_t ss_live_step(ss_live_t *l, uint64_t now_ms, const char *gate, ss_li
 
 /** The worker's connect for job gen ended: ok, or failed with a reason. A stale gen is ignored. */
 void ss_live_result(ss_live_t *l, uint32_t gen, bool ok, const char *reason);
+
+/**
+ * The certificate reason with a hint from the verify flags (ss_tls_why, at most two reasons):
+ * "the video server's certificate was refused (not from a trusted root)". With no flags, just
+ * SS_LIVE_WHY_CERT. out holds SS_LIVE_REASON_LEN.
+ */
+void ss_live_cert_reason(uint32_t verify_flags, char *out, size_t n);
 
 /** True once after the state became on or failed (a check-in tells the portal at once). */
 bool ss_live_take_notify(ss_live_t *l);

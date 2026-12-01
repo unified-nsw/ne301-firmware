@@ -3,6 +3,7 @@
  * @brief SiteSentry fork (us-v4.3.1-6): rtmps:// with the firmware's mbedTLS. See ss_rtmps.h.
  */
 #include "ss_rtmps.h"
+#include "ss_tls_why.h"
 #include <string.h>
 #include <errno.h>
 #include "mbedtls/ssl.h"
@@ -139,8 +140,11 @@ void *ss_rtmps_connect(int fd, const char *host, int timeout_s)
         if (ret == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) {
             g_last_error = SS_RTMPS_ERR_CERT;
             g_last_flags = mbedtls_ssl_get_verify_result(&t->ssl);
-            /* as the webhook's log line: 0x04 wrong host name, 0x08 not from a trusted root */
-            RTMPS_LOG("RTMPS: server certificate refused for %s (verify flags 0x%x)", host, (unsigned int)g_last_flags);
+            /* as the webhook's log line, in words (us-v4.3.1-7) and as flags */
+            char why[SS_TLS_WHY_MAX + 1];
+            ss_tls_why(g_last_flags, 0, why, sizeof(why));
+            RTMPS_LOG("RTMPS: server certificate refused for %s: %s (verify flags 0x%x)", host,
+                      why[0] ? why : "no reason given", (unsigned int)g_last_flags);
         } else {
             g_last_error = SS_RTMPS_ERR_TLS;
             RTMPS_LOG("RTMPS: TLS handshake with %s failed (-0x%x)", host, (unsigned int)-ret);
