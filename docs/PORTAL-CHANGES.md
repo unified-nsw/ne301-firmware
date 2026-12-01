@@ -1,4 +1,4 @@
-# Portal changes needed for SiteSentry firmware us-v4.3.1-10
+# Portal changes needed for SiteSentry firmware us-v4.3.1-11
 
 For the SiteSentry portal team. The firmware fork (`docs/SITESENTRY.md` has the full detail and
 every payload) adds things the portal does not handle yet. Until these are made, a fork camera
@@ -953,3 +953,120 @@ on the camera row; no history table is needed.
 `1`, `true` refused; the reply builder (older `set_video` expired); sent only to us-v4.3.1-10 or
 later; `hd` not offered on `lte`. `parse.ts`: the block with and without `video`, `qp_avg` `null`,
 unknown `video_quality` kept as text, extra fields ignored.
+
+## 17. Image colour and exposure (`set_image`, `sitesentry.image`, us-v4.3.1-11)
+
+The 1 Dec bench picture (a strong yellow-orange cast in an office under white LED panels) has one
+cause the code proves: CamThink's IMX335 tuning stops the automatic white balance from ever
+starting, so no white balance is applied. us-v4.3.1-11 does not change `auto` (it reports the
+problem); it adds white balance presets on the tuning's own profiles, anti-flicker and the Indoor or
+Outdoor choice as one command, and reports what the ISP is doing. The camera side is in
+`docs/SITESENTRY.md`, "Image colour and exposure (9011)". **Everything here is optional**: a portal
+that ignores it gets anti-flicker 50 Hz (the camera's new default) and nothing else changes.
+
+### 1. The command (`src/gateway/types.ts`, `src/commands/validate.ts`, `src/gateway/ne301/reply.ts`)
+
+```json
+{ "id": "<new uuid>", "type": "set_image", "wb": "office" }
+{ "id": "<new uuid>", "type": "set_image", "anti_flicker": "50" }
+{ "id": "<new uuid>", "type": "set_image", "scene": "indoor" }
+{ "id": "<new uuid>", "type": "set_image", "wb": "office", "anti_flicker": "50", "scene": "indoor" }
+```
+
+| Field | Type and values | Left out | Camera's reason when refused |
+|---|---|---|---|
+| `wb` | string: `"auto"`, `"warm"`, `"office"`, `"neutral"`, `"daylight"` (lower case, exactly) | the camera keeps its value (`auto` on a camera never sent it) | "wb must be auto, warm, office, neutral or daylight" |
+| `anti_flicker` | string: `"off"`, `"50"`, `"60"` (a string, not a number) | kept (`"50"` on a camera never sent it) | "anti_flicker must be off, 50 or 60" |
+| `scene` | string: `"indoor"`, `"outdoor"` | kept (the camera's Image Management ISP mode) | "scene must be indoor or outdoor" |
+| `max_exposure` | **not supported**: never send it | | any value: "max_exposure is not supported on this camera" |
+
+- **Every field is optional, at least one is required** ("set_image needs wb, anti_flicker or
+  scene"). It is a partial update: send only what changes. One bad field refuses the whole command
+  and nothing changes. Unknown other fields are ignored.
+- What the presets mean on the IMX335 camera (the camera picks the profile of its sensor tuning
+  nearest the target and reports which in `wb_profile`):
+
+  | `wb` | Target | Profile | Suggested label for staff |
+  |---|---|---|---|
+  | `auto` | | the tuning's automatic white balance (does not start on the IMX335 today) | "Automatic" |
+  | `warm` | about 2850 K | A, 2856 K | "Warm light (incandescent, warm white LED)" |
+  | `office` | about 4000 K | TL84, 4000 K | "Office light (fluorescent, neutral LED panels)" |
+  | `neutral` | about 5000 K | D50, 5000 K | "Neutral daylight" |
+  | `daylight` | about 6500 K | D65, 6500 K | "Daylight, shade, cool white LED" |
+
+- `scene` is the camera's own Image Management ISP mode (indoor = 1, outdoor = 0): the camera's
+  page shows the same value. Indoor adds a contrast curve; Outdoor has less contrast (it is not less
+  sharp). White balance and exposure are the same in both.
+- **The installer's custom tuning**: on a camera whose ISP mode is Custom, `wb` or `anti_flicker`
+  without `scene` is refused, "custom ISP tuning in use: send scene to replace it". Show that to
+  staff as "This camera uses a custom image tuning loaded by the installer. Choose Indoor or Outdoor
+  to replace it." and only send `scene` with it if staff confirm. `sitesentry.image.isp_mode`
+  `custom` tells you beforehand.
+- Other refusals (rare): "the camera's image settings could not be read", "the tuning has no white
+  balance profile for this", "the image settings could not be saved", "the scene could not be set".
+- Acked at once (`ack_command_ids`), on any power source; applied live with no restart; kept across
+  restarts. An older fork camera answers "unknown command": send it only to `fw_version`
+  `us-v4.3.1-11` or later. As with `set_video`, expire an older queued `set_image` for the same
+  camera when a newer one is queued (or merge their fields, newest wins).
+- **Audit**: write the command (who, which camera, the fields) to `audit_log` when staff send it, and
+  its ack or refusal reason when it arrives, as for the other settings commands. The next upload's
+  `sitesentry.image` is the camera's own record of the result.
+- Suggested default for our cameras: none needed for anti-flicker (the camera defaults to 50 Hz).
+  For indoor cameras under fluorescent or LED panels, staff choose `office` after looking at the
+  picture; outdoor cameras stay `auto` until the bench has tried the presets in daylight.
+
+### 2. What the camera reports (`src/gateway/ne301/parse.ts`, `src/gateway/types.ts`)
+
+In the upload's `sitesentry` block. The block is now also sent while the camera runs and once
+`set_image` has set `wb` or `anti_flicker`. All fields are optional: treat a missing one as unknown.
+
+```json
+"sitesentry": { "...": "...",
+  "image": { "isp_mode": "indoor", "wb": "office", "anti_flicker": "50", "running": true,
+             "awb": "manual", "awb_enabled": false, "wb_profile": "TL84", "color_temp": 4000,
+             "wb_gains": [1.77, 1, 2.35], "ccm": true, "anti_flicker_now": "50",
+             "exposure_us": 30000, "exposure_max_us": 33266, "gain_db": 12.3, "lux": 85,
+             "sensor_fps": 30, "exposure_limits_fps": false } }
+```
+
+While the camera is not running only the first four fields are sent:
+`{ "isp_mode": "indoor", "wb": "auto", "anti_flicker": "50", "running": false }`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `image.isp_mode` | `"indoor"`, `"outdoor"`, `"custom"` or `"unknown"` | the camera's ISP mode |
+| `image.wb` | string | the kept preset (`auto` when never set) |
+| `image.anti_flicker` | `"off"`, `"50"`, `"60"` | the kept anti-flicker (`"50"` when never set; a custom tuning uses its own, see `anti_flicker_now`) |
+| `image.running` | boolean | the camera delivered a frame in the last 2 seconds; the fields below only when true |
+| `image.awb` | `"auto"` or `"manual"` | what the white balance is doing now |
+| `image.awb_enabled` | boolean | the tuning in force has automatic white balance on |
+| `image.awb_ok` | boolean, only with `awb` auto | the automatic white balance can start |
+| `image.awb_problem` | string, only when `awb_ok` is false | why not, for example "profile D65 (6500 K) has no reference colour" |
+| `image.wb_profile` | string or `null` | the profile in force (`A`, `TL84`, `D50`, `D65` on the IMX335) |
+| `image.color_temp` | integer (kelvin) or `null` | that profile's colour temperature, or auto's estimate |
+| `image.wb_gains` | `[r, g, b]` numbers or `null` | the ISP's white balance gains now (1 = x1.0); `null` = no white balance applied |
+| `image.ccm` | boolean | the colour matrix is on |
+| `image.anti_flicker_now` | `"off"`, `"50"`, `"60"` | the anti-flicker in force now |
+| `image.exposure_us`, `image.exposure_max_us` | integer | the sensor's exposure and its longest (33266) |
+| `image.gain_db` | number, one decimal | the sensor's gain |
+| `image.lux` | integer or `null` | the ISP's estimate of the light on the scene |
+| `image.sensor_fps` | integer | frames the sensor delivered in the last second (30 when healthy) |
+| `image.exposure_limits_fps` | boolean | the exposure could not fit one frame at 30 fps (expected false) |
+
+Suggested display (staff camera page, an "Image" panel): "White balance: Office (TL84, 4000 K) ·
+Anti-flicker: 50 Hz · Scene: Indoor", and while running "Exposure 30.0 ms, gain 12.3 dB, about 85 lux,
+sensor 30 fps". A staff warning (not an alert) when `awb` is `auto` and `awb_ok` is false: "Automatic
+white balance is not working on this camera; colours will look wrong. Choose a white balance preset."
+When `video.fps` is under 25 while `image.sensor_fps` is 30, show "Frames are being dropped on the
+camera (sensor 30 fps, video N fps)". Keep the latest values on the camera row; no history table is
+needed.
+
+### 3. Tests for the portal
+
+`validate.ts`: each `wb`, `anti_flicker` and `scene` value accepted alone and together; `{}`,
+`null` values, `"Office"`, `"office "`, `"A"`, `"TL84"`, `50` (number), `"50Hz"`, `"custom"`, `1`
+refused; `max_exposure` never sent; sent only to us-v4.3.1-11 or later; an older queued `set_image`
+expired or merged. `parse.ts`: `image` with `running` false (four fields), running in manual, running
+in auto with `awb_ok` false and `awb_problem`, `null` `wb_profile`, `color_temp`, `wb_gains` and
+`lux`; unknown values kept as text; extra fields ignored. The custom-tuning refusal shown to staff
+with the Indoor or Outdoor choice.

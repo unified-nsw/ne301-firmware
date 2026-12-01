@@ -12,8 +12,8 @@ release `us-v4.3.1-4`, adds alarm clips, build 9005, release `us-v4.3.1-5`, adds
 Solar power setting, and build 9006, release `us-v4.3.1-6`, adds live video on demand; build 9007,
 release `us-v4.3.1-7`, fixes its certificate checks; build 9008, release `us-v4.3.1-8`, adds
 instant wake, and build 9009, release `us-v4.3.1-9`, makes it read NanoMQ's refusals; build 9010,
-release `us-v4.3.1-10`, fixes live video quality and adds `set_video`; none of 9008 to 9010 has
-run on a camera yet).
+release `us-v4.3.1-10`, fixes live video quality and adds `set_video`; build 9011, release
+`us-v4.3.1-11`, adds `set_image` and reports the ISP; none of 9008 to 9011 has run on a camera yet).
 Everything was compiled with CamThink's own toolchain and the parts that do not need hardware
 were tested on a computer. Every item in the bench test plan below must pass before a second
 camera gets this firmware.
@@ -36,13 +36,14 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 11. [Live video on demand (9006)](#live-video-on-demand-9006)
 12. [Instant wake (9008)](#instant-wake-9008)
 13. [Live video quality (9010)](#live-video-quality-9010)
-14. [What the camera stores](#what-the-camera-stores)
-15. [Building](#building)
-16. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-17. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-18. [Bench test plan](#bench-test-plan)
-19. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-20. [Licence](#licence)
+14. [Image colour and exposure (9011)](#image-colour-and-exposure-9011)
+15. [What the camera stores](#what-the-camera-stores)
+16. [Building](#building)
+17. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+18. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+19. [Bench test plan](#bench-test-plan)
+20. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+21. [Licence](#licence)
 
 ## What the fork does
 
@@ -65,6 +66,7 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 | Lucas, 30 Nov | Solar power setting (`set_power` `solar`, web page): detect mode and clips keep running at night, the battery is reported, check-ins at the battery interval, clips pause below 30% battery until 40% (`sitesentry.clips_state`) | Built (9005), compiled, host tested |
 | Lucas, 30 Nov | Live video on demand (`live_stream`): the camera's RTMP push to an address the portal gives, only while someone watches, stopping by itself; `rtmps://` with the webhook's certificate checks (`sitesentry.live_stream`) | Built (9006), compiled, host tested (the camera's own RTMP code published a real H.264 stream over `rtmp://` and `rtmps://` to an RTMP server on the build computer) |
 | Bench, 1 Dec | Live video quality: an encoder output buffer the worst frame fits, QP 18 to 40, a QP-floor ladder that comes back down, `set_video` `standard` (2 Mbit/s) or `hd` (4 Mbit/s), and the encoder's numbers in `sitesentry.video` and the log | Built (9010), compiled, host tested (with a simulated encoder) |
+| Bench, 1 Dec | Image colour: the cause of the warm cast found (the IMX335 tuning stops ST's automatic white balance from starting, so no white balance is applied), white balance presets on the tuning's own profiles, anti-flicker 50 Hz by default, Indoor or Outdoor, all through `set_image`; the ISP's numbers and the sensor's frame rate in `sitesentry.image` and the log | Built (9011), compiled, host tested (ST's own white balance and exposure code on the camera's own tuning) |
 | Lucas, 1 Dec | Instant wake (`set_wake`): a mains or solar camera keeps an MQTT-over-TLS connection to the portal's wake server; a message on its own topic means "check in now" and nothing else (`sitesentry.wake`) | Built (9008), compiled, host tested (the camera's own MQTT client and TLS code against mosquitto over TLS on the build computer) |
 
 The code is in `Custom/Services/SiteSentry/` (new files) with small, marked hooks in the webhook
@@ -144,6 +146,7 @@ Rules the camera keeps:
 | `set_power` | `power`: `"auto"`, `"mains"`, `"battery"` or (9005) `"solar"` (required) | Sets the power source the camera acts on, see [below](#the-power-source-setting) | any other value: "power must be auto, mains, battery or solar" (9002 to 9004 refuse `solar` with "power must be auto, mains or battery") |
 | `set_clips` | `enabled` (required), `duration_s` 5 to 15 (10), `pre_s` 0 to 3 (2), `max_mb` 1 to 8 (4) (9004) | Turns alarm clips on or off, see [below](#alarm-clips). A field left out takes its default | a value outside its range; turning clips on while the camera acts on battery power ("the camera is on battery power, clips need mains power"); accepted on solar (9005), even with the battery low (clips then wait for 40%) |
 | `live_stream` | start: `url` (`rtmp://` or `rtmps://`, host and app), `key` (1 to 255 characters), `duration_s` 30 to 600 (120); or `stop: true` (9006) | Streams the camera's live video to that address until `duration_s` runs out or a stop arrives, see [below](#live-video-on-demand-9006). A new start replaces a running one and restarts the timer | the camera acts on battery, or is in Low power mode; the installer's own RTMP stream is running; a field outside its limits |
+| `set_image` | `wb` (`auto`, `warm`, `office`, `neutral`, `daylight`), `anti_flicker` (`off`, `50`, `60`), `scene` (`indoor`, `outdoor`), each optional, at least one (9011) | Sets the white balance preset, anti-flicker and the stock Indoor or Outdoor ISP mode, kept and applied live, see [below](#image-colour-and-exposure-9011). A field left out keeps the camera's value | a value not in its list; `max_exposure` (not built); `wb` or `anti_flicker` without `scene` while the installer's custom tuning is in use |
 | `set_wake` | `enabled` (required); with true: `host`, `port`, `username`, `password`, `topic` (9008) | Keeps the wake server's settings (the key in NVS) and holds an MQTT-over-TLS connection to it while on mains or solar in Full speed; a message on the topic means "check in now", see [below](#instant-wake-9008). `enabled: false` disconnects and forgets them | a field outside its limits; the key could not be saved. Accepted on battery (it then does not connect) |
 
 Examples, as the portal would send them:
@@ -164,7 +167,8 @@ Examples, as the portal would send them:
   { "id": "c-12", "type": "live_stream", "url": "rtmps://video.unifiedsec.com.au:1936/live",
     "key": "cam-7f3a?user=cam&pass=<one-time token>", "duration_s": 120 },
   { "id": "c-13", "type": "set_wake", "enabled": true, "host": "video.unifiedsec.com.au",
-    "port": 8883, "username": "<camera_id>", "password": "<wake key>", "topic": "ss/<camera_id>/wake" }
+    "port": 8883, "username": "<camera_id>", "password": "<wake key>", "topic": "ss/<camera_id>/wake" },
+  { "id": "c-14", "type": "set_image", "wb": "office", "anti_flicker": "50", "scene": "indoor" }
 ] }
 ```
 
@@ -269,8 +273,11 @@ on; 9002 on), `osd_size` and `osd_live_view` (9003 on), `clips` (alarm clips are
 [Solar](#solar-9005)), `live_stream` (9006 on: `off`, `starting`, `on` or `failed`) with
 `live_stream_reason` when failed (see [Live video on demand](#live-video-on-demand-9006)), and
 `wake` (9008 on: `off`, `connecting`, `connected` or `failed`) with `wake_reason` when failed (see
-[Instant wake](#instant-wake-9008)), and `live` and `safe_mode` when they apply. The block is also
-sent while `live_stream` or `wake` is not `off`.
+[Instant wake](#instant-wake-9008)), `video_quality` and `video` (9010, see [Live video
+quality](#live-video-quality-9010)), `image` (9011, see [Image colour and
+exposure](#image-colour-and-exposure-9011)), and `live` and `safe_mode` when they apply. The block is
+also sent while `live_stream` or `wake` is not `off`, while the camera runs (9010 and 9011), and once
+`set_video` or `set_image` changed a setting.
 For staff screens and the ingest log; nothing depends on it.
 
 ## Patch 5: the schedule on the camera
@@ -1693,6 +1700,271 @@ about 19 minutes), a scene that fits from QP 29 for 24 hours, timeouts on top; a
 second's fps, kbit/s and QP average, failures, 3 seconds stale, the tick wrapping, the exact JSON and
 log line. The encoder itself, the restart and the real frame sizes need a camera (bench section U).
 
+## Image colour and exposure (9011)
+
+**Bench, 1 Dec (9010, IMX335, an office under white LED panels, Image Management ISP mode
+"Indoor"):** the live video and photos have a strong warm yellow-orange cast ("the colour looks
+off", Lucas); the stream runs at 16 to 17 frames a second instead of 30 (`sitesentry.video.fps`);
+the corners are dark; "Outdoor" looks blurrier. 9011 reports what the ISP is doing, adds
+`set_image` (a white balance preset, anti-flicker, indoor or outdoor) and sets anti-flicker to
+50 Hz on cameras where it was never set.
+
+### What causes the cast
+
+**From the code, proven on the build computer with ST's own code: the automatic white balance never
+runs on this camera, so no white balance is applied at all.** It is not the automatic white
+balance choosing the wrong profile.
+
+1. The tuning this build uses for the IMX335 is CamThink's `ISP_IQParamCacheInit_IMX335` in
+   `Appli/Core/Inc/isp_param_conf.h` (the `-ICore/Inc` copy; the build's dependency files show it
+   for both `camera.c` and `cmw_imx335.c`). `camera_fill_isp_iq_scene` copies it for both Indoor and
+   Outdoor. (The copies in `BSP/STM32N6570-DK/` and ST's `isp_param_conf/` folder are not used.)
+2. Its white balance has four profiles: **A 2856 K, TL84 4000 K, D50 5000 K, D65 6500 K** (labels
+   and reference colour temperatures as in the file), with white balance gains and a colour matrix
+   for each. But it has reference colours (`referenceRGB`, the red, green and blue the sensor sees
+   under that light) for only the first three; D65's are `{ 0, 0, 0 }`. The three it has are ST's
+   MiniLBox values (`imx335_MiniLBox_isp_param_conf.h`), where the third was ST's "D65, 6140 K";
+   CamThink relabelled it D50 5000 K and added a D65 without a reference colour. D50 and D65 also
+   share one colour matrix (only their gains differ).
+3. How ST's automatic white balance chooses (`Middlewares/ST/STM32_ISP_Library/isp/Src/isp_awb_algo.c`):
+   it takes the average red, green and blue of the statistics area (before the ISP's own gains),
+   works out red divided by blue, and places that between the profiles' reference red to blue
+   ratios (A 2259, TL84 1441, D50 928, in thousandths). Within 5% of a profile it uses that profile
+   exactly; between two it blends their gains and matrices. The statistics area is the middle of
+   the sensor (`statAreaStatic` 648, 486, 1296 x 972 of 2592 x 1944), inside the picture.
+4. Before it starts, `ISP_AWB_Init` checks every profile up to the first free slot: **a profile with
+   a colour temperature and a zero reference colour is refused with `ISP_ERR_AWB`**. D65 is such a
+   profile, so `ISP_AWB_Init` fails. `ISP_Algo_AWB_Process` (`isp_algo.c`) returns the error before
+   asking for statistics, and tries again the next frame, and fails again, for as long as the camera
+   runs. `CMW_CAMERA_Run`'s error is ignored by `camera.c`, so nothing is logged.
+5. With the automatic white balance "on" in the tuning, `ISP_Start` (`isp_core.c`) does not apply
+   the fixed gains or matrix either (it leaves them to the algorithm). **So the ISP's white balance
+   gain stage and colour matrix stay off: the picture is the sensor's own colours.** Under 4000 K
+   light the IMX335 sees about red 49, green 65, blue 34 for white (the TL84 reference colour, before
+   black level): after black level and gamma that is about 85% red and 67% blue against green, a
+   strong yellow-orange. That is the bench picture.
+
+`make -C Custom/Services/SiteSentry/test image` runs ST's own `ISP_AWB_Init` (compiled for the
+computer, unchanged) on the camera's own table, cut out of `isp_param_conf.h` by the Makefile: it
+returns `ISP_ERR_AWB` (210). With the list ended at D50 it returns `ISP_OK`, and a scene lit like
+the TL84 reference then gets 4000 K, not A.
+
+The same holds for every IMX335 NE301 on CamThink's v4.3.1, Indoor and Outdoor alike (the scene
+changes only the contrast curve). The bench can confirm it in one look: with `wb` `auto`, ST's
+`GET /api/v1/isp/awb` on the camera shows `"enable": true` but `current_gains` that are not any
+profile's (zero, or whatever the hardware starts with) and `"current_ccm": { "enable": false }`;
+from 9011 `sitesentry.image` says the same: `"awb_ok": false`, `"awb_problem": "profile D65 (6500 K)
+has no reference colour"`, `"wb_gains": null`, `"ccm": false`.
+
+### The fix: presets now, a fixed automatic white balance proposed
+
+- **Now (9011): the manual presets** (`set_image` `wb`). Each fixes the white balance on one of the
+  tuning's own profiles, with CamThink's own gains and matrix, exactly as ST's `ISP_SetWBRefMode` does
+  (the same call the camera's `PUT /api/v1/isp/awb` makes). No tuning number is changed.
+
+  | `wb` | Looks for | Profile on this camera's IMX335 tuning | Gains R, G, B |
+  |---|---|---|---|
+  | `auto` | | the tuning's automatic white balance (stock; does not start on this tuning, see above) | |
+  | `warm` | about 2850 K | A, 2856 K | 1.40, 1.00, 2.75 |
+  | `office` | about 4000 K | TL84, 4000 K | 1.77, 1.00, 2.35 |
+  | `neutral` | about 5000 K | D50, 5000 K | 2.20, 1.00, 1.80 |
+  | `daylight` | about 6500 K | D65, 6500 K | 2.45, 1.00, 1.55 (D50's matrix) |
+
+  The mapping is worked out on the camera from the tuning in use: the profile with the nearest
+  reference colour temperature (the first on a tie) among those before the first free slot that
+  have gains. On this tuning every preset lands exactly on one profile. On ST's three-profile IMX335
+  tunings, for comparison (tested): JudgeII gives `neutral` TL84 4015 K (nearer 5000 than 6650),
+  MiniLBox gives `neutral` its 6140 K profile. The profile used is in the log and in
+  `sitesentry.image.wb_profile`.
+- **Proposed for a later build, after the bench confirms the cause: let the automatic white balance
+  start.** The safe, evidence-based change is to end the profile list the automatic white balance
+  sees at D50 (set D65's `referenceColorTemp` to 0 in the copy given to the algorithm, or give D65 a
+  measured reference colour). Every number it then uses is CamThink's own; it would blend between
+  A, TL84 and D50, and daylight scenes would sit on D50 (a little warm in shade). It is not in 9011:
+  it changes what `auto` does on every camera, and whether CamThink's A, TL84 and D50 reference
+  colours suit this lens and sensor batch can only be judged on the bench (step 148). The statistics
+  area needs no change.
+
+### What causes the 16 to 17 frames a second
+
+**Not the exposure.** From the code:
+
+- The IMX335 runs at a fixed 30 frames a second: `CAMERA_FPS` 30, the sensor's frame length (VMAX)
+  set once for 30 fps (`imx335.c`, 4500 lines), and nothing in the firmware changes it afterwards.
+- ST's exposure control (`isp_ae_algo.c`) caps the exposure at the sensor's `exposure_max`, which
+  is **33,266 us** for the IMX335 at 30 fps (`imx335_reg.h`), inside one frame of 33,333 us; above
+  that it raises the gain instead (up to 72 dB). The driver would refuse a longer exposure anyway
+  (`IMX335_SetExposure` needs at least 9 lines of the 4500 left).
+- **There is no frame-rate floor or "slow shutter" setting** in this ISP library: no setting lets the
+  exposure control lengthen the frame, and none caps the exposure below `exposure_max` (the
+  tuning's `sensorExposureStatic` only applies with exposure control off).
+- Anti-flicker (`isp_ae_compute_antiflcker`) can only shorten an exposure to a whole number of
+  flicker periods (10 ms at 50 Hz) and add gain to make up; it never lengthens it.
+- The host test runs ST's exposure control (unchanged) on the camera's tuning for 1,716 scenes from
+  dark to bright, with anti-flicker off, 50 and 60: the longest exposure it ever sets is 33,266 us
+  (30,000 us at 50 Hz).
+
+So the sensor delivers 30 frames a second in any light, and the frames are lost after it. What the
+code shows of the path after it: pipe 1's newest frame is taken by the video pipeline's camera node
+(`video_camera_node.c`), the AI boxes and the photo label are drawn on it, then the H.264 encoder
+reads it (14 to 19 ms a frame by CamThink's own measurements in `enc.c`), all from PSRAM shared with
+pipe 1's writes and the AI on pipe 2. If that chain takes a little over one frame time, the next
+frame is skipped and the rate settles near half of 30, which is what the bench saw. Why it would be
+over 33 ms in that scene cannot be shown without a camera. **9011 reports `sensor_fps`** (the
+frames the sensor delivered in the last second, counted in the camera's own thread) beside 9010's
+`video.fps` (the frames the encoder produced): 30 and 16 means frames are lost in the pipeline, not
+at the sensor; `exposure_limits_fps` says whether the exposure could not fit one frame (it should
+always be false on this camera).
+
+DECISION: **`max_exposure` (`smooth`) is not built.** The library could cap the exposure (by
+lowering the sensor's `exposure_max` in the ISP handle), but the exposure never goes past one frame,
+so a cap cannot raise the frame rate: it would only make the picture darker and noisier for no
+gain. A `set_image` carrying `max_exposure` is refused, "max_exposure is not supported on this
+camera", so the portal never thinks it took.
+
+### The dark corners and "Outdoor looks blurrier"
+
+- **Corners**: lens vignetting. ST's ISP on the STM32N6 has no lens shading correction (no such block
+  in the DCMIPP driver or the ISP library), so the firmware cannot even it out. A lens with less
+  falloff, or cropping (not built), are the only cures.
+- **Outdoor**: for the IMX335 the two scenes differ only in the contrast curve. Indoor turns
+  CamThink's contrast curve on (shadows at 0.5, mid tones at 1.0, highlights up to 1.2,
+  `camera_fill_isp_iq_scene`); Outdoor leaves it off. Demosaicing and edge settings are the same,
+  so Outdoor is not less sharp, it has less contrast, which looks softer. White balance and exposure
+  are the same in both.
+
+### What changed in 9011
+
+- **`set_image`** (below): `wb`, `anti_flicker`, `scene`, every one optional.
+- **Anti-flicker 50 Hz by default** on the built-in Indoor and Outdoor tunings, when `set_image` has
+  never set it (CamThink's tuning has none). Mains lighting flickers at 100 Hz in Australia; with
+  anti-flicker on, ST's exposure control keeps exposures over 10 ms to whole multiples of 10 ms (in
+  the office: 30 ms and about 0.9 dB more gain instead of 33.3 ms), which removes rolling bands under
+  some LED and fluorescent lights. Exposures under 10 ms (daylight) are unchanged. An installer's
+  custom tuning keeps its own value. Nothing else changes by default: `wb` stays `auto`.
+- **Where it is applied**: `camera_fill_isp_iq_scene` (`camera.c`) puts the setting into the tuning
+  that every camera start uses (detect mode, live video, photos, the quick snapshot path), so a preset
+  is in force from the first frame. A change while the camera runs is hot-swapped the way the
+  camera's web page swaps Indoor and Outdoor (`device_service_image_reapply_isp`, `CAM_CMD_APPLY_ISP_IQ`),
+  with no restart.
+- **CamThink's hot-swap fixed** (`camera_apply_isp_iq_runtime`): it did not carry anti-flicker; it
+  never turned the automatic white balance back on (a preset back to `auto`, or Grayscale turned off,
+  kept the old fixed colours, or grey, until the next restart); and after the automatic white
+  balance had run it could skip writing a preset's gains. Now: anti-flicker is carried; back to auto
+  turns the gain stage and matrix off (as a fresh start has them) and restarts the algorithm
+  (ST's `ISP_AWB_ENABLE_RECONFIGURE`); a preset's gains and matrix are always written when coming from
+  auto; and the preset's colour temperature is noted as `ISP_SetWBRefMode` does, so ST's
+  `GET /api/v1/isp/awb` shows `"mode": "manual"` and the right `current_color_temp`.
+- **The numbers**: `sitesentry.image` in uploads (below) and a log line every 60 seconds while the
+  camera runs.
+
+### The command
+
+```json
+{ "id": "<new uuid>", "type": "set_image", "wb": "office" }
+{ "id": "<new uuid>", "type": "set_image", "anti_flicker": "50" }
+{ "id": "<new uuid>", "type": "set_image", "scene": "indoor" }
+{ "id": "<new uuid>", "type": "set_image", "wb": "office", "anti_flicker": "50", "scene": "indoor" }
+```
+
+| Field | Values | Default on a camera never sent it | Refused |
+|---|---|---|---|
+| `wb` | `"auto"`, `"warm"`, `"office"`, `"neutral"`, `"daylight"` | `auto` | "wb must be auto, warm, office, neutral or daylight" |
+| `anti_flicker` | `"off"`, `"50"`, `"60"` (strings) | `50` | "anti_flicker must be off, 50 or 60" |
+| `scene` | `"indoor"`, `"outdoor"` | as set on the camera (stock default outdoor) | "scene must be indoor or outdoor" |
+| `max_exposure` | not built | | any value: "max_exposure is not supported on this camera" |
+
+- **A partial update**: a field left out keeps the camera's value. At least one of the three must be
+  there ("set_image needs wb, anti_flicker or scene"). Unknown other fields are ignored. One bad field
+  refuses the whole command, and nothing is changed.
+- **`scene` is the stock ISP mode** (`image_config.isp_mode`, 1 indoor, 0 outdoor), set through the
+  same device service call as the camera's Image Management page, so the page shows it and it is kept
+  in the stock configuration.
+- **`wb` and `anti_flicker` are kept in NVS** (`ss_image`, for example `wb=office;anti_flicker=50`,
+  only the fields ever set). DECISION: the stock firmware keeps neither outside a custom tuning (its
+  page's anti-flicker and exposure controls are commented out in `graphics.tsx`, and
+  `PUT /api/v1/isp/awb` and `/aec` change only the running camera), so there is no stock setting to
+  reuse. NVS (the store the stock configuration uses) and not `/sitesentry.json`, because the quick
+  snapshot path starts the camera before the file system and reads only NVS. ST's
+  `GET /api/v1/isp/awb` and `GET /api/v1/isp/aec` show the values in force.
+- **The installer's custom tuning** (ISP mode Custom, 255) is never touched unless `scene` is sent.
+  DECISION: `wb` or `anti_flicker` without `scene` on such a camera is refused, "custom ISP tuning in
+  use: send scene to replace it". With `scene` the camera goes to the built-in tuning, as choosing
+  Indoor or Outdoor on the page does; the custom tuning stays saved on the camera.
+- **Applied live**, no restart: the next frame or two have the new colours. While Grayscale is on
+  (Image Management), it wins; the preset applies when Grayscale is turned off.
+- Acked at once (`ack_command_ids`) on any power source. Audit: the camera's log has "SiteSentry:
+  image indoor (set_image c-14): wb office (TL84), anti_flicker 50", "white balance fixed on profile
+  TL84, 4000 K" and "command c-14 done", and the next upload's `sitesentry.image` shows the result.
+  An older fork camera answers "unknown command".
+- Other refusals: "the camera's image settings could not be read" (the device service is not up),
+  "the tuning has no white balance profile for this" (a sensor tuning without profiles), "the image
+  settings could not be saved" (NVS), "the scene could not be set".
+
+### What the portal sees
+
+In the upload's `sitesentry` block (sent from 9011 also while the camera runs, or once `set_image`
+has set `wb` or `anti_flicker`):
+
+```json
+"image": { "isp_mode": "indoor", "wb": "office", "anti_flicker": "50", "running": true,
+           "awb": "manual", "awb_enabled": false, "wb_profile": "TL84", "color_temp": 4000,
+           "wb_gains": [1.77, 1, 2.35], "ccm": true, "anti_flicker_now": "50",
+           "exposure_us": 30000, "exposure_max_us": 33266, "gain_db": 12.3, "lux": 85,
+           "sensor_fps": 30, "exposure_limits_fps": false }
+```
+
+and on the bench camera before any `set_image` (the cause above):
+
+```json
+"image": { "isp_mode": "indoor", "wb": "auto", "anti_flicker": "50", "running": true,
+           "awb": "auto", "awb_enabled": true, "awb_ok": false,
+           "awb_problem": "profile D65 (6500 K) has no reference colour",
+           "wb_profile": null, "color_temp": null, "wb_gains": null, "ccm": false, ... }
+```
+
+| Field | Meaning |
+|---|---|
+| `isp_mode` | `indoor`, `outdoor` or `custom` (the stock setting) |
+| `wb`, `anti_flicker` | the kept `set_image` setting (`auto` and `50` when never set) |
+| `running` | the camera delivered a frame in the last 2 seconds. The fields below are only there when true |
+| `awb` | `auto` or `manual`: what the ISP is doing now |
+| `awb_enabled` | the tuning in force has its automatic white balance on |
+| `awb_ok`, `awb_problem` | with `awb` auto only: whether it can start (the same check as ST's `ISP_AWB_Init`), and why not |
+| `wb_profile`, `color_temp` | the profile in force and its colour temperature (manual), or the automatic white balance's estimate (auto, when it runs); `null` for none |
+| `wb_gains` | the ISP's white balance gains now, red, green, blue (1 = x1.0); `null` when the gain stage is off |
+| `ccm` | the colour matrix is on |
+| `anti_flicker_now` | the anti-flicker the exposure control is using (a custom tuning's own) |
+| `exposure_us`, `exposure_max_us` | the sensor's exposure now, and its longest (33,266 us) |
+| `gain_db` | the sensor's gain, one decimal |
+| `lux` | ST's estimate of the light on the scene, `null` when it has none |
+| `sensor_fps` | frames the sensor delivered in the last full second (30 when healthy) |
+| `exposure_limits_fps` | the exposure could not fit one frame at 30 fps (expected always false) |
+
+The same numbers go to the camera's log every 60 seconds while the camera runs: "image indoor, wb
+office (manual, TL84 4000 K), anti_flicker 50, exposure 30000 us of 33266, gain 12.3 dB, lux 85,
+sensor 30 fps, exposure does not limit the frame rate".
+
+### Memory and size
+
+No new buffers: a few hundred bytes of static state, one 668 byte tuning copy on the SiteSentry
+task's stack and one in the heap for a moment during `set_image`. Code: see
+`docs/SITESENTRY-BUILD.md`, build 9011.
+
+### Checked on the build computer
+
+`make -C Custom/Services/SiteSentry/test image` (`test/image_test.c`): `set_image` and every refusal
+(each field alone and together, null, case, spaces, numbers for `anti_flicker`, `max_exposure` with
+any value, empty, one bad field refusing the lot, in a reply, reasons under the ledger's 63
+characters); partial updates; the NVS copy for all 24 combinations and damaged copies; the presets on
+the camera's own IMX335 table and ST's two (cut out of the repository's headers by the Makefile); ST's
+`ISP_AWB_Init` and the fork's check on all three tables and changed copies; what ST's automatic white
+balance would choose with the list ended at D50; the setting applied to the tuning for every preset
+and anti-flicker (nothing else in the tuning changes; grayscale is not read as a preset); ST's
+exposure control on the camera's tuning (never past one frame, whole flicker periods); the exact
+`sitesentry.image` JSON and log line. The ISP itself, the hot-swap and the colours need a camera
+(bench section V).
+
 ## What the camera stores
 
 One file on the camera's internal flash, `/sitesentry.json`, written only when something
@@ -1715,6 +1987,10 @@ Alarm clips (9004) are kept in `/clips/` on the SD card or flash, see [Alarm cli
 The live video address and stream key (9006) are never stored: they live in memory for one stream.
 Instant wake (9008) keeps `"wake": { "enabled", "host", "port", "username", "topic" }` here, and its
 key in the camera's NVS beside the webhook secret (`ss_wake_key`), never in this file.
+`set_image` (9011) keeps `wb` and `anti_flicker` in NVS (`ss_image`, for example
+`wb=office;anti_flicker=50`, only the fields ever set), where the quick snapshot path can read them;
+its `scene` is the stock image configuration's ISP mode. Deleting `/sitesentry.json` does not reset
+them: send `set_image` with `wb` `auto` and `anti_flicker` `50`.
 
 `schedule`, `detect`, `checkin`, `osd`, `power`, `clips`, `wake` and `video` (9010) are the command payloads as received, read again with the
 same code at start-up. A damaged file is treated as empty (stock behaviour). Deleting it from
@@ -2271,6 +2547,72 @@ Wi-Fi; the same still, dim, indoor scene with a plain wall as on 1 Dec, lit the 
 142. If `overflows` is ever above 0 or `qp_floor` above 0 in any step, save the camera's log: from
      9010 that is not expected in any real scene, and the log says what the ladder did.
 
+**V. Image colour and exposure (9011)** (bench camera on mains with Power source Mains, Full speed,
+Image Management ISP mode Indoor, Grayscale off; the same office under the white LED panels as on 1
+Dec; a white sheet of paper and something with known colours, for example a colour checker or a
+red, green and blue object, in the middle of the picture; the lights as they normally are)
+
+143. **Before loading 9011**, on 9010: start live video for 2 minutes. Note `video.fps` from two
+     check-ins and take a screenshot. On the camera's web page (signed in), open
+     `/api/v1/isp/awb` and `/api/v1/isp/aec` in the browser and save both answers: expected
+     `"enable": true`, `"mode": "auto"`, `current_gains` not equal to any profile's `isp_gain`, and
+     `"current_ccm": { "enable": false }` (the automatic white balance never started), and
+     `"anti_flicker_freq": 0`.
+144. Load 9011 (App only; the 9005 web package stays). Device Information shows `4.3.1.9011`; uploads
+     say `fw_version` `us-v4.3.1-11`. Start live video: the check-ins carry `sitesentry.image` with
+     `"running": true`, `"wb": "auto"`, `"anti_flicker": "50"`, `"anti_flicker_now": "50"`,
+     `"awb_ok": false`, `"awb_problem": "profile D65 (6500 K) has no reference colour"`, `"wb_gains":
+     null`, `"ccm": false`. The picture is still yellow-orange (nothing about the colour is changed by
+     default). `/api/v1/isp/aec` now says `"anti_flicker_freq": 50`.
+145. **The frame rate**: in the same check-ins compare `image.sensor_fps` with `video.fps`, and note
+     `exposure_us`, `exposure_max_us`, `gain_db`, `lux`, `exposure_limits_fps`. Expected:
+     `sensor_fps` 30, `exposure_us` 30000 or less, `exposure_limits_fps` false. If `video.fps` is
+     still 16 or 17 while `sensor_fps` is 30, frames are lost after the sensor (the pipeline), not by
+     exposure: save the camera's log for the next build. If `sensor_fps` itself is 16 or 17, that
+     contradicts the code: save the log and the two API answers.
+146. **Each preset on the office scene**, live video running, one `set_image` at a time, 30 seconds
+     each: `wb` `warm`, `office`, `neutral`, `daylight`. For each: the picture changes within a
+     second or two with no reconnect; the next check-in shows `"awb": "manual"`, `wb_profile` A,
+     TL84, D50, D65 and `color_temp` 2856, 4000, 5000, 6500; `wb_gains` as in the table above;
+     `"ccm": true`; the log has "white balance fixed on profile ...". Take a screenshot of each with
+     the white paper in view. Expected: `office` makes the paper white or nearly; `warm` turns it
+     blue; `neutral` and `daylight` turn it orange-pink. Put the five screenshots (auto and the four)
+     side by side for Lucas, and note which looks right. `/api/v1/isp/awb` shows `"mode": "manual"`
+     and `current_color_temp` of the preset.
+147. **Back to auto**: `wb` `auto`: the picture goes back to the yellow-orange of step 144 within a
+     second (not left on the last preset), `"awb": "auto"`, `"awb_ok": false`.
+148. **Is CamThink's tuning right for this camera?** With `office` set, look at the colours of known
+     objects: reds, greens, blues and skin tones should look natural, and the paper neutral in the
+     middle and at the edges. Note anything off (for example a green or magenta tint on the paper).
+     This decides whether the proposed fix for `auto` (the list ended at D50, see "The fix") can be
+     tried in a later build, and whether a measured tuning is needed.
+149. **Anti-flicker**: with `office`, point the camera at a plain wall under the LED panels: the
+     picture has no rolling dark bands. Send `anti_flicker` `off`: `anti_flicker_now` `off`,
+     `exposure_us` up to 33266 again; watch for bands or a slow pulsing brightness for 30 seconds
+     (bands mean the panels flicker at 100 Hz, and 50 must stay). Send `60`: bands may come back.
+     Send `50` again at the end. Note `video.fps` in each: it should not change with anti-flicker.
+150. **Scene**: `scene` `outdoor`: the Image Management page shows Outdoor after a reload; the
+     picture has less contrast (expected: the same sharpness, flatter shadows); `isp_mode`
+     `outdoor`; `wb` stays `office`. `scene` `indoor` back: the page shows Indoor.
+151. **Partial and refused**: `{ "wb": "office", "max_exposure": "smooth" }` is refused, "max_exposure
+     is not supported on this camera", and nothing changes; `{ "anti_flicker": 50 }` (a number) is
+     refused, "anti_flicker must be off, 50 or 60"; `{}` is refused, "set_image needs wb,
+     anti_flicker or scene".
+152. **Kept across a restart**: with `office` and `50`, restart the camera: the first photo and the
+     live video are already `office` colours (no yellow first frames), `sitesentry.image.wb`
+     `office`, `/api/v1/isp/awb` `"mode": "manual"`, `current_color_temp` 4000.
+153. **Photos and clips**: with `office`, take a photo from the portal (`capture`) and make a
+     detection with clips on: both have the same colours as the live video.
+154. **Grayscale**: turn Grayscale on in Image Management: grey picture. Off: back to `office`
+     colours (9010 stayed grey or kept the old colours until a restart). Then with `wb` `auto`:
+     Grayscale on and off: back to the step 144 picture.
+155. **Custom tuning**: on Image Management choose ISP mode Custom (with a saved profile; Export
+     then Import the exported file if the camera has none), so the camera runs the custom tuning: `set_image` `wb` `office` is refused, "custom ISP
+     tuning in use: send scene to replace it", and the picture does not change. `set_image` `wb`
+     `office`, `scene` `indoor`: accepted, the page shows Indoor, the picture is `office`.
+156. Leave the camera on whichever preset looked right in step 146 (most likely `office`) with
+     anti-flicker 50, and note it for Lucas.
+
 Not tested on the bench for now (not built): the SD archive and `upload_original`, battery
 check-ins on a timed wake, the NE303 PIR gate.
 
@@ -2288,6 +2630,17 @@ check-ins on a timed wake, the NE303 PIR gate.
   - **Pipe 1 stays RGB565** (see "YUV instead of RGB565"): smooth dim gradients can show steps.
   - **`qp_avg` is the frame QP the rate control chose**; with macroblock rate control on, the QP of
     single blocks varies a little around it.
+- **Image colour and exposure** (9011):
+  - **Not tested on a camera**: the colours of each preset, the hot-swap, anti-flicker against the
+    office's lights and the frame rate numbers (bench section V).
+  - **`auto` still does not work on the IMX335** (the cause above): 9011 keeps stock behaviour by
+    default and gives presets. Fixing `auto` is proposed, not built.
+  - **The presets are CamThink's own profiles**, not a measured tuning for this lens; whether they
+    are right is bench step 148.
+  - **The 16 to 17 frames a second is not fixed**: the code shows the exposure is not the cause; 9011
+    reports `sensor_fps` so the bench can see where frames are lost.
+  - **`max_exposure` is not built** (it cannot raise the frame rate on this camera).
+  - **Dark corners**: no lens shading correction exists in this ISP.
 - **Patch 4 (SD archive, `upload_original`) is not built.**
 - **Battery cameras do not wake for check-ins.** A battery NE301 picks up commands at the wakes
   it already makes (the daily check photo, the button). A timed 30 minute wake needs a new
