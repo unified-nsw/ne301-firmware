@@ -462,3 +462,39 @@ against mosquitto and 40 against NanoMQ 0.25.7, all passing. The frame sizes in
 `docs/SITESENTRY.md` ("What causes the blocks") were measured with the build computer's ffmpeg and
 libx264 on synthetic dim frames (`test/venc_test.c` keeps the figures it relies on). Commits made
 inside the image, with CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-11 (2026-12-01)
+
+Branch `sitesentry` at commit `31b69b3` (the release commit; the commit after it is
+documentation only), built the same way from a clean tree with `make clean` then
+`make pkg VERSION_BUILD=9011`, behind the build sandbox's proxy: about 4 minutes. No warnings (the
+App is built with `-Werror`; the only warning in the log is Vite's chunk size note for the web pages,
+as before). Image colour and exposure: `set_image` (white balance presets on the IMX335 tuning's own
+profiles, anti-flicker, Indoor or Outdoor), anti-flicker 50 Hz by default, CamThink's ISP hot-swap
+fixed, and `sitesentry.image` with the sensor's frame rate. The web pages are unchanged: the web
+package is still `1.5.0.9005` (rebuilt, same size).
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9011_pkg.bin` (load this) | 4071968 | `53c4617a74260d2fa81c45c7d96db95a798202c47e1adeb2232aa948a68ef8da` |
+| `ne301_Web_v1.5.0.9005_pkg.bin` (unchanged web pages; a camera with 9005's needs nothing new) | 330304 | `84a06dad379256ccfdaecfdb555e509d48874b7873b55430005fa19f15abed80` |
+| `ne301_App.bin` | 4069908 | `634253f5ccf57c341a735b9ca844feb26c5a953a43523b452949fdeeba8ecc3a` |
+| `ne301_Web.bin` | 329280 | `c03364e454cc9e95ed86561d278ae83de9102d364d81d5774f3c212e0fb361ea` |
+
+The App grew by 9,400 bytes over 9010 (`ss_image.o`, `ss_image_isp.o`, `ss_image_glue.o`, the
+command in `ss_proto.c` and `ss_service.c`, the hooks in `camera.c` and `device_service.c`). It may
+use 4,193,280 bytes, so 123,372 bytes (about 120 KB) are left. Memory: no new buffers; the PSRAM
+section is unchanged at 58,541,824 bytes. `Script/verify_ota_package.py` passes on both packages (it
+prints the App as `4.3.1.51`, the low byte of 9011; the description carries the full `4.3.1.9011`).
+
+Host-side tests at the same commit (`make -C Custom/Services/SiteSentry/test NANOMQ=<path to
+nanomq>`, about 5 and a half minutes): 211 arming checks, 121 command checks, 1611 OSD and power
+checks, the label call-site check, 52 check-in checks, 297 clip checks (301 with the real stream),
+the real H.264 clip checks, 283 live stream checks, 339 instant wake checks, 156 video quality
+checks, **261 image checks (new: `set_image`, the presets on the camera's own IMX335 tuning and ST's
+two, the NVS copy, ST's own `ISP_AWB_Init` and exposure control run on the camera's tuning, the
+tuning overlay, `sitesentry.image` and the log line)**, 8 TLS checks, 80 certificate chain checks,
+7 RTMPS certificate checks, 5 RTMP and RTMPS publishing checks, 67 instant wake end to end checks
+against mosquitto and 40 against NanoMQ 0.25.7, all passing. The image test needs nothing new: ST's
+ISP files compile for the computer with the two board headers in `test/isp_shim/`. Commits made
+inside the image, with CamThink's commit hooks on.
