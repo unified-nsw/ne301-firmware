@@ -30,6 +30,7 @@
 #include "ss_live.h"
 #include "ss_wake.h"
 #include "ss_venc.h"
+#include "ss_image.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,6 +61,7 @@ typedef enum {
     SS_CMD_LIVE_STREAM,          /* us-v4.3.1-6: live video (RTMP) only while someone watches (ss_live.h) */
     SS_CMD_SET_WAKE,             /* us-v4.3.1-8: instant wake, the wake server's settings (ss_wake.h) */
     SS_CMD_SET_VIDEO,            /* us-v4.3.1-10: live video quality, standard or hd (ss_venc.h) */
+    SS_CMD_SET_IMAGE,            /* us-v4.3.1-11: white balance, anti-flicker, indoor or outdoor (ss_image.h) */
 } ss_cmd_type_t;
 
 /* ---------- patch 5: the site's arming schedule on the camera ---------- */
@@ -201,6 +203,7 @@ typedef struct {
         ss_live_stream_cmd_t live_stream;   /* holds the stream key: wiped after use */
         ss_wake_cfg_t wake;                 /* holds the wake key: wiped after use */
         ss_video_quality_t video;           /* set_video */
+        ss_image_cmd_t image;               /* set_image */
     } u;
 } ss_command_t;
 

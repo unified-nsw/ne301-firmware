@@ -77,6 +77,7 @@ static ss_cmd_type_t type_of(const char *t)
     if (strcmp(t, "live_stream") == 0) return SS_CMD_LIVE_STREAM;
     if (strcmp(t, "set_wake") == 0) return SS_CMD_SET_WAKE;
     if (strcmp(t, "set_video") == 0) return SS_CMD_SET_VIDEO;
+    if (strcmp(t, "set_image") == 0) return SS_CMD_SET_IMAGE;
     return SS_CMD_UNKNOWN;
 }
 
@@ -153,6 +154,9 @@ bool ss_parse_command(const cJSON *obj, ss_command_t *c)
         break;
     case SS_CMD_SET_VIDEO:
         if (!ss_parse_video(obj, &c->u.video, c->reason, sizeof(c->reason))) c->valid = false;
+        break;
+    case SS_CMD_SET_IMAGE:
+        if (!ss_parse_image(obj, &c->u.image, c->reason, sizeof(c->reason))) c->valid = false;
         break;
     default:
         refuse(c, "unknown command");

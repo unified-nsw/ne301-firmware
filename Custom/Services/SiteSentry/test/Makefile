@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc image
 all: test
-test: arming proto osd osdsites checkin clip clipmp4 live wake venc tls chains rtmps wakee2e
+test: arming proto osd osdsites checkin clip clipmp4 live wake venc image tls chains rtmps wakee2e
 
 $(B):
 	@mkdir -p $(B)
@@ -99,8 +99,8 @@ rtmps: $(B)/rtmps_test
 	@sh rtmps_e2e.sh $(B)/rtmps_test $(B)/rtmps
 
 # ---------- patch 2: reply commands and acks ----------
-PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(SS)/ss_live.c $(SS)/ss_wake.c $(SS)/ss_tls_why.c $(SS)/ss_venc.c $(CJSON_DIR)/cJSON.c
-PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_tls_why.h $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h $(SS)/ss_live.h $(SS)/ss_wake.h $(SS)/ss_venc.h
+PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(SS)/ss_live.c $(SS)/ss_wake.c $(SS)/ss_tls_why.c $(SS)/ss_venc.c $(SS)/ss_image.c $(CJSON_DIR)/cJSON.c
+PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_tls_why.h $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h $(SS)/ss_live.h $(SS)/ss_wake.h $(SS)/ss_venc.h $(SS)/ss_image.h
 
 $(B)/proto_test: proto_test.c $(PROTO_DEPS) | $(B)
 	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) proto_test.c $(PROTO_SRCS) -lm -o $@
@@ -159,6 +159,40 @@ $(B)/venc_test: venc_test.c $(PROTO_DEPS) | $(B)
 venc: $(B)/venc_test
 	@echo "== Live video quality (us-v4.3.1-10) =="
 	@$(B)/venc_test
+
+# ---------- image colour and exposure (set_image, us-v4.3.1-11) ----------
+# set_image, the presets on the tuning the camera really uses, the copy in NVS, the setting applied
+# to the tuning and sitesentry.image. Built against ST's ISP header (isp_shim/ stands in for the two
+# board headers) and linked with ST's own automatic white balance and exposure control, unchanged
+# (warnings off, as for the other vendor code), so the test shows on the camera's own numbers why
+# the automatic white balance never starts and that exposure never goes past one frame. The tuning
+# tables are cut out of the repository's headers as they are.
+ISP       := $(ROOT)/Middlewares/ST/STM32_ISP_Library
+ISP_INC   := -DSTM32N657xx -Iisp_shim -I$(ISP)/isp/Inc -I$(B)
+CAM_IQ_H  := $(ROOT)/Appli/Core/Inc/isp_param_conf.h
+IQ_CUT    = sed -n '/^static const ISP_IQParamTypeDef ISP_IQParamCacheInit_IMX335 = {/,/^};/p' $(1) | sed 's/ISP_IQParamCacheInit_IMX335/$(2)/' > $(3)
+
+$(B)/iq_camera.inc: $(CAM_IQ_H) | $(B)
+	@$(call IQ_CUT,$<,ISP_IQParamCacheInit_IMX335,$@)
+	@grep -q 'referenceColorTemp' $@ || { echo "the camera's IMX335 tuning was not found in $<"; rm -f $@; exit 1; }
+$(B)/iq_st_judge.inc: $(ISP)/isp_param_conf/imx335_JudgeII_isp_param_conf.h | $(B)
+	@$(call IQ_CUT,$<,IQ_ST_JUDGE,$@)
+$(B)/iq_st_minilbox.inc: $(ISP)/isp_param_conf/imx335_MiniLBox_isp_param_conf.h | $(B)
+	@$(call IQ_CUT,$<,IQ_ST_MINILBOX,$@)
+
+$(B)/isp_st/%.o: $(ISP)/isp/Src/%.c | $(B)
+	@mkdir -p $(B)/isp_st
+	@$(CC) -std=gnu11 -O1 -w $(ISP_INC) -c $< -o $@
+
+IMAGE_IQ  := $(B)/iq_camera.inc $(B)/iq_st_judge.inc $(B)/iq_st_minilbox.inc
+$(B)/image_test: image_test.c $(SS)/ss_image_isp.c $(SS)/ss_image_isp.h $(PROTO_DEPS) $(IMAGE_IQ) \
+		$(B)/isp_st/isp_awb_algo.o $(B)/isp_st/isp_ae_algo.o isp_shim/isp_conf.h | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) $(ISP_INC) image_test.c $(SS)/ss_image_isp.c $(PROTO_SRCS) \
+		$(B)/isp_st/isp_awb_algo.o $(B)/isp_st/isp_ae_algo.o -lm -o $@
+
+image: $(B)/image_test
+	@echo "== Image colour and exposure (us-v4.3.1-11) =="
+	@$(B)/image_test
 
 # the real connection: CamThink's MQTT client and TLS layer, the fork's ss_wake_mqtt.c and
 # ss_wake.c, mbedTLS with the camera's configuration; only the RTOS calls are wake_shim/.
