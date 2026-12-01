@@ -383,3 +383,37 @@ run them against mosquitto over TLS with a test CA; only the RTOS calls are stan
 `mosquitto_passwd` (Ubuntu: `apt-get install mosquitto mosquitto-clients`; skipped without them),
 `python3`, and `valgrind` for the leak check (skipped without it). Commits made inside the image,
 with CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-9 (2026-12-01)
+
+Branch `sitesentry` at commit `4236f8a` (the release commit; the commit after it is
+documentation only), built the same way from a clean tree with `make clean` then
+`make pkg VERSION_BUILD=9009`, behind the build sandbox's proxy: about 3 minutes 40 seconds. No
+warnings (the App is built with `-Werror`). 9008 with one change: any SUBACK return code of 0x80
+or above is a refused subscription (NanoMQ 0.25.7, the portal's wake server, answers 0x87). The
+web pages are unchanged: the web package is still `1.5.0.9005` (rebuilt, same size).
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9009_pkg.bin` (load this) | 4056384 | `0769de2517de7208b07a3b7b407136dd61bafad6631584414f57424e2c438904` |
+| `ne301_Web_v1.5.0.9005_pkg.bin` (unchanged web pages; a camera with 9005's needs nothing new) | 330304 | `30b58364cb4e1df97e0f78168eea0faebd65cdbd61f2857bdb9d596b3eb116e5` |
+| `ne301_App.bin` | 4054324 | `a6ec6f5c199232389dfb3bf787f181b504b11dc92466c475f6867f6bd1981585` |
+| `ne301_Web.bin` | 329280 | `4cb1865d20ec91e94782d17891704578421d87d4f472d0de1c254b92eaef3893` |
+
+The App grew by 32 bytes over 9008. It may use 4,193,280 bytes, so 138,956 bytes (about 136 KB)
+are left. No new memory. `Script/verify_ota_package.py` passes on both packages (it prints the
+App as `4.3.1.49`, the low byte of 9009; the description carries the full `4.3.1.9009`).
+
+Host-side tests at the same commit (`make -C Custom/Services/SiteSentry/test NANOMQ=<path to
+nanomq>`, about 5 and a half minutes): 211 arming checks, 121 command checks, 1611 OSD and power
+checks, the label call-site check, 52 check-in checks, 297 clip checks (301 with the real stream),
+the real H.264 clip checks, 283 live stream checks, 339 instant wake checks (5 new: SUBACK codes),
+8 TLS checks, 80 certificate chain checks, 7 RTMPS certificate checks, 5 RTMP and RTMPS publishing
+checks, 67 instant wake end to end checks against mosquitto (15 new: SUBACK 0x80, 0x87, 0x8F
+refused and 0x00 to 0x02 granted, and a refused login with the camera's client id) and **40 against
+NanoMQ 0.25.7 (new)**, all passing. NanoMQ is the pinned release package
+`nanomq-0.25.7-linux-amd64.deb` (sha256
+`eb2ecf53c7f95474b8e82c5ae69802f39361a9b7b421c571d205611c98e83d50`, checked), unpacked with
+`dpkg-deb -x` and run from there (it was not installed on the build computer); without
+`NANOMQ` the NanoMQ checks are skipped. Commits made inside the image, with CamThink's commit hooks
+on.

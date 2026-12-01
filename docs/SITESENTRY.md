@@ -1995,8 +1995,8 @@ check-ins on a timed wake, the NE303 PIR gate.
 - **The live stream key is reused for reconnects**: after a drop the camera reconnects with the
   same URL and key (up to 10 times, 5 seconds apart), so the video server must accept the same
   password for the whole stream, not just once.
-- **The App is 4.05 MB** (9008: 4,054,292 bytes) of the 4,193,280 bytes it may use (the 4 MB
-  slot less a 1 KB header): 138,988 bytes (about 136 KB) left, so later patches must stay
+- **The App is 4.05 MB** (9009: 4,054,324 bytes) of the 4,193,280 bytes it may use (the 4 MB
+  slot less a 1 KB header): 138,956 bytes (about 136 KB) left, so later patches must stay
   small. The label's font bitmaps are 79 KB of that; dropping the 30 and 42 px sizes would give
   back about 41 KB (1080p and 1520p photos would then use scaled 20 or 27 px text).
 - **Alarm clips are mains and solar only** (Lucas's brief); DESIGN.md's "Later phases" line says
