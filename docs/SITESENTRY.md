@@ -9,8 +9,9 @@ to recover a camera that will not start, and how to test it on the bench.
 30 Nov: detection works and the label is on every photo; build 9003, release `us-v4.3.1-3`, is on
 it now: detect mode on mains with the photo label and check-ins every 10 seconds; build 9004,
 release `us-v4.3.1-4`, adds alarm clips, build 9005, release `us-v4.3.1-5`, adds the
-Solar power setting, and build 9006, release `us-v4.3.1-6`, adds live video on demand; none of
-these three has run on a camera yet).
+Solar power setting, and build 9006, release `us-v4.3.1-6`, adds live video on demand; build 9007,
+release `us-v4.3.1-7`, fixes its certificate checks; build 9008, release `us-v4.3.1-8`, adds
+instant wake, which has not run on a camera yet).
 Everything was compiled with CamThink's own toolchain and the parts that do not need hardware
 were tested on a computer. Every item in the bench test plan below must pass before a second
 camera gets this firmware.
@@ -31,13 +32,14 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 9. [The power source setting](#the-power-source-setting)
 10. [Alarm clips](#alarm-clips)
 11. [Live video on demand (9006)](#live-video-on-demand-9006)
-12. [What the camera stores](#what-the-camera-stores)
-13. [Building](#building)
-14. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-15. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-16. [Bench test plan](#bench-test-plan)
-17. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-18. [Licence](#licence)
+12. [Instant wake (9008)](#instant-wake-9008)
+13. [What the camera stores](#what-the-camera-stores)
+14. [Building](#building)
+15. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+16. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+17. [Bench test plan](#bench-test-plan)
+18. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+19. [Licence](#licence)
 
 ## What the fork does
 
@@ -59,6 +61,7 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 | Lucas, 30 Nov | Alarm clips: a 10 second H.264 clip of each detect burst (2 s before, 8 s after), kept on the SD card or flash, uploaded straight to Storage through a one-time address from the portal (`set_clips`, `clip_upload`, `clips_waiting`, `clip_done`, `clips_lost`; web page switch) | Built (9004), compiled, host tested, MP4s made from a real H.264 stream checked with ffprobe and played in Chrome |
 | Lucas, 30 Nov | Solar power setting (`set_power` `solar`, web page): detect mode and clips keep running at night, the battery is reported, check-ins at the battery interval, clips pause below 30% battery until 40% (`sitesentry.clips_state`) | Built (9005), compiled, host tested |
 | Lucas, 30 Nov | Live video on demand (`live_stream`): the camera's RTMP push to an address the portal gives, only while someone watches, stopping by itself; `rtmps://` with the webhook's certificate checks (`sitesentry.live_stream`) | Built (9006), compiled, host tested (the camera's own RTMP code published a real H.264 stream over `rtmp://` and `rtmps://` to an RTMP server on the build computer) |
+| Lucas, 1 Dec | Instant wake (`set_wake`): a mains or solar camera keeps an MQTT-over-TLS connection to the portal's wake server; a message on its own topic means "check in now" and nothing else (`sitesentry.wake`) | Built (9008), compiled, host tested (the camera's own MQTT client and TLS code against mosquitto over TLS on the build computer) |
 
 The code is in `Custom/Services/SiteSentry/` (new files) with small, marked hooks in the webhook
 service, the capture path (`system_service.c`), the upload queue and the service list.
@@ -93,7 +96,10 @@ service, the capture path (`system_service.c`), the upload queue and the service
   9006 also accepts `rtmps://` (stock firmware refused it), with the webhook's certificate checks.
   Its log line "Connecting to ..." now hides the stream key.
 
-No detect loop, no check-ins, no live view and no live video run until the portal turns them on.
+- **Instant wake is off** (9008) until the portal sends `set_wake`: no connection is made.
+
+No detect loop, no check-ins, no live view, no live video and no wake connection run until the
+portal turns them on.
 
 ## Reply commands
 
@@ -134,6 +140,7 @@ Rules the camera keeps:
 | `set_power` | `power`: `"auto"`, `"mains"`, `"battery"` or (9005) `"solar"` (required) | Sets the power source the camera acts on, see [below](#the-power-source-setting) | any other value: "power must be auto, mains, battery or solar" (9002 to 9004 refuse `solar` with "power must be auto, mains or battery") |
 | `set_clips` | `enabled` (required), `duration_s` 5 to 15 (10), `pre_s` 0 to 3 (2), `max_mb` 1 to 8 (4) (9004) | Turns alarm clips on or off, see [below](#alarm-clips). A field left out takes its default | a value outside its range; turning clips on while the camera acts on battery power ("the camera is on battery power, clips need mains power"); accepted on solar (9005), even with the battery low (clips then wait for 40%) |
 | `live_stream` | start: `url` (`rtmp://` or `rtmps://`, host and app), `key` (1 to 255 characters), `duration_s` 30 to 600 (120); or `stop: true` (9006) | Streams the camera's live video to that address until `duration_s` runs out or a stop arrives, see [below](#live-video-on-demand-9006). A new start replaces a running one and restarts the timer | the camera acts on battery, or is in Low power mode; the installer's own RTMP stream is running; a field outside its limits |
+| `set_wake` | `enabled` (required); with true: `host`, `port`, `username`, `password`, `topic` (9008) | Keeps the wake server's settings (the key in NVS) and holds an MQTT-over-TLS connection to it while on mains or solar in Full speed; a message on the topic means "check in now", see [below](#instant-wake-9008). `enabled: false` disconnects and forgets them | a field outside its limits; the key could not be saved. Accepted on battery (it then does not connect) |
 
 Examples, as the portal would send them:
 
@@ -151,7 +158,9 @@ Examples, as the portal would send them:
   { "id": "c-10", "type": "set_power", "power": "mains" },
   { "id": "c-11", "type": "set_clips", "enabled": true, "duration_s": 10, "pre_s": 2 },
   { "id": "c-12", "type": "live_stream", "url": "rtmps://video.unifiedsec.com.au:1936/live",
-    "key": "cam-7f3a?user=cam&pass=<one-time token>", "duration_s": 120 }
+    "key": "cam-7f3a?user=cam&pass=<one-time token>", "duration_s": 120 },
+  { "id": "c-13", "type": "set_wake", "enabled": true, "host": "video.unifiedsec.com.au",
+    "port": 8883, "username": "<camera_id>", "password": "<wake key>", "topic": "ss/<camera_id>/wake" }
 ] }
 ```
 
@@ -255,7 +264,9 @@ on; 9002 on), `osd_size` and `osd_live_view` (9003 on), `clips` (alarm clips are
 `clips_state` (9005 on: `off`, `on`, `paused_on_battery` or `paused_low_battery`, see
 [Solar](#solar-9005)), `live_stream` (9006 on: `off`, `starting`, `on` or `failed`) with
 `live_stream_reason` when failed (see [Live video on demand](#live-video-on-demand-9006)), and
-`live` and `safe_mode` when they apply. The block is also sent while `live_stream` is not `off`.
+`wake` (9008 on: `off`, `connecting`, `connected` or `failed`) with `wake_reason` when failed (see
+[Instant wake](#instant-wake-9008)), and `live` and `safe_mode` when they apply. The block is also
+sent while `live_stream` or `wake` is not `off`.
 For staff screens and the ingest log; nothing depends on it.
 
 ## Patch 5: the schedule on the camera
@@ -1115,7 +1126,9 @@ TLS; the first picture follows at the next key frame, within a second).
 On solar, check-ins are every `battery_s` (30 minutes by default), so **a Live video button is of
 little use on a solar camera** unless it already checks in often.
 
-**A faster path (not built).** The stock firmware has an MQTT client (Application Management,
+**A faster path: built in 9008 as [Instant wake](#instant-wake-9008).** With the wake connected, a
+`live_stream` reaches a mains camera within about a second of the press. The 9006 note, kept for
+the record: the stock firmware has an MQTT client (Application Management,
 MQTT): it connects to a broker, subscribes to a control topic and acts on `capture`, `sleep` and
 `task_completed`, answering on an "up" topic. The fork does not use it (patch 2 replaced it with
 reply commands). On a mains camera in Full speed the client stays connected, so a message from a
@@ -1147,6 +1160,236 @@ in the portal: a decision for Lucas.
 - "SiteSentry: live video to ... failed: could not reach the video server"
 - "SiteSentry: live video off" (time up or stop), "SiteSentry: live video stopped: <reason>"
 
+## Instant wake (9008)
+
+**Lucas, 1 Dec (the shared contract, `docs/PORTAL-CHANGES.md` section 15):** a mains or solar
+camera hears "check in now" in under a second when the portal queues anything for it, so live
+video starts in about 3 to 4 seconds instead of about 10, and Arm, Disarm, photo requests and
+settings reach it at once. The portal can then slow the mains check-in from 10 to 60 seconds,
+about a sixth of today's check-in traffic.
+
+The camera keeps one MQTT-over-TLS connection to the portal's wake server (on
+`video.unifiedsec.com.au`, port 8883) and subscribes to its own topic, `ss/<camera_id>/wake`. A
+message there **carries no command and no data**: it only means "check in now", and the camera
+checks in through its normal check-in (the authenticated HTTPS upload), where every command
+still arrives. A forged wake can at worst cause one extra check-in.
+
+### The command
+
+```json
+{ "id": "<new uuid>", "type": "set_wake", "enabled": true,
+  "host": "video.unifiedsec.com.au", "port": 8883,
+  "username": "<camera_id>", "password": "<wake key>", "topic": "ss/<camera_id>/wake" }
+
+{ "id": "<new uuid>", "type": "set_wake", "enabled": false }
+```
+
+| Field | Rule | Refused with |
+|---|---|---|
+| `enabled` | `true` or `false`, required. With `false` nothing else is read | "enabled must be true or false" |
+| `host` | a lower case DNS name: labels of `a-z`, `0-9` and `-` (not first or last), joined by `.`, each 1 to 63, at most 100 bytes in all. DECISION: an IP address (a last label of digits only) is refused, as the certificate is checked against a name | "host must be a lower case DNS name, at most 100 bytes" |
+| `port` | whole number 1 to 65535 | "port must be 1 to 65535" |
+| `username` | 1 to 128 bytes of printable ASCII (0x21 to 0x7E: no space) | "username must be 1 to 128 printable characters, no space" |
+| `password` | 16 to 128 bytes of URL safe characters: `A-Z a-z 0-9 - _ . ~` (RFC 3986 unreserved; hex and base64url both fit) | "password must be 16 to 128 URL safe characters" |
+| `topic` | as `username`, and no `+` or `#` | "topic must be 1 to 128 printable characters, no space, + or #" |
+
+With `enabled: true` every field is required. Also "could not save the wake key" (NVS full or
+failing; nothing changes on the camera).
+
+- **Acked when the settings are kept** (`ack_command_ids`). Whether the connection comes up is
+  reported in `sitesentry.wake` (below), not in the ack.
+- **DECISION: accepted on any power source** and kept, but the camera connects only while it acts on
+  mains or solar power (after the power override) and is in Power mode Full speed. So a camera whose
+  power setting changes later needs no new `set_wake`; on battery it reports `failed` with "the
+  camera is on battery power, instant wake needs mains or solar power" and makes no connection. The
+  contract allows refusing on battery only if the camera could not keep a connection on battery;
+  it could (the connection is ordinary TCP over Wi-Fi, 4G or Ethernet), but contract principle 3
+  says battery cameras do not use it, so it simply does not connect.
+- **The same settings again** (a reissue with a new `id`) change nothing and do not reconnect. New
+  settings (a rotated key, another server) reconnect at once with them.
+- `enabled: false` disconnects and forgets the settings and the key.
+- As every command, an `id` is acted on once.
+
+### What the portal sees
+
+`sitesentry.wake` in every upload and check-in that carries the `sitesentry` block (the block is now
+also sent whenever `wake` is not `off`):
+
+| Value | Meaning |
+|---|---|
+| `off` | not set up, or `set_wake` `enabled: false` (also when the field or block is missing) |
+| `connecting` | the first try after it was set up, after a start, or after the gate below opened |
+| `connected` | connected over TLS, logged in, and the subscription to its topic accepted |
+| `failed` | not connected; `wake_reason` says why. The camera keeps retrying in the background (below) and stays `failed`, with the last reason, until a try succeeds |
+
+`wake_reason` (at most 100 characters): "the camera is on battery power, instant wake needs mains or
+solar power", "the camera is in low power mode, set Power mode to Full speed", "the camera is in safe
+mode after restarting several times", "the camera's webhook is not set up", "the wake key is missing
+on the camera, send set_wake again", "could not reach the wake server", "the wake server's
+certificate was refused" (with a hint in brackets, as section 14 of the portal changes: "(not from a
+trusted root)", "(wrong host name)", ...), "the wake server refused the camera's login" (CONNACK 4
+or 5), "the wake server refused the connection" (any other refusal, a TLS alert), "the wake server
+refused the camera's topic" (SUBACK 0x80), "the wake server did not answer" (no SUBACK within 30
+seconds), "the connection to the wake server was lost", "not enough memory on the camera for
+instant wake", "instant wake could not start".
+
+**A check-in is sent straight away** when the state changes to `connected` or `failed` (or a
+`failed` reason changes), as the contract asks, **and also when it leaves `connected`** (DECISION:
+the portal holds a connected camera at the 60 second check-in, so it must hear at once when that
+stops; leaving `connected` is always to `failed` or `off`, so this only adds the check-in for
+`set_wake` off). While retrying with the same reason no further check-ins are sent for it.
+
+### How it runs on the camera
+
+- **A second MQTT connection, made with CamThink's own client.** DECISION (asked of the firmware
+  in the brief): the stock MQTT service is left exactly as it is, and the wake uses a separate
+  instance of the same client library (`Custom/Hal/Network/mqtt_client/ms_mqtt_client.c` and its
+  TLS layer `ms_network.c`), owned by the SiteSentry service (`ss_wake_mqtt.c`). Why:
+  - **The installer's MQTT setting keeps working**, to any broker with any topics, at the same
+    time. Reusing the stock service would mean replacing the installer's broker and credentials
+    with the portal's, or dropping the wake whenever an installer uses MQTT.
+  - **4G and Ethernet as well as Wi-Fi.** The stock service switches to the Wi-Fi module's own
+    MQTT client for Remote Control in Low power mode, which works only over Wi-Fi. The client used
+    here runs over lwIP like the webhook, so it works on every network the camera has. (Remote
+    Control, waking a sleeping battery camera, is a different thing and is not used: battery
+    cameras do not use instant wake.)
+  - **Memory.** The stock service sizes its buffers for photo uploads (1.5 MB to send, 100 KB to
+    receive, allocated on every pass). The wake client uses 512 bytes each way: a wake message is
+    about 50 bytes. See "Memory, size and data" below.
+  - The hardware has room for both: the camera's lwIP allows 16 TCP connections
+    (`MEMP_NUM_TCP_PCB`) and 12 sockets (`MEMP_NUM_NETCONN`); the wake takes one socket while
+    connected and none between tries.
+  - If an installer points the stock MQTT setting at the portal's wake server with the camera's id
+    as client id, the two would push each other off (MQTT allows one connection per client id).
+    The installer has no reason to, and has neither the wake key nor permission there.
+- **TLS exactly as the webhook, clip upload and RTMPS**: TLS 1.2, `MBEDTLS_SSL_VERIFY_REQUIRED`,
+  the camera's built-in roots (ISRG X1, X2, YR and YE, GlobalSign R3, DigiCert G2, GTS R1 and R4)
+  and the server's host name for SNI and the name check. Let's Encrypt's RSA chain (the contract
+  asks for the same RSA full chain as MediaMTX) is fine for every fork build, and an ECDSA one for
+  9007 on.
+- **MQTT 3.1.1, clean session, keepalive 60 seconds** (the client pings every 30 seconds), client
+  id and user name the camera's id, the wake key as password, one subscription at QoS 0, and
+  nothing ever published (no last will).
+- **Reconnects** (contract): after a drop or a failed try the camera tries again after 5 s, then
+  10 s, 30 s, then every 60 s. DECISIONS: the steps start again only once a connection has stayed
+  up a minute, so a server that accepts and drops at once is not called every 5 seconds; a try
+  that is not subscribed within 30 seconds is given up; the first try after a start waits 15
+  seconds, as the first check-in does, for the network to come up. Each try is a fresh client,
+  stopped (its memory freed) when the try ends. The client's own reconnect is off.
+- **The power gate** (`ss_wake_gate`): mains or solar after the override, Power mode Full speed,
+  not in safe mode (the start-up guard turns new work off), the webhook set up, and the key present.
+  It is looked at four times a second; when it closes the connection is dropped at once
+  (`failed`, with the reason), and when it opens again the camera connects at once.
+- **A wake** (any message on the camera's own topic; DECISION: the payload is not read at all, so
+  `{"v":1}`, empty or anything else are the same) is counted by the MQTT client's task and puts a
+  marker on the SiteSentry task's queue, which wakes it at once. The SiteSentry task then checks
+  in through its normal check-in, `webhook_service_push_checkin_wait`, ahead of the detect loop's
+  next look:
+  - **coalesced** (contract): at most one check-in every 2 seconds for wakes; a burst of wakes
+    heard together is one check-in; a wake that arrives while a check-in is being sent gets one more
+    check-in after it, 2 seconds after the first one started. Any check-in counts, a regular one
+    too: it fetches whatever the portal had queued when it was sent;
+  - a wake check-in is sent even when regular check-ins are off (like "Check in now");
+  - DECISION: wake check-ins are not counted against the regular interval and do not change it.
+- **Never in the log.** The wake key is never logged: log lines show
+  `mqtts://<camera_id>:***@video.unifiedsec.com.au:8883 topic ss/<camera_id>/wake`. The key is
+  wiped from the command, the copies the wake task makes and the MQTT client's own copy after use.
+  (CamThink's client also builds the CONNECT packet, with the key in it, in a buffer it frees
+  without wiping, as for the installer's MQTT password; the fork does not change CamThink's client.)
+
+### What the camera stores
+
+- `/sitesentry.json` gets `"wake": { "enabled": true, "host", "port", "username", "topic" }`:
+  everything **except the key**.
+- **The key is stored in the camera's NVS** (`NVS_USER`, key `ss_wake_key`), beside the webhook
+  secret (`wh_secret`): the same protection. Unlike the webhook secret it is never returned by any
+  camera API, and NVS is not shown by the web page's file browser (which shows `/sitesentry.json`).
+- With `enabled: false`, the settings leave the file first, then the key is deleted from NVS. When
+  the camera starts with no wake settings in the file (never set up, or the file was deleted on the
+  web page), any key left in NVS is deleted.
+- If the settings are in the file but the key cannot be read back, the camera reports `failed`,
+  "the wake key is missing on the camera, send set_wake again", and makes no connection.
+
+### Memory, size and data
+
+- **App size**: 10,656 bytes more than 9007 (the rules in `ss_wake.c` 4.7 KB, the task 2.7 KB, the
+  connection 1.8 KB, the rest the command and the hooks in `ss_service.c`), so 138,988 bytes (about
+  136 KB) are left of the App's 4,193,280. No new library: CamThink's MQTT client and TLS layer were
+  already in the App for the stock MQTT service. Fixed memory: about 0.9 KB of internal RAM (the
+  settings and the connection's state) and the wake task's 8 KB stack in PSRAM.
+- **Memory while connected**, measured on the build computer with the camera's TLS configuration
+  and its eight built-in roots (`wake_e2e`, 64-bit, so a little more than on the camera): about
+  **125 KB** of heap, from the camera's 24 MB PSRAM pool (`hal_mem_*`): the TLS session (mbedTLS's
+  16 KB in and out record buffers), the parsed roots (about 21 KB) and a copy of their text (10.5
+  KB), the client. Plus the MQTT client task's **16 KB stack**, from the 256 KB FreeRTOS
+  compatibility heap in PSRAM (the stock MQTT client takes the same when an installer uses it).
+  All of it is freed while the connection is down
+  (between tries, on battery, off), checked with valgrind: nothing lost over 6 rounds of on and off.
+- **Data**: a ping and its answer every 30 seconds, about 250 bytes with TLS, TCP and IP: under
+  1 MB a day; each reconnect costs a TLS handshake, about 6 KB. Against that, a check-in every 60
+  seconds instead of 10 saves roughly 40 to 60 MB a day on a 4G camera, and each wake costs one
+  check-in (6 to 8 KB).
+
+### Speed: from a wake to the check-in
+
+**Measured on the build computer** (`make -C Custom/Services/SiteSentry/test wakee2e`): the camera's
+own MQTT client and TLS code (mbedTLS with the camera's configuration), `ss_wake_mqtt.c` and the
+coalescing in `ss_wake.c`, against mosquitto over TLS on the same computer, with the SiteSentry
+task's queue and timings: from the portal's publish to the start of the check-in, 20 wakes a run,
+**under 1 ms** every time (medians 0.3 to 0.6 ms, slowest 0.8 ms, over two runs). That is the
+camera's part; on a camera add:
+
+- the network from the server to the camera: tens of milliseconds on Wi-Fi or Ethernet; on 4G, if
+  the modem has gone idle, the network must page it first, which can add up to about a second or
+  two (it depends on the carrier's settings);
+- the camera's own scheduling, and a detect look or a photo being taken at that moment (a look is a
+  photo and one AI run, well under a second; a burst's photo uploads bring the commands
+  themselves);
+- the check-in itself: an HTTPS POST, about 0.3 to 1 second.
+
+**On the camera**: every wake check-in logs "SiteSentry: wake check-in started N ms after the wake
+was heard, answered in M ms". For the whole path, compare the wake server's publish time with the
+portal's ingest time for the check-in (bench step 122).
+
+### On the camera's web page
+
+`GET /api/v1/sitesentry/settings` has a `wake` block: `wake` (the state), `wake_reason` when failed,
+and `server` (`host:port`); never the key or the user name. The web pages themselves are unchanged
+in 9008 (nothing shows it yet).
+
+### The camera's log
+
+- "SiteSentry: instant wake set to mqtts://<id>:***@video.unifiedsec.com.au:8883 topic ss/<id>/wake"
+- "SiteSentry: instant wake connecting to ...", "SiteSentry: instant wake connected"
+- "SiteSentry: instant wake not connected: could not reach the wake server" (once per change of
+  reason); "SiteSentry: instant wake off"
+- "SiteSentry: wake check-in started 12 ms after the wake was heard, answered in 640 ms"
+- From CamThink's client and TLS layer, as for the stock MQTT service: "MQTT connect failed,
+  connect_rsp_code: 5", "TLS server certificate refused for ...: wrong host name (verify flags 0x4)".
+
+### Checked on the build computer
+
+`make -C Custom/Services/SiteSentry/test wake` (the pure part, `test/wake_test.c`): reading
+`set_wake` and every limit, in a portal reply; the key never in a log line or the saved copy; the
+power gate for every power source, mode and setting; the states, notices and first delay; turned
+off, new settings, the gate; the back-off (5, 10, 30, then 60 s; reset after a minute up); the
+coalescing (one per burst, one after a check-in, never two within 2 seconds).
+
+`make -C Custom/Services/SiteSentry/test wakee2e` (`test/wake_e2e.c`, `wake_e2e.sh`; needs
+mosquitto, skipped without it): CamThink's MQTT client (`ms_mqtt_client.c`, `mqtt_outbox.c`), its
+TLS layer (`ms_network.c`) and the Paho packet code, built for the computer with mbedTLS in the
+camera's configuration, the fork's `ss_wake_mqtt.c` and `ss_wake.c`, and the camera's eight built-in
+roots plus a test CA; only the RTOS calls are stand-ins (`test/wake_shim/`, pthreads, with
+recursive mutexes as ThreadX's are). Against mosquitto 2.0 set up as the contract asks (a password
+per camera, `pattern read ss/%u/wake`, the portal allowed to publish): connected, and the server saw
+MQTT 3.1.1, clean session, keepalive 60, client id and user the camera's id; a wrong key, a server
+refusing the topic, a certificate from an unknown root or for another name, and no server, each
+with its reason; another camera's topic gets nothing (mosquitto's access list grants the
+subscription and delivers nothing, so the camera cannot tell: see Known limits); the timing above;
+bursts; a wake during a check-in; four payloads; set_wake off; under valgrind no memory lost and no
+memory errors; the server stopped and started again (lost, a check-in, back after the 5 s step);
+and no part of any key in the camera's output or the server's log.
+
 ## What the camera stores
 
 One file on the camera's internal flash, `/sitesentry.json`, written only when something
@@ -1166,8 +1409,10 @@ changes (a command arrives or is reported), never on a timer:
 
 Alarm clips (9004) are kept in `/clips/` on the SD card or flash, see [Alarm clips](#alarm-clips).
 The live video address and stream key (9006) are never stored: they live in memory for one stream.
+Instant wake (9008) keeps `"wake": { "enabled", "host", "port", "username", "topic" }` here, and its
+key in the camera's NVS beside the webhook secret (`ss_wake_key`), never in this file.
 
-`schedule`, `detect`, `checkin`, `osd`, `power` and `clips` are the command payloads as received, read again with the
+`schedule`, `detect`, `checkin`, `osd`, `power`, `clips` and `wake` are the command payloads as received, read again with the
 same code at start-up. A damaged file is treated as empty (stock behaviour). Deleting it from
 the web page's file browser resets the camera's SiteSentry settings (delete
 `/sitesentry_osd.bin` too, or a wake from sleep keeps the old photo label until the next
@@ -1631,6 +1876,48 @@ what MediaMTX sends, from any computer:
      certificate refused for wrong.host.badssl.com: wrong host name (verify flags 0x4)".
 118. Put MediaMTX back on the RSA full chain. Ten live streams in a row: all `on`, no restarts.
 
+**T. Instant wake (9008)** (bench camera on mains with Power source Mains, Full speed, check-ins on;
+the portal's wake server on `video.unifiedsec.com.au:8883`, installed by its
+`public/setup/wake-server.sh`)
+
+119. Load 9008 (App only; the 9005 web package stays). Device Information shows `4.3.1.9008`;
+     uploads say `fw_version` `us-v4.3.1-8`. Before the portal sends `set_wake`, the `sitesentry`
+     block says `"wake": "off"`. Photos, check-ins, clips and live video work as on 9007.
+120. The portal sends `set_wake`. The log shows "instant wake set to
+     mqtts://<id>:***@video.unifiedsec.com.au:8883 topic ss/<id>/wake", then "instant wake
+     connected", and a check-in carries `"wake": "connected"` within a second or two. On the server,
+     the broker's log shows the camera logged in as its id with keepalive 60. Search the camera's
+     log and the broker's log for the key: it is in neither.
+121. The portal moves the camera to 60 second check-ins (`set_checkin_interval`): check-ins every 60 s.
+122. **Timing.** Press Take a photo, then Live video, in the portal, 10 times each, a minute apart:
+     every time the log shows "wake check-in started N ms after the wake was heard, answered in M ms"
+     (note N and M), the photo arrives within about 2 seconds and the live picture within about 3 to
+     4. For the whole path, compare the wake server's publish time with the portal's ingest time of
+     the check-in. If a 4G camera is to hand, repeat on 4G after 2 minutes of quiet each time (the
+     modem idle): note the extra time.
+123. **24 hours** connected with a wake every few minutes: no restarts, `connected` throughout (or
+     back within a minute after a network drop), no "not enough memory on the camera for instant
+     wake" and no "MQTT client task create failed" in the log.
+124. **Bursts**: queue 5 commands at once (for example 5 photo requests): the camera sends one or two
+     check-ins for them, not five, and all 5 commands are done.
+125. **The installer's MQTT**: switch on the camera's own MQTT setting (Application Management,
+     MQTT) to a test broker: it connects and works as on stock firmware, and the wake stays
+     `connected`.
+126. **Power**: set Power source to Battery on the camera's web page: within a second `failed`, "the
+     camera is on battery power, instant wake needs mains or solar power", with a check-in; the
+     portal goes back to 10 second check-ins. Set it back to Mains: `connected` within a second or
+     two. The same with Power mode Low power ("the camera is in low power mode, ...").
+127. **Server down**: stop the wake server: `failed`, "the connection to the wake server was lost",
+     with a check-in, within a second (a silent network loss is noticed by the missing pings, within
+     about a minute). Commands keep arriving at the check-ins. Start it again: `connected` after the
+     back-off (5 s, 10 s, 30 s, then every 60 s).
+128. **Rotate**: staff rotate the camera's wake key; the portal sends a new `set_wake`: the camera
+     reconnects with the new key and is `connected`; the old key is refused by the server.
+129. **Restart** the camera: `connected` again about 15 to 20 seconds after it starts, with no new
+     `set_wake`.
+130. **Off**: `set_wake` `enabled: false`: `"wake": "off"` with a check-in at once, and still off
+     after a restart.
+
 Not tested on the bench for now (not built): the SD archive and `upload_original`, battery
 check-ins on a timed wake, the NE303 PIR gate.
 
@@ -1659,15 +1946,29 @@ check-ins on a timed wake, the NE303 PIR gate.
 - **Burst photos are not exactly 1 second apart** in instant upload mode (see patch 6).
 - **Live video needs a check-in to start** (9006): the camera only hears `live_stream` in the reply
   to an upload or check-in, so on mains it starts within about 10 seconds (`mains_s`), and on solar
-  only at the next check-in (`battery_s`, 30 minutes by default). The MQTT path that could make it
-  start at once is described in [Speed](#speed-how-fast-a-stream-starts) and not built.
+  only at the next check-in (`battery_s`, 30 minutes by default). From 9008, with instant wake
+  connected, the portal's wake brings that check-in within about a second, also on solar.
+- **Instant wake** (9008):
+  - **Not on battery cameras** (contract): the connection is held only on mains or solar in Full
+    speed. A battery camera still picks up commands at its existing wakes.
+  - **A server that silently refuses the topic cannot be seen.** mosquitto's access list, for
+    example, accepts a subscription to a topic the camera may not read and then delivers nothing;
+    the camera reports `connected` and never hears a wake. The server's access list must be right
+    (`pattern read ss/%u/wake`), and the portal can test it by waking a camera after `set_wake`.
+  - **4G paging**: on 4G an idle modem may take up to a second or two to be reached; to be measured
+    on the bench (step 122).
+  - **Memory**: about 125 KB of PSRAM while connected and a 16 KB task stack from the FreeRTOS
+    compatibility heap (256 KB, shared with the stock MQTT client and the network drivers). If that
+    heap is short the wake reports "not enough memory on the camera for instant wake"; it is not
+    measured on a camera yet (bench step 123).
+  - **One wake server**: the camera keeps one connection; a new `set_wake` replaces it.
 - **One RTMP stream at a time**: the portal's live video and the installer's own RTMP setting share
   CamThink's RTMP push; while the installer's stream runs, `live_stream` is refused.
 - **The live stream key is reused for reconnects**: after a drop the camera reconnects with the
   same URL and key (up to 10 times, 5 seconds apart), so the video server must accept the same
   password for the whole stream, not just once.
-- **The App is 4.04 MB** (9006: 4,039,180 bytes) of the 4,193,280 bytes it may use (the 4 MB
-  slot less a 1 KB header): 154,100 bytes (about 150 KB) left, so later patches must stay
+- **The App is 4.05 MB** (9008: 4,054,292 bytes) of the 4,193,280 bytes it may use (the 4 MB
+  slot less a 1 KB header): 138,988 bytes (about 136 KB) left, so later patches must stay
   small. The label's font bitmaps are 79 KB of that; dropping the 30 and 42 px sizes would give
   back about 41 KB (1080p and 1520p photos would then use scaled 20 or 27 px text).
 - **Alarm clips are mains and solar only** (Lucas's brief); DESIGN.md's "Later phases" line says
