@@ -37,13 +37,14 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 12. [Instant wake (9008)](#instant-wake-9008)
 13. [Live video quality (9010)](#live-video-quality-9010)
 14. [Image colour and exposure (9011)](#image-colour-and-exposure-9011)
-15. [What the camera stores](#what-the-camera-stores)
-16. [Building](#building)
-17. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-18. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-19. [Bench test plan](#bench-test-plan)
-20. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-21. [Licence](#licence)
+15. [Automatic white balance fixed (9012)](#automatic-white-balance-fixed-9012)
+16. [What the camera stores](#what-the-camera-stores)
+17. [Building](#building)
+18. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+19. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+20. [Bench test plan](#bench-test-plan)
+21. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+22. [Licence](#licence)
 
 ## What the fork does
 
@@ -67,6 +68,7 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 | Lucas, 30 Nov | Live video on demand (`live_stream`): the camera's RTMP push to an address the portal gives, only while someone watches, stopping by itself; `rtmps://` with the webhook's certificate checks (`sitesentry.live_stream`) | Built (9006), compiled, host tested (the camera's own RTMP code published a real H.264 stream over `rtmp://` and `rtmps://` to an RTMP server on the build computer) |
 | Bench, 1 Dec | Live video quality: an encoder output buffer the worst frame fits, QP 18 to 40, a QP-floor ladder that comes back down, `set_video` `standard` (2 Mbit/s) or `hd` (4 Mbit/s), and the encoder's numbers in `sitesentry.video` and the log | Built (9010), compiled, host tested (with a simulated encoder) |
 | Bench, 1 Dec | Image colour: the cause of the warm cast found (the IMX335 tuning stops ST's automatic white balance from starting, so no white balance is applied), white balance presets on the tuning's own profiles, anti-flicker 50 Hz by default, Indoor or Outdoor, all through `set_image`; the ISP's numbers and the sensor's frame rate in `sitesentry.image` and the log | Built (9011), compiled, host tested (ST's own white balance and exposure code on the camera's own tuning) |
+| Bench, 1 Dec | Automatic white balance works on the IMX335: the profile without a reference colour (D65) is left out of the list the automatic white balance is given (wb auto, built-in tunings only), so ST's code starts; presets and the custom tuning unchanged; `awb_ok` true, a plain log line if it ever fails | Built (9012), compiled, host tested (ST's own white balance run frame by frame on the camera's tuning) |
 | Lucas, 1 Dec | Instant wake (`set_wake`): a mains or solar camera keeps an MQTT-over-TLS connection to the portal's wake server; a message on its own topic means "check in now" and nothing else (`sitesentry.wake`) | Built (9008), compiled, host tested (the camera's own MQTT client and TLS code against mosquitto over TLS on the build computer) |
 
 The code is in `Custom/Services/SiteSentry/` (new files) with small, marked hooks in the webhook
@@ -103,6 +105,9 @@ service, the capture path (`system_service.c`), the upload queue and the service
   Its log line "Connecting to ..." now hides the stream key.
 
 - **Instant wake is off** (9008) until the portal sends `set_wake`: no connection is made.
+- **The colours are white balanced** (9012): `wb` stays `auto`, and on the IMX335 the automatic
+  white balance now starts (stock CamThink's never did, so the picture had the sensor's own warm
+  colours); anti-flicker is 50 Hz (9011). See "Automatic white balance fixed (9012)".
 
 No detect loop, no check-ins, no live view, no live video and no wake connection run until the
 portal turns them on.
@@ -1776,8 +1781,8 @@ has no reference colour"`, `"wb_gains": null`, `"ccm": false`.
   tunings, for comparison (tested): JudgeII gives `neutral` TL84 4015 K (nearer 5000 than 6650),
   MiniLBox gives `neutral` its 6140 K profile. The profile used is in the log and in
   `sitesentry.image.wb_profile`.
-- **Proposed for a later build, after the bench confirms the cause: let the automatic white balance
-  start.** The safe, evidence-based change is to end the profile list the automatic white balance
+- **Proposed in 9011, built in 9012 (see "Automatic white balance fixed (9012)" below): let the
+  automatic white balance start.** The safe, evidence-based change is to end the profile list the automatic white balance
   sees at D50 (set D65's `referenceColorTemp` to 0 in the copy given to the algorithm, or give D65 a
   measured reference colour). Every number it then uses is CamThink's own; it would blend between
   A, TL84 and D50, and daylight scenes would sit on D50 (a little warm in shade). It is not in 9011:
@@ -1965,6 +1970,132 @@ and anti-flicker (nothing else in the tuning changes; grayscale is not read as a
 exposure control on the camera's tuning (never past one frame, whole flicker periods); the exact
 `sitesentry.image` JSON and log line. The ISP itself, the hot-swap and the colours need a camera
 (bench section V).
+
+## Automatic white balance fixed (9012)
+
+**9012 lets the automatic white balance start, with no new colour numbers.** It is the change 9011
+proposed (above, "The fix"), and the default stays `wb` `auto`: with the fix, auto is the right
+default for new cameras. The manual presets are exactly as in 9011.
+
+### The cause, in short
+
+CamThink's IMX335 tuning lists four white balance profiles, A 2856 K, TL84 4000 K, D50 5000 K and
+D65 6500 K, but D65 was never measured: its reference colour is `{ 0, 0, 0 }`. ST's `ISP_AWB_Init`
+(`isp_awb_algo.c`) refuses a whole tuning with such a profile (`ISP_ERR_AWB`, 210), every frame, so
+the automatic white balance never ran: no gains, no colour matrix, the sensor's own warm colours.
+`camera.c` does not read the error, so it was silent.
+
+### The fix
+
+- **The list the automatic white balance is given leaves out unmeasured profiles.** For `wb` `auto`
+  on the built-in Indoor and Outdoor tunings, `camera_fill_isp_iq_scene` (through the fork's
+  `ss_image_overlay_iq`, `ss_image_iq_awb_drop_unreferenced`) takes out of the profile list every
+  profile whose reference colour is all zero, and moves any later ones up. On this tuning that is D65,
+  the last: the list ends at D50, and A, TL84 and D50 keep every one of CamThink's numbers (reference
+  colour, gains, matrix, label). ST's code then starts, and its own rules do the rest. A reference
+  colour with only one zero is not "unmeasured" (it is damaged): it is kept, and still reported.
+  Nothing is done when no profile is unmeasured (ST's own tunings) or when none would be left.
+- **Only the copy given to the algorithm**: the camera's table in `isp_param_conf.h` is not edited.
+  The installer's custom tuning never goes through `camera_fill_isp_iq_scene` (the device service and
+  the quick snapshot build it from the saved profile), so it is used exactly as saved; the host check
+  `test/image_sites.sh` proves the code has it that way.
+- **The presets keep every profile**: `daylight` is still D65 (gains 2.45, 1.00, 1.55, D50's matrix),
+  as in 9011. Choosing a preset's profile now reads the sensor's built-in tuning as it is
+  (`camera_fill_isp_iq_builtin`), so a camera in auto does not pick from the shortened list.
+- **The hot-swap keeps the list in step** (`camera_apply_isp_iq_runtime`): going to a preset copies
+  the preset tuning's whole profile list into the ISP's cache (unused while the algorithm is off, but
+  read by `sitesentry.image` and `GET /api/v1/isp/awb`); going back to auto copies the shortened list
+  and restarts the algorithm (as 9011); and, new, when auto stays auto but the list changes (a custom
+  tuning replaced by Indoor or Outdoor with `scene`, or the page's ISP mode), the algorithm is
+  restarted with the new list straight away. CamThink kept the old list until the next restart. The
+  gains are left as they are in that case: ST's algorithm undoes them when it reads the statistics.
+- **If it still fails**: ST's error is now read every frame (`ISP_GetStatus`). The first time, the
+  log says "SiteSentry: automatic white balance could not start (profile ... has no reference
+  colour), so the picture has the sensor's own colours. A set_image wb preset fixes the colours",
+  once, and again only if it fails again after having run. `sitesentry.image` reports it as 9011
+  does: `"awb_ok": false` and `awb_problem`, now also "the ISP refused its tuning" if ST's code
+  refuses a tuning the fork's check passes (not expected). The log also says once a boot which
+  profiles were left out: "SiteSentry: automatic white balance leaves out D65 (6500 K): it has no
+  reference colour".
+
+### What it does with each light
+
+ST's automatic white balance places the scene's red to blue ratio (from the statistics, before the
+ISP's gains, black level included) between the profiles' reference ratios: A 2259, TL84 1441, D50 928
+(thousandths). Within 5% of a profile it uses that profile exactly; between two it blends their gains
+and matrices; past the last (bluer than D50) it stays on D50.
+
+Run on the build computer (`make -C Custom/Services/SiteSentry/test awb`): ST's own
+`ISP_Algo_AWB_Process`, `ISP_AWB_Init`, `ISP_AWB_GetConfig` and `ISP_SVC_Stats_EvaluateUp`,
+unchanged, frame by frame on the camera's tuning as 9012 gives it for auto, with the ISP's gain stage,
+matrix, black level and statistics simulated. The scenes are white as the sensor sees it under each
+light: the tuning's own reference colours for A, TL84 and D50, and for D65 (which the tuning has no
+reference for) ST's measured IMX335 daylight white (JudgeII "DAY", 6650 K). ST's JudgeII A and TL84
+whites (a second module) are run too. From a camera start in auto (gains and matrix off):
+
+| Light | Sensor white R, G, B (R/B) | Settles on | By frame | Gains R, G, B | Matrix rows |
+|---|---|---|---|---|---|
+| A (tuning) | 61, 66, 27 (2259) | **2856 K**, A | 6 | 1.40, 1.00, 2.75 | 1.515 -1.023 0.509; -0.860 2.110 -0.250; 0.250 -2.610 3.410 |
+| TL84 (tuning) | 49, 65, 34 (1441) | **4000 K**, TL84 | 6 | 1.77, 1.00, 2.35 | 1.551 -0.694 0.131; -0.387 1.677 -0.339; 0.055 -0.668 1.599 |
+| D50 (tuning) | 39, 66, 42 (928) | **5000 K**, D50 | 6 | 2.20, 1.00, 1.80 | 1.801 -0.648 -0.152; -0.355 1.699 -0.344; 0.098 -0.957 1.859 |
+| D65 (ST JudgeII DAY) | 38, 68, 49 (775) | **5000 K**, D50 | 6 | 2.20, 1.00, 1.80 | D50's |
+| A (ST JudgeII) | 61, 65, 30 (2033) | 3172 K, blend | 6 | 1.50, 1.00, 2.64 | 1.525 -0.932 0.405; -0.729 1.990 -0.275; 0.196 -2.073 2.910 |
+| TL84 (ST JudgeII) | 46, 68, 37 (1243) | 4385 K, blend | 6 | 1.94, 1.00, 2.14 | 1.648 -0.676 0.022; -0.375 1.677 -0.341; 0.072 -0.779 1.700 |
+
+- **It converges and stays**: each run settles by frame 6 (ST asks for statistics 5 frames after a
+  change, `ALGO_ISP_LATENCY` plus 3) and then writes nothing more for 300 frames (its own
+  anti-oscillation). Under the office's TL84-like light it settles on TL84, 4000 K, CamThink's own
+  `office` numbers, not A.
+- **The light changing while it runs** (office, lamp, daylight, D50, office again): each change is
+  followed within one statistics cycle; back to the office from D50 it settles on 4058 K, not 4000 K,
+  because ST's `EvaluateUp` undoes the D50 gains in whole numbers (a red value of 48.8 becomes 48),
+  which moves the ratio just past the 5% "sticky" band. That is ST's code, within 60 K.
+- **Back to auto from any preset** (the hot-swap's restart): under A light it settles on A by
+  frame 6 from each of the four presets. Restarted with the list while TL84's gains are still on, it
+  stays at TL84 (4058 K, the same rounding).
+- **Darker or brighter**: the TL84 white 20% darker gives 4079 K, 20% brighter 4000 K; the D50 white
+  gives 5000 K either way. (The black level of 12 is in ST's ratio, so a dark scene reads a little
+  bluer; the exposure control keeps scenes near its target, so this stays small.)
+- **9011, the same scene**: `ISP_ERR_AWB` on all 300 frames, no gains or matrix ever written.
+
+What this cannot show: whether CamThink's (ST's MiniLBox) reference colours match this camera's lens
+and sensor, and how the colour matrix looks on real objects. That is the bench (steps 157 to 166).
+Daylight and shade sit on D50 (the list has nothing bluer), a little warm; `daylight` stays
+available as a preset.
+
+### What the portal sees
+
+No new field. On a 9012 camera in auto, while running:
+
+```json
+"image": { "isp_mode": "indoor", "wb": "auto", "anti_flicker": "50", "running": true,
+           "awb": "auto", "awb_enabled": true, "awb_ok": true, "wb_profile": "TL84",
+           "color_temp": 4000, "wb_gains": [1.77, 1, 2.35], "ccm": true, ... }
+```
+
+`awb_ok` true and `wb_gains` not `null` mean it works. `wb_profile` is the profile it sits on
+exactly (`A`, `TL84` or `D50`), `null` while it blends two (then `color_temp` is between, for
+example 4385). `color_temp` in auto is never above 5000 on this tuning. The log line reads "image
+indoor, wb auto (auto, 4000 K), ...". See `docs/PORTAL-CHANGES.md` section 18.
+
+### Memory and size
+
+No new buffers. The list is shortened in the tuning copy `camera_fill_isp_iq_scene` already fills (a
+600 byte profile list copy on the stack for a moment); the hot-swap compares the lists field by
+field. See `docs/SITESENTRY-BUILD.md`, build 9012.
+
+### Checked on the build computer
+
+`make -C Custom/Services/SiteSentry/test awb` (`test/awb_test.c`, new, 56 checks): the table and
+runs above. `make ... image` (`test/image_test.c`, 288 checks, 27 new): the list auto is given (A,
+TL84 and D50 with every number unchanged, D65's slot free, the fifth as it was, nothing else in the
+tuning changed, ST's `ISP_AWB_Init` accepts it and the fork's check agrees); the function on ST's
+tunings (untouched), with an unmeasured profile in the middle (the later ones move up), a damaged
+reference (kept and still reported), none measured (left alone), a short buffer; every preset keeps
+every profile and `daylight` is still D65; a custom tuning as saved is still refused and reported.
+`make ... imagesites` (`test/image_sites.sh`, new): the list is changed only inside
+`camera_fill_isp_iq_scene`, and both custom tuning paths (device service and quick snapshot) build
+their tuning without it. The ISP itself, the hot-swap and the colours need a camera (bench section W).
 
 ## What the camera stores
 
@@ -2614,6 +2745,54 @@ red, green and blue object, in the middle of the picture; the lights as they nor
 156. Leave the camera on whichever preset looked right in step 146 (most likely `office`) with
      anti-flicker 50, and note it for Lucas.
 
+**W. Automatic white balance (9012)** (the same setup as V: bench camera on mains, Full speed, ISP
+mode Indoor, Grayscale off, the office under the white LED panels, the white paper and the coloured
+objects in the middle of the picture)
+
+157. **Before loading 9012**: set the camera to `wb` `auto` (`set_image`), start live video and take a
+     screenshot with the paper in view (the 9011 picture: yellow-orange). Keep it and step 146's
+     `office` screenshot for the comparison.
+158. Load 9012 (App only; the 9005 web package stays). Device Information shows `4.3.1.9012`; uploads
+     say `fw_version` `us-v4.3.1-12`. The camera's log, soon after the camera starts, has
+     "SiteSentry: automatic white balance leaves out D65 (6500 K): it has no reference colour", and
+     no "automatic white balance could not start".
+159. **auto works**: with `wb` `auto` (nothing to send if it was left on auto), start live video.
+     Within a second the picture is no longer yellow-orange. The next check-in's `sitesentry.image`
+     has `"awb": "auto"`, `"awb_ok": true`, no `awb_problem`, `wb_gains` not `null`, `"ccm": true`,
+     and `color_temp` near 4000 (expected `"wb_profile": "TL84"`, `"color_temp": 4000`,
+     `"wb_gains": [1.77, 1, 2.35]` under these panels, or a value between 2856 and 5000 with
+     `wb_profile` `null` if the panels are warmer or cooler than TL84). The log line every minute
+     reads "wb auto (auto, ... K)". `/api/v1/isp/awb`: `"enable": true`, `"mode": "auto"`,
+     `current_color_temp` the same as `color_temp`, three profiles (A, TL84, D50) and two free slots.
+160. **Compare the office scene**: take a screenshot with the paper in view and put it beside step
+     157's (9011 auto) and step 146's (`office`). Expected: 9012 auto looks like `office`, or very
+     close; the paper white or nearly. Note any tint (green, magenta, still warm) for Lucas.
+161. **Stays put**: leave live video running for 5 minutes without moving the camera. `color_temp`
+     does not change between check-ins, and the picture does not pulse or shift colour.
+162. **Changes with the light**: with live video running, light the paper with a warm lamp
+     (incandescent or warm white LED) close to it for 30 seconds, then take it away; then, if there
+     is a window, point the camera at the daylit window area for 30 seconds. Expected: with the lamp,
+     the picture stays neutral and `color_temp` falls towards 2856; in daylight `color_temp` goes to
+     5000 (it cannot go above: the list ends at D50), and the picture may look a little warm in
+     shade; back in the office it returns to about 4000 within a second or two.
+163. **Presets as in 9011**: send `wb` `daylight`: `"awb": "manual"`, `"wb_profile": "D65"`,
+     `"color_temp": 6500`, `wb_gains` `[2.45, 1, 1.55]` (as 9011; it is not moved to D50), and
+     `/api/v1/isp/awb` lists all four profiles. Then `office`: TL84 4000. Then `auto` again: within a
+     second the picture is back to step 159's, `"awb_ok": true` (9011 went back to yellow-orange).
+164. **Kept across a restart**: with `auto`, restart the camera: the first photo and the live video
+     already have step 159's colours after a few frames; `awb_ok` true.
+165. **Photos and clips**: with `auto`, take a photo from the portal (`capture`) and make a detection
+     with clips on: both have the same colours as the live video.
+166. **Custom tuning untouched**: export the tuning on Image Management, choose ISP mode Custom with
+     that file imported: `sitesentry.image.isp_mode` `custom`, and the camera uses the custom tuning
+     as saved (if it was exported while in auto on 9012, it has three profiles and auto works; a file
+     exported on 9011 has D65 without a reference colour, and `awb_ok` is false with the D65 reason,
+     with the log line once). Then `set_image` `scene` `indoor`: accepted, and within a second
+     `awb_ok` is true and the colours are step 159's, with no restart (the algorithm is restarted with
+     the built-in list).
+167. Leave the camera on `wb` `auto` with anti-flicker 50 if step 160 looked right; if `office` looked
+     clearly better, leave it on `office` and note why for Lucas.
+
 Not tested on the bench for now (not built): the SD archive and `upload_original`, battery
 check-ins on a timed wake, the NE303 PIR gate.
 
@@ -2634,10 +2813,12 @@ check-ins on a timed wake, the NE303 PIR gate.
 - **Image colour and exposure** (9011):
   - **Not tested on a camera**: the colours of each preset, the hot-swap, anti-flicker against the
     office's lights and the frame rate numbers (bench section V).
-  - **`auto` still does not work on the IMX335** (the cause above): 9011 keeps stock behaviour by
-    default and gives presets. Fixing `auto` is proposed, not built.
-  - **The presets are CamThink's own profiles**, not a measured tuning for this lens; whether they
-    are right is bench step 148.
+  - **`auto` works from 9012** ("Automatic white balance fixed (9012)"), shown with ST's own code
+    on the build computer, not yet on a camera (bench section W).
+  - **The profiles are CamThink's own** (their reference colours are ST's, from the MiniLBox
+    module), not a measured tuning for this lens; whether they are right is bench steps 148 and
+    160. In auto, daylight and shade sit on D50 (5000 K, the bluest profile with a reference
+    colour), a little warm; measuring D65's reference colour on this camera would let auto use it.
   - **The 16 to 17 frames a second is not fixed**: the code shows the exposure is not the cause; 9011
     reports `sensor_fps` so the bench can see where frames are lost.
   - **`max_exposure` is not built** (it cannot raise the frame rate on this camera).

@@ -1,4 +1,4 @@
-# Portal changes needed for SiteSentry firmware us-v4.3.1-11
+# Portal changes needed for SiteSentry firmware us-v4.3.1-12
 
 For the SiteSentry portal team. The firmware fork (`docs/SITESENTRY.md` has the full detail and
 every payload) adds things the portal does not handle yet. Until these are made, a fork camera
@@ -988,7 +988,7 @@ that ignores it gets anti-flicker 50 Hz (the camera's new default) and nothing e
 
   | `wb` | Target | Profile | Suggested label for staff |
   |---|---|---|---|
-  | `auto` | | the tuning's automatic white balance (does not start on the IMX335 today) | "Automatic" |
+  | `auto` | | the tuning's automatic white balance (does not start on the IMX335 on us-v4.3.1-11; works from us-v4.3.1-12, section 18) | "Automatic" |
   | `warm` | about 2850 K | A, 2856 K | "Warm light (incandescent, warm white LED)" |
   | `office` | about 4000 K | TL84, 4000 K | "Office light (fluorescent, neutral LED panels)" |
   | `neutral` | about 5000 K | D50, 5000 K | "Neutral daylight" |
@@ -1013,7 +1013,9 @@ that ignores it gets anti-flicker 50 Hz (the camera's new default) and nothing e
   `sitesentry.image` is the camera's own record of the result.
 - Suggested default for our cameras: none needed for anti-flicker (the camera defaults to 50 Hz).
   For indoor cameras under fluorescent or LED panels, staff choose `office` after looking at the
-  picture; outdoor cameras stay `auto` until the bench has tried the presets in daylight.
+  picture; outdoor cameras stay `auto` until the bench has tried the presets in daylight. **From
+  us-v4.3.1-12 `auto` works and is the default to keep** (section 18): send a preset only when staff
+  find `auto` wrong for a scene.
 
 ### 2. What the camera reports (`src/gateway/ne301/parse.ts`, `src/gateway/types.ts`)
 
@@ -1070,3 +1072,40 @@ expired or merged. `parse.ts`: `image` with `running` false (four fields), runni
 in auto with `awb_ok` false and `awb_problem`, `null` `wb_profile`, `color_temp`, `wb_gains` and
 `lux`; unknown values kept as text; extra fields ignored. The custom-tuning refusal shown to staff
 with the Indoor or Outdoor choice.
+
+## 18. Automatic white balance works (us-v4.3.1-12)
+
+us-v4.3.1-12 makes `wb` `auto` work on the IMX335 (the camera side is in `docs/SITESENTRY.md`,
+"Automatic white balance fixed (9012)"). **No field, command or value is added or removed**; the
+portal needs no change to keep working. What changes is what the existing fields say, and the
+suggested default.
+
+- **Default**: leave new cameras on `auto` (send nothing). `office` and the other presets stay for
+  a scene where staff find `auto` wrong. A camera already set to a preset stays on it after the
+  update: to try `auto`, send `{ "type": "set_image", "wb": "auto" }`.
+- **`sitesentry.image` in auto on us-v4.3.1-12** (while running):
+
+  ```json
+  "image": { "isp_mode": "indoor", "wb": "auto", "anti_flicker": "50", "running": true,
+             "awb": "auto", "awb_enabled": true, "awb_ok": true, "wb_profile": "TL84",
+             "color_temp": 4000, "wb_gains": [1.77, 1, 2.35], "ccm": true, "...": "..." }
+  ```
+
+  | Field | On us-v4.3.1-11 in auto | On us-v4.3.1-12 in auto |
+  |---|---|---|
+  | `awb_ok` | `false` | `true` (it works) |
+  | `awb_problem` | "profile D65 (6500 K) has no reference colour" | not sent; if it is, one of the reasons in section 17, or the new "the ISP refused its tuning" (not expected) |
+  | `wb_profile` | `null` | `A`, `TL84` or `D50` when it sits on one; `null` while it blends two |
+  | `color_temp` | `null` | the automatic white balance's estimate, 2856 to 5000 (never above 5000 on this tuning) |
+  | `wb_gains`, `ccm` | `null`, `false` | the gains in use, `true` |
+
+  The presets report exactly as on us-v4.3.1-11 (`daylight` is still D65, 6500 K).
+- **Staff warning**: keep section 17's warning for `awb` `auto` with `awb_ok` false. On
+  us-v4.3.1-12 it should not appear on a camera with the built-in tuning; it can still appear on a
+  camera running the installer's custom tuning (`isp_mode` `custom`) saved with an unmeasured profile,
+  where the fix is to choose Indoor or Outdoor (`scene`).
+- **Display**: in auto, show "White balance: Automatic (about 4000 K)" from `color_temp`, and the
+  profile name when `wb_profile` is not `null`.
+- **Tests** (`parse.ts`): `image` in auto with `awb_ok` true, a `wb_profile` and `color_temp`; with
+  `wb_profile` `null` and `color_temp` 4385 (blending); `awb_problem` "the ISP refused its tuning"
+  kept as text.
