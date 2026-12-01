@@ -11,7 +11,8 @@ it now: detect mode on mains with the photo label and check-ins every 10 seconds
 release `us-v4.3.1-4`, adds alarm clips, build 9005, release `us-v4.3.1-5`, adds the
 Solar power setting, and build 9006, release `us-v4.3.1-6`, adds live video on demand; build 9007,
 release `us-v4.3.1-7`, fixes its certificate checks; build 9008, release `us-v4.3.1-8`, adds
-instant wake, which has not run on a camera yet).
+instant wake, and build 9009, release `us-v4.3.1-9`, makes it read NanoMQ's refusals; neither has
+run on a camera yet).
 Everything was compiled with CamThink's own toolchain and the parts that do not need hardware
 were tested on a computer. Every item in the bench test plan below must pass before a second
 camera gets this firmware.
@@ -1228,8 +1229,12 @@ mode after restarting several times", "the camera's webhook is not set up", "the
 on the camera, send set_wake again", "could not reach the wake server", "the wake server's
 certificate was refused" (with a hint in brackets, as section 14 of the portal changes: "(not from a
 trusted root)", "(wrong host name)", ...), "the wake server refused the camera's login" (CONNACK 4
-or 5), "the wake server refused the connection" (any other refusal, a TLS alert), "the wake server
-refused the camera's topic" (SUBACK 0x80), "the wake server did not answer" (no SUBACK within 30
+or 5), "the wake server refused the connection" (any other refusal, a TLS alert, or a server that
+closes the connection instead of answering: NanoMQ 0.25.7 does that for a wrong key, so with
+NanoMQ a wrong key shows as this reason), "the wake server refused the camera's topic" (any SUBACK
+return code of 0x80 or above: 0x80 is MQTT 3.1.1's failure, and NanoMQ 0.25.7 answers 0x87, "not
+authorized", even on 3.1.1; 9009 on, 9008 read only 0x80 as a refusal), "the wake server did not
+answer" (no SUBACK within 30
 seconds), "the connection to the wake server was lost", "not enough memory on the camera for
 instant wake", "instant wake could not start".
 
@@ -1383,12 +1388,26 @@ roots plus a test CA; only the RTOS calls are stand-ins (`test/wake_shim/`, pthr
 recursive mutexes as ThreadX's are). Against mosquitto 2.0 set up as the contract asks (a password
 per camera, `pattern read ss/%u/wake`, the portal allowed to publish): connected, and the server saw
 MQTT 3.1.1, clean session, keepalive 60, client id and user the camera's id; a wrong key, a server
-refusing the topic, a certificate from an unknown root or for another name, and no server, each
+refusing the topic (SUBACK 0x80, 0x87 and 0x8F; 0x00, 0x01 and 0x02 granted, 9009), a certificate from an unknown root or for another name, and no server, each
 with its reason; another camera's topic gets nothing (mosquitto's access list grants the
 subscription and delivers nothing, so the camera cannot tell: see Known limits); the timing above;
 bursts; a wake during a check-in; four payloads; set_wake off; under valgrind no memory lost and no
 memory errors; the server stopped and started again (lost, a check-in, back after the 5 s step);
-and no part of any key in the camera's output or the server's log.
+and no part of any key in the camera's output or the server's log; and (9009) a refused login with the
+camera's client id, after which the camera is connected again.
+
+**Against NanoMQ 0.25.7 too (9009)**, the portal's wake server (`test/wake_nanomq.sh`, run by the same
+`make ... wakee2e NANOMQ=<path to nanomq>`; skipped without it). The pinned release package
+`nanomq-0.25.7-linux-amd64.deb` (sha256 `eb2ecf53c7f95474b8e82c5ae69802f39361a9b7b421c571d205611c98e83d50`,
+checked) was unpacked with `dpkg-deb -x` and its `bin/nanomq` run from there, set up as the portal
+does: a password per camera, an access list allowing each user to subscribe to `ss/${username}/wake`
+only, the portal allowed to publish. Connected; a wrong key ("the wake server refused the
+connection": NanoMQ closes the connection without a CONNACK); another camera's topic (NanoMQ answered
+SUBACK 0x87 and logged "acl deny subscribe": "the wake server refused the camera's topic"); the same
+wake timings (under 1 ms median, slowest 12 ms in one run), bursts, payloads and set_wake off;
+valgrind; the server stopped and started; a refused login with the camera's client id (NanoMQ drops
+the camera's connection for it, see Known limits; the camera is connected again after its 5 second
+step); no key in any output or NanoMQ's log.
 
 ## What the camera stores
 
@@ -1880,8 +1899,8 @@ what MediaMTX sends, from any computer:
 the portal's wake server on `video.unifiedsec.com.au:8883`, installed by its
 `public/setup/wake-server.sh`)
 
-119. Load 9008 (App only; the 9005 web package stays). Device Information shows `4.3.1.9008`;
-     uploads say `fw_version` `us-v4.3.1-8`. Before the portal sends `set_wake`, the `sitesentry`
+119. Load 9009 (App only; the 9005 web package stays; 9009 is 9008 with NanoMQ's refusals read).
+     Device Information shows `4.3.1.9009`; uploads say `fw_version` `us-v4.3.1-9`. Before the portal sends `set_wake`, the `sitesentry`
      block says `"wake": "off"`. Photos, check-ins, clips and live video work as on 9007.
 120. The portal sends `set_wake`. The log shows "instant wake set to
      mqtts://<id>:***@video.unifiedsec.com.au:8883 topic ss/<id>/wake", then "instant wake
@@ -1962,6 +1981,15 @@ check-ins on a timed wake, the NE303 PIR gate.
     heap is short the wake reports "not enough memory on the camera for instant wake"; it is not
     measured on a camera yet (bench step 123).
   - **One wake server**: the camera keeps one connection; a new `set_wake` replaces it.
+  - **NanoMQ 0.25.7: a refused login that reuses a camera's client id knocks that camera's live
+    connection off** (checked on the build computer: anyone who can reach the server and knows a
+    camera's id, which is not secret, can do it, without the key). The camera reports `failed`, "the
+    connection to the wake server was lost", checks in, and reconnects through its normal back-off
+    (5 s, 10 s, 30 s, then every 60 s), so it fails safe: commands still arrive at the check-ins and
+    the portal goes back to 10 second check-ins while it is not connected. Repeated on purpose it
+    would keep the camera off instant wake. mosquitto 2.0 keeps the camera connected in the same test.
+  - **NanoMQ 0.25.7 closes the connection on a wrong key** without a CONNACK, so the camera reports
+    "the wake server refused the connection", not "... refused the camera's login".
 - **One RTMP stream at a time**: the portal's live video and the installer's own RTMP setting share
   CamThink's RTMP push; while the installer's stream runs, `live_stream` is refused.
 - **The live stream key is reused for reconnects**: after a drop the camera reconnects with the

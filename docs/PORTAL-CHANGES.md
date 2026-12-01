@@ -1,4 +1,4 @@
-# Portal changes needed for SiteSentry firmware us-v4.3.1-8
+# Portal changes needed for SiteSentry firmware us-v4.3.1-9
 
 For the SiteSentry portal team. The firmware fork (`docs/SITESENTRY.md` has the full detail and
 every payload) adds things the portal does not handle yet. Until these are made, a fork camera
@@ -736,7 +736,9 @@ the camera builds it; where it says more than the contract, that is marked "came
   with no per-camera step on the server), must let each camera **subscribe only to
   `ss/<its id>/wake`**, and must accept publishes from the portal over HTTPS with a secret.
 - **Camera**: MQTT 3.1.1, clean session, keepalive 60 s (it pings every 30 s), one subscription at
-  QoS 0, nothing published, no last will. A refused subscription (SUBACK 0x80) is reported; a broker
+  QoS 0, nothing published, no last will. A refused subscription is reported: from us-v4.3.1-9 any
+  SUBACK return code of 0x80 or above (NanoMQ 0.25.7 answers 0x87 even on MQTT 3.1.1; us-v4.3.1-8
+  read only 0x80, so with NanoMQ it would report a refused topic as `connected`). A broker
   that grants the subscription and then delivers nothing (mosquitto's `acl_file` does that for a
   topic the user may not read) cannot be seen by the camera: test it by waking a camera after
   `set_wake`.
@@ -778,7 +780,9 @@ Validate to exactly the camera's limits (safety rule 6); the camera refuses anyt
   `mqtts://<camera_id>:***@host:port`). **Never write the key to the audit log or any portal log.**
 - The key: HMAC-SHA256(server secret, `"wake:" || camera_id || ":" || generation`), hex, only its
   hash stored; staff revoke by raising `generation` (rotate) and the portal reissues `set_wake`.
-- Issue it once, automatically, to every eligible camera: `fw_version` `us-v4.3.1-8` or later,
+- Issue it once, automatically, to every eligible camera: `fw_version` `us-v4.3.1-8` or later
+  (**camera: us-v4.3.1-9 or later recommended** with NanoMQ, see section 1; 9008 was only ever on
+  the build computer),
   `power_source` `mains` or `solar`; reissue after a rotate. As with `set_schedule`, expire an older
   queued `set_wake` when a newer one is queued for the same camera.
 
@@ -847,3 +851,22 @@ value, missing, unknown, the certificate reason with and without a hint); issued
 us-v4.3.1-8 or later on mains or solar; the 60 s / 10 s interval following `wake`; one wake per
 queue burst from every path; a failed publish logged and not blocking; the broker's auth hook (right
 key subscribes to its own topic only, a wrong or rotated key refused).
+
+### 7. NanoMQ 0.25.7, as checked on the build computer (us-v4.3.1-9)
+
+The camera's own MQTT and TLS code was run against NanoMQ 0.25.7 (the pinned release package, its
+sha256 checked) with an access list of `ss/${username}/wake`, read only, per user:
+
+- Connects, subscribes and hears wakes exactly as with mosquitto (`docs/SITESENTRY.md`, "Checked on
+  the build computer").
+- **Another camera's topic: SUBACK 0x87** (logged by NanoMQ as "acl deny subscribe"). us-v4.3.1-9
+  reports "the wake server refused the camera's topic".
+- **A wrong key: NanoMQ closes the connection without a CONNACK**, so the camera reports "the wake
+  server refused the connection", not "... refused the camera's login". Treat both as "check the
+  key" on the staff page.
+- **Known limit: a refused login that reuses a camera's client id knocks that camera's live
+  connection off.** The camera ids are not secret, so anyone who can reach port 8883 can do it
+  without a key. The camera fails safe: it reports `failed` ("the connection to the wake server was
+  lost") with a check-in, the portal puts it back on 10 second check-ins, and it reconnects through
+  its back-off (5 s, 10 s, 30 s, then every 60 s). Worth raising with NanoMQ, or limiting who can
+  reach 8883, if it is seen in practice.
