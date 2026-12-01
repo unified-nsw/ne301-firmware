@@ -1,4 +1,4 @@
-# Portal changes needed for SiteSentry firmware us-v4.3.1-6
+# Portal changes needed for SiteSentry firmware us-v4.3.1-7
 
 For the SiteSentry portal team. The firmware fork (`docs/SITESENTRY.md` has the full detail and
 every payload) adds things the portal does not handle yet. Until these are made, a fork camera
@@ -184,8 +184,11 @@ Every queued command is audited (safety rule 8), including the server-queued `se
 ## 8. Certificates
 
 The camera now checks the portal's certificate and host name. It trusts only Let's Encrypt
-(ISRG Root X1 and X2), GlobalSign Root R3 and DigiCert Global Root G2, unless a custom CA is
-loaded on the camera. Vercel's certificates come from Let's Encrypt. **Before moving the portal
+(ISRG Root X1 and X2; from us-v4.3.1-7 also Root YR and Root YE, Let's Encrypt's Generation Y),
+GlobalSign Root R3, DigiCert Global Root G2 and Google Trust Services Root R1 and R4, unless a
+custom CA is loaded on the camera. From us-v4.3.1-7 the camera also checks P-384 signatures (Let's
+Encrypt's ECDSA chains, GTS Root R4); us-v4.3.1-6 and earlier refuse those.
+Vercel's certificates come from Let's Encrypt. **Before moving the portal
 to a host or CDN whose certificates chain to another root, add that root to the firmware
 first**, or every fork camera stops uploading (it keeps its photos and sends them once it can
 verify the server again). Cameras must be given the portal's host name in the Webhook URL, never
@@ -588,8 +591,10 @@ the reason in brackets:
   random token per start, accepted by MediaMTX's auth hook for publishing to `live/<camera_id>`
   only, until `issued_at + duration_s + 60 s`, then never again. Store it hashed with the session.
 - Use `rtmps://` (port 1936). The camera checks the server's certificate exactly as the webhook's:
-  it must chain to a built-in root (Let's Encrypt ISRG X1 and X2 are there) and be issued for the
-  URL's host. **MediaMTX must serve `fullchain.pem`**. Never give the camera an IP address.
+  it must chain to a built-in root (Let's Encrypt ISRG X1, X2, YR and YE are there) and be issued
+  for the URL's host. **MediaMTX must serve `fullchain.pem`**. Never give the camera an IP address.
+  A us-v4.3.1-6 camera works only with an RSA certificate served as the full chain (see section
+  14); us-v4.3.1-7 also takes ECDSA certificates and the short chain.
 - Offer the button only for a camera reporting `fw_version` `us-v4.3.1-6` or later, with
   `power_source` `mains` or `solar` and `sitesentry.power_mode` `full_speed`. An older fork camera
   answers `failed_command_ids` `{ "id", "reason": "unknown command" }`.
@@ -627,13 +632,15 @@ In the upload's `sitesentry` block (sent while `live_stream` is not `off`, and w
 | `failed` | given up; `live_stream_reason` says why (kept until the next `live_stream`) | "Live video could not start: <reason>" and a Try again button |
 
 `live_stream_reason` values: "could not reach the video server", "the video server's certificate
-was refused", "the video server refused the stream, check the stream key", "the connection to the
+was refused" (from us-v4.3.1-7 followed by a hint in brackets, see section 14), "the video server
+refused the stream, check the stream key", "the connection to the
 video server was lost", "not enough memory on the camera for the stream", "the camera's video
 stream did not start", "the stream was stopped on the camera's web page", "the installer's RTMP
 stream is on, switch it off on the camera", "the camera is on battery power, live video needs
 mains power", "the camera is in low power mode, set Power mode to Full speed", "the stream could not
 be started". Keep an unknown value as text. Raise a staff warning (not an alert) for the
-certificate and refused reasons: they mean MediaMTX or the token handling needs fixing.
+certificate and refused reasons: they mean MediaMTX or the token handling needs fixing. Match the
+certificate reason by its start ("the video server's certificate was refused"), not the whole text.
 
 **The camera sends a check-in straight away when the stream goes `on` or `failed`**, so the portal
 hears within a second or two. A stream that ends because its time ran out goes `off` with no
@@ -684,3 +691,27 @@ space and `/` refused, `duration_s` 29, 30, 600, 601 and 30.5), `stop`; the repl
 mains or solar in Full speed; the extend loop sends the same key with a new id; stop when the last
 viewer leaves; the MediaMTX auth hook (right token publishes to its own path only, a wrong or
 expired token is refused, the same token accepted again within the session); audit rows.
+
+## 14. Certificate refusals say why (us-v4.3.1-7)
+
+From us-v4.3.1-7 the certificate reason for live video carries a short hint in brackets, the first
+one or two of: "not from a trusted root", "wrong host name", "expired or not yet valid",
+"unsupported signature or key", "not for a server", "revoked", "no certificate sent", "other
+problem". For example:
+
+```json
+"sitesentry": { "...": "...", "live_stream": "failed",
+                "live_stream_reason": "the video server's certificate was refused (not from a trusted root)" }
+```
+
+- The whole reason is at most 99 characters (the camera holds up to 127; the portal's limit is
+  200). A camera before us-v4.3.1-7 sends the text without brackets.
+- `src/gateway/ne301/parse.ts`: treat any reason starting "the video server's certificate was
+  refused" as the certificate reason (the staff warning in section 13), and show the whole text.
+- Staff wording, suggested: "not from a trusted root" usually means MediaMTX is not serving
+  `fullchain.pem`, or (on us-v4.3.1-6 only) the certificate is ECDSA; "wrong host name" means the
+  URL's host is not on the certificate.
+- Nothing else changes: no new command, field or value. A us-v4.3.1-7 camera can be offered the
+  Live video button exactly as a us-v4.3.1-6 camera (section 13).
+- Tests: parsing a reason with and without the hint, and an unknown hint, all as the certificate
+  reason.

@@ -73,8 +73,9 @@ service, the capture path (`system_service.c`), the upload queue and the service
 - **`image_id` is longer**: `cam01_<seconds>_<boot tag><sequence>`, for example
   `cam01_1795852931_a3f10042`, so two photos in the same second never share an id.
 - **The webhook refuses a server certificate it cannot trust** (patch 3). If the portal's
-  certificate does not lead to one of the four built-in roots (Let's Encrypt ISRG X1 and X2,
-  GlobalSign R3, DigiCert G2), or is for a different host name, uploads stop until that is
+  certificate does not lead to one of the built-in roots (Let's Encrypt ISRG X1, X2, YR and YE,
+  GlobalSign R3, DigiCert G2, GTS R1 and R4; see "Certificates and roots (9007)"), or is for a
+  different host name, uploads stop until that is
   fixed. Vercel's certificates come from Let's Encrypt, so this should pass; it is the first
   thing to check on the bench.
 - **A failed upload is retried** instead of being marked sent.
@@ -992,11 +993,12 @@ the webhook and the clip upload, so the fork adds:
 - a small hook in librtmp (`RTMP_SetTLSOps` in `rtmp.h`): after librtmp opens the TCP connection
   for an `rtmps://` URL, the handshake and every read and write go through the hook;
 - `ss_rtmps.c`, which fills the hook with mbedTLS: `MBEDTLS_SSL_VERIFY_REQUIRED`, the URL's host
-  name for SNI and the name check, and the built-in root bundle (ISRG X1 and X2 for Let's Encrypt,
-  GlobalSign R3, DigiCert G2, GTS R1 and R4), the webhook's exact settings. DECISION: the built-in
+  name for SNI and the name check, and the built-in root bundle (ISRG X1, X2, YR and YE for Let's
+  Encrypt, GlobalSign R3, DigiCert G2, GTS R1 and R4), the webhook's exact settings. DECISION: the built-in
   roots only, as the clip upload: a custom CA loaded for the portal's own host would not cover the
-  video server. A refused certificate is logged as the webhook's is: "RTMPS: server certificate
-  refused for video.unifiedsec.com.au (verify flags 0x8)".
+  video server. A refused certificate is logged as the webhook's is, with the reason in words from
+  9007: "RTMPS: server certificate refused for video.unifiedsec.com.au: not from a trusted root
+  (verify flags 0x8)".
 
 Cost: about 2 KB of code (no new library); the whole feature added 10,600 bytes to the App. Let's
 Encrypt issues for `video.unifiedsec.com.au`, which the bundle covers. **MediaMTX must serve the full
@@ -1015,6 +1017,93 @@ unreadable roots were refused; the stream password appeared in no output. Not ch
 camera's own network stack and encoder, and MediaMTX itself (bench steps below).
 
 Also: the installer's own RTMP setting now accepts `rtmps://` too, with the same checks.
+
+### Certificates and roots (9007)
+
+**The 9006 bench failure.** `live_stream` to `rtmps://video.unifiedsec.com.au:1936` failed with "the
+video server's certificate was refused" (verify flags 0x8, "not trusted"). The cause was in the
+camera's elliptic curve code, not its hash list:
+
+- SHA-384 and SHA-512 were already on in the camera's build: `Appli/Makefile` passes
+  `-DMBEDTLS_SHA384_C -DMBEDTLS_SHA512_C`, Morse's `mm_mbedtls_config.h` (included at the end of
+  `config-ccm-psk-tls1_2.h`) turns them on too, and the 9006 link map holds
+  `mbedtls_sha512_finish`. 9007 also writes them in `config-ccm-psk-tls1_2.h` itself (guarded), so
+  the file alone gives the camera's feature set. The configuration has no `MBEDTLS_HAVE_TIME`, so
+  the clock was not the cause.
+- CamThink's port sends ECDSA to the STM32N6 PKA unit (`MBEDTLS_ECDSA_VERIFY_ALT`,
+  `port/ecdsa_alt.c`), which in their code handles **P-256 only**; for any other curve
+  `mbedtls_ecdsa_verify()` returned "bad input", and with the switch on mbedTLS's own software
+  verify is not compiled. Let's Encrypt's ECDSA intermediates (E5 to E9, YE1 to YE3) and roots
+  (X2, YE) are **P-384**, so every signature they make (on the server's certificate, and the root
+  on the intermediate) could not be checked: mbedTLS reports that as "not trusted". GTS Root R4
+  (Cloudflare's WE1) is P-384 too. The same was true of the key exchange (`MBEDTLS_ECDH_*_ALT`)
+  if a server picked P-384.
+- The webhook to Supabase worked because its chain is RSA all the way (RSA keys go to the PKA's
+  modular exponentiation, which takes up to 4160 bits, so RSA 4096 roots such as ISRG X1 work).
+- The 9006 host tests passed because they built mbedTLS with its default configuration, which
+  has software ECDSA for every curve.
+
+**The fix.** `port/ecdsa_alt.c` and `port/ecdh_alt.c` keep P-256 on the PKA and do every other
+curve (P-384, P-521) in software: the same steps as mbedTLS's own `ecdsa.c` and `ecdh.c`, on its
+public big number and curve functions. DECISION: software fallback for the other curves rather
+than turning the PKA switches off (which would slow every P-256 handshake) or extending CamThink's
+PKA code to P-384 (more code, needs a camera to test). Signing is unchanged (P-256 only): the
+camera never signs as a TLS client. A software P-384 check takes longer than the PKA's P-256;
+measure "live video on (connected in N ms)" on the bench (step 112).
+
+**Let's Encrypt Generation Y.** Since 2026 Let's Encrypt issues from new intermediates under two
+new roots: **YR1 and YR2 (RSA 2048) under ISRG Root YR (RSA 4096)** and **YE1 and YE2 (P-384) under
+ISRG Root YE (P-384)**. Those roots are not yet in the big trust stores, so Let's Encrypt's default
+chains end with a cross-sign: YR2, then Root YR signed by ISRG Root X1; YE2, then Root YE signed
+by ISRG Root X2, then X2 signed by X1. 9007 adds **Root YR and Root YE** to the built-in roots
+(keeping X1 and X2), so a server that sends only the short chain (leaf and YR2 or YE2) also
+verifies. Fingerprints, checked on the certificate files and against two ISRG sources (the
+certificates page, `letsencrypt.org/certificates`, from its source `github.com/letsencrypt/website`
+at `23b5b77`, and ISRG's CP/CPS 6.0, `github.com/letsencrypt/cp-cps` at `9b6d0da`; crt.sh and the
+CCADB could not be reached from the build sandbox, and the roots are not in Mozilla's or Chrome's
+lists yet):
+
+| Root | Key | SHA-256 fingerprint |
+|---|---|---|
+| ISRG Root YR | RSA 4096 | `E5:7B:7E:6F:15:0C:41:91:02:E8:D5:C0:55:72:9F:F9:67:B9:D1:A8:29:BF:00:CE:C8:9C:A6:04:EB:F4:A8:6F` |
+| ISRG Root YE | ECDSA P-384 | `E1:4F:FC:AD:5B:00:25:73:10:06:CA:A4:3A:12:1A:22:D8:E9:70:0F:4F:B9:CF:85:2F:02:A7:08:AA:5D:56:66` |
+
+Cost: 2,550 bytes more PEM text in flash (10,479 bytes for the eight roots), and about 5 KB more
+memory while a TLS connection is set up (the roots are parsed for each webhook, clip and live video
+connection and freed after; measured on the build computer: 20.7 KB for eight, was 15.3 KB).
+
+**Which chain works with which build** (all checked on the build computer with the camera's
+configuration):
+
+| Server sends | 9006 | 9007 |
+|---|---|---|
+| RSA leaf, R10 to R14 (to X1) | works | works |
+| RSA leaf, YR2, Root YR by X1 (Let's Encrypt's default RSA chain) | works | works |
+| RSA leaf, YR2 only | refused, not trusted | works (Root YR built in) |
+| ECDSA leaf, E5 to E9 (with or without X2 by X1) | refused, not trusted | works |
+| ECDSA leaf, YE2, Root YE by X2, X2 by X1 (default ECDSA chain) | refused, not trusted | works |
+| ECDSA leaf, YE2 only | refused, not trusted | works (Root YE built in) |
+| a P-384 key exchange (server prefers secp384r1) | handshake fails | works |
+
+So with Lucas's new RSA certificate from YR2, 9006 already works **if MediaMTX serves the full
+chain** (`fullchain.pem`, which holds the Root YR cross-sign); with only the leaf and YR2 it was
+refused. With 9007 both work, and so does an ECDSA certificate.
+
+**Why a certificate was refused, in words.** From 9007 the webhook, clip upload and live video log
+lines carry the reason in words before the flags ("not from a trusted root", "wrong host name",
+"expired or not yet valid", "unsupported signature or key", "not for a server", "revoked", "no
+certificate sent", "other problem"), and live video's `live_stream_reason` carries the first two:
+"the video server's certificate was refused (not from a trusted root)" (at most 99 characters).
+"Not from a trusted root" also covers a signature the camera could not check, as in 9006, and an
+intermediate missing from the chain the server sends.
+
+**Checked on the build computer** (`make -C Custom/Services/SiteSentry/test chains`): test copies
+of every CA above with fresh keys (never real private keys) and the real key types and signature
+hashes, each chain checked offline and in a TLS handshake by the camera's live video TLS code
+against `openssl s_server`; and the real public intermediates and cross-signs (E7 and E7 by X1,
+R11, YR2, YE2, Root YR by X1, Root YE by X2, X2 by X1, in `test/public/`) checked with their real
+signatures against the real built-in roots. Built with 9006's `ecdsa_alt.c` and `ecdh_alt.c`, 26
+of these checks fail exactly as the bench camera did; with 9007's, all pass.
 
 ### Speed: how fast a stream starts
 
@@ -1491,7 +1580,8 @@ section 13 of `docs/PORTAL-CHANGES.md`, send the commands from a test reply)
 102. **rtmps**: the same with `rtmps://video.unifiedsec.com.au:1936/live`. `on` within a second or
      two; the picture as in step 100. If it says `failed`, "the video server's certificate was
      refused", the log line "RTMPS: server certificate refused for ... (verify flags 0x...)" says why
-     (0x8: MediaMTX serves `cert.pem` without the intermediate: use `fullchain.pem`).
+     (0x8: MediaMTX serves `cert.pem` without the intermediate: use `fullchain.pem`). **On 9006 this
+     failed with an ECDSA certificate: see S below.**
 103. A wrong password: `failed`, "the video server refused the stream, check the stream key" (or
      "could not reach the video server" if MediaMTX closes the connection before the publish
      step: note which), with a check-in at once.
@@ -1518,6 +1608,29 @@ section 13 of `docs/PORTAL-CHANGES.md`, send the commands from a test reply)
 110. 30 minutes of 2 minute streams back to back (the portal or a script): no restarts, free memory
      steady in the logs. Measure the data used on the SIM for one 2 minute stream on 4G.
 
+**S. Certificates for live video (9007)** (as R; MediaMTX on `video.unifiedsec.com.au:1936`. To see
+what MediaMTX sends, from any computer:
+`openssl s_client -connect video.unifiedsec.com.au:1936 -servername video.unifiedsec.com.au -showcerts </dev/null | grep -E "^ *[0-9] s:|i:"`)
+
+111. Load 9007 (App only; the 9005 web package stays). Device Information shows `4.3.1.9007`;
+     uploads say `fw_version` `us-v4.3.1-7`. Photos, check-ins and a clip still upload to the
+     portal and Supabase Storage (their chains did not change).
+112. The RSA certificate from YR2 with the full chain (leaf, YR2, Root YR by ISRG Root X1): send
+     `live_stream` with `rtmps://video.unifiedsec.com.au:1936/live`: `on`, the picture as in step
+     100. Note "live video on (connected in N ms)".
+113. The short chain (leaf and YR2 only, for example a file made from `cert.pem` and the first
+     certificate of `chain.pem`): still `on` (Root YR is built in from 9007).
+114. An ECDSA certificate (certbot `--key-type ecdsa`, P-256 key, issued from YE1 or YE2), full
+     chain: `on`. Note N against step 112: the P-384 checks run in software, expect it a little
+     slower, not seconds.
+115. The same with `--elliptic-curve secp384r1` (a P-384 key): `on`.
+116. Refusals say why: MediaMTX with `cert.pem` only (no intermediate): `failed`, "the video
+     server's certificate was refused (not from a trusted root)"; the log line ends "not from a
+     trusted root (verify flags 0x8)". `rtmps://` to the server's IP address: "(wrong host name)".
+117. A clip upload to `https://wrong.host.badssl.com/` (as step 86): the log says "TLS server
+     certificate refused for wrong.host.badssl.com: wrong host name (verify flags 0x4)".
+118. Put MediaMTX back on the RSA full chain. Ten live streams in a row: all `on`, no restarts.
+
 Not tested on the bench for now (not built): the SD archive and `upload_original`, battery
 check-ins on a timed wake, the NE303 PIR gate.
 
@@ -1529,6 +1642,10 @@ check-ins on a timed wake, the NE303 PIR gate.
   it already makes (the daily check photo, the button). A timed 30 minute wake needs a new
   wake duty in `Custom/Core/System/wake_scheduler.c` and U0 sleep handling, which should be built
   and tested with a camera in hand.
+- **The roots are built in.** A server whose chain ends at a root not in the bundle (ISRG X1, X2,
+  YR, YE, GlobalSign R3, DigiCert G2, GTS R1, R4) is refused until a new build adds it. Elliptic
+  curve signatures other than P-256 (P-384, P-521) are checked in software since 9007; the camera
+  cannot sign with them (it never needs to as a TLS client).
 - **Expired certificates are not refused**: the camera's mbedTLS is built without date checks
   (`MBEDTLS_HAVE_TIME_DATE` is off in CamThink's configuration), as in stock firmware. The host
   name and the chain to a trusted root are checked.

@@ -305,3 +305,39 @@ checks, 8 TLS checks, 7 RTMPS certificate checks and 5 RTMP and RTMPS publishing
 camera's librtmp and publisher sending a real H.264 stream to ffmpeg as an RTMP server, plain and
 through a TLS front; needs `ffmpeg`, `ffprobe` and `python3`, skipped without them), all passing.
 Commits made inside the image, with CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-7 (2026-12-01)
+
+Branch `sitesentry` at commit `ccd3751` (the release commit; the commit after it is
+documentation only), built the same way from a clean tree with `make clean` then
+`make pkg VERSION_BUILD=9007`, behind the build sandbox's proxy: about 4 minutes 30 seconds. No
+warnings (the App is built with `-Werror`). Fixes the 9006 bench failure of `rtmps://` (the
+camera could not check P-384 signatures, so Let's Encrypt's ECDSA chains were refused), adds ISRG
+Root YR and Root YE, and says why a certificate was refused. The web pages are unchanged: the web
+package is still `1.5.0.9005` (rebuilt, same size).
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9007_pkg.bin` (load this) | 4045696 | `2006ccf6e68ddfb164769617049a717e62a69df7acf970bcbd0dd1731d3f1749` |
+| `ne301_Web_v1.5.0.9005_pkg.bin` (unchanged web pages; a camera with 9005's needs nothing new) | 330304 | `40514127ba3f398125db38b3aa10fb9ca2673ebe561316b43fa26f7ea85b9835` |
+| `ne301_App.bin` | 4043636 | `1f0f7435d8722c48212fc9843a26934112d5dbf87d2cf5e6278b017d0a198568` |
+| `ne301_Web.bin` | 329280 | `41c3e13661e4d5f0ed02bde13c43a98847986769b1faab7955aa19c90e72bc42` |
+
+The App grew by 4,456 bytes over 9006 (the two roots 2.5 KB of PEM text, the software ECDSA and
+ECDH paths about 1 KB, as mbedTLS's curve code was already linked, the reasons in words the rest).
+It may use 4,193,280 bytes, so 149,644 bytes (about 146 KB) are left. No new fixed buffers; each
+TLS connection set-up parses about 5 KB more of roots while it connects (see "Certificates and
+roots (9007)" in `docs/SITESENTRY.md`). `Script/verify_ota_package.py` passes on both packages (it
+prints the App as `4.3.1.47`, the low byte of 9007; the description carries the full `4.3.1.9007`).
+
+Host-side tests at the same commit (`make -C Custom/Services/SiteSentry/test`): 211 arming
+checks, 121 command checks, 1611 OSD and power checks, the label call-site check, 52 check-in
+checks, 297 clip checks (301 with the real stream), the real H.264 clip checks, 283 live stream
+checks, 8 TLS checks, 80 certificate chain checks (new), 7 RTMPS certificate checks and 5 RTMP and
+RTMPS publishing checks, all passing. **From 9007 the TLS, chain and RTMPS tests build mbedTLS with
+the camera's own configuration** (`config-ccm-psk-tls1_2.h` and the `-DMBEDTLS_*` flags read from
+`Appli/Makefile`, through `test/host_mbedtls/ss_host_mbedtls_config.h`) and the camera's
+`port/ecdsa_alt.c` and `port/ecdh_alt.c`; only the STM32 hardware parts (AES, GCM, SHA, RSA and the
+P-256 PKA) are software, the PKA through a P-256 stand-in (`host_pka_p256.c`). Built with 9006's
+`ecdsa_alt.c` and `ecdh_alt.c`, 26 of the chain checks fail with verify flags 0x8, as the bench
+camera did. Commits made inside the image, with CamThink's commit hooks on.
