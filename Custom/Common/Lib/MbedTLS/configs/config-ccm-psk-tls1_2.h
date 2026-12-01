@@ -50,6 +50,16 @@
 #define MBEDTLS_SHA256_C
 #define MBEDTLS_SHA256_ALT
 #define MBEDTLS_HAL_SHA256_ALT
+/* SiteSentry fork (us-v4.3.1-7): SHA-384 and SHA-512 (software). Public certificate chains sign
+ * with SHA-384 (Let's Encrypt's E and YE intermediates and roots, GTS Root R1 and R4). They were
+ * already on, but only through Appli/Makefile (-D) and Morse's mm_mbedtls_config.h below; written
+ * here so this file alone gives the camera's feature set (the host TLS tests build from it). */
+#ifndef MBEDTLS_SHA384_C
+#define MBEDTLS_SHA384_C
+#endif
+#ifndef MBEDTLS_SHA512_C
+#define MBEDTLS_SHA512_C
+#endif
 #define MBEDTLS_SSL_CLI_C
 #define MBEDTLS_SSL_SRV_C
 #define MBEDTLS_SSL_TLS_C
@@ -135,7 +145,9 @@
 #define MBEDTLS_ECDH_C
 #define MBEDTLS_ECDSA_C
 
-/* PKA hardware offload for P-256 (port/pka_p256_alt.c, ecp_alt.c, ecdh_alt.c, ecdsa_alt.c) */
+/* PKA hardware offload for P-256 (port/pka_p256_alt.c, ecp_alt.c, ecdh_alt.c, ecdsa_alt.c).
+ * SiteSentry fork (us-v4.3.1-7): ECDSA verify and ECDH on other curves (P-384, P-521) fall back
+ * to software in ecdsa_alt.c and ecdh_alt.c; they used to be refused. */
 #define MBEDTLS_ECP_INTERNAL_ALT
 #define MBEDTLS_ECP_NORMALIZE_JAC_ALT
 #define MBEDTLS_ECP_DOUBLE_JAC_ALT
