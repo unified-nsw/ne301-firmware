@@ -11,7 +11,8 @@ it now: detect mode on mains with the photo label and check-ins every 10 seconds
 release `us-v4.3.1-4`, adds alarm clips, build 9005, release `us-v4.3.1-5`, adds the
 Solar power setting, and build 9006, release `us-v4.3.1-6`, adds live video on demand; build 9007,
 release `us-v4.3.1-7`, fixes its certificate checks; build 9008, release `us-v4.3.1-8`, adds
-instant wake, and build 9009, release `us-v4.3.1-9`, makes it read NanoMQ's refusals; neither has
+instant wake, and build 9009, release `us-v4.3.1-9`, makes it read NanoMQ's refusals; build 9010,
+release `us-v4.3.1-10`, fixes live video quality and adds `set_video`; none of 9008 to 9010 has
 run on a camera yet).
 Everything was compiled with CamThink's own toolchain and the parts that do not need hardware
 were tested on a computer. Every item in the bench test plan below must pass before a second
@@ -34,13 +35,14 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 10. [Alarm clips](#alarm-clips)
 11. [Live video on demand (9006)](#live-video-on-demand-9006)
 12. [Instant wake (9008)](#instant-wake-9008)
-13. [What the camera stores](#what-the-camera-stores)
-14. [Building](#building)
-15. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-16. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-17. [Bench test plan](#bench-test-plan)
-18. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-19. [Licence](#licence)
+13. [Live video quality (9010)](#live-video-quality-9010)
+14. [What the camera stores](#what-the-camera-stores)
+15. [Building](#building)
+16. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+17. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+18. [Bench test plan](#bench-test-plan)
+19. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+20. [Licence](#licence)
 
 ## What the fork does
 
@@ -62,6 +64,7 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 | Lucas, 30 Nov | Alarm clips: a 10 second H.264 clip of each detect burst (2 s before, 8 s after), kept on the SD card or flash, uploaded straight to Storage through a one-time address from the portal (`set_clips`, `clip_upload`, `clips_waiting`, `clip_done`, `clips_lost`; web page switch) | Built (9004), compiled, host tested, MP4s made from a real H.264 stream checked with ffprobe and played in Chrome |
 | Lucas, 30 Nov | Solar power setting (`set_power` `solar`, web page): detect mode and clips keep running at night, the battery is reported, check-ins at the battery interval, clips pause below 30% battery until 40% (`sitesentry.clips_state`) | Built (9005), compiled, host tested |
 | Lucas, 30 Nov | Live video on demand (`live_stream`): the camera's RTMP push to an address the portal gives, only while someone watches, stopping by itself; `rtmps://` with the webhook's certificate checks (`sitesentry.live_stream`) | Built (9006), compiled, host tested (the camera's own RTMP code published a real H.264 stream over `rtmp://` and `rtmps://` to an RTMP server on the build computer) |
+| Bench, 1 Dec | Live video quality: an encoder output buffer the worst frame fits, QP 18 to 40, a QP-floor ladder that comes back down, `set_video` `standard` (2 Mbit/s) or `hd` (4 Mbit/s), and the encoder's numbers in `sitesentry.video` and the log | Built (9010), compiled, host tested (with a simulated encoder) |
 | Lucas, 1 Dec | Instant wake (`set_wake`): a mains or solar camera keeps an MQTT-over-TLS connection to the portal's wake server; a message on its own topic means "check in now" and nothing else (`sitesentry.wake`) | Built (9008), compiled, host tested (the camera's own MQTT client and TLS code against mosquitto over TLS on the build computer) |
 
 The code is in `Custom/Services/SiteSentry/` (new files) with small, marked hooks in the webhook
@@ -854,7 +857,7 @@ Only when there is something to say; at most 4 in each list, newest first.
 ### Memory and cost
 
 - While clips are on and detect mode is looking: a rolling buffer of `max_mb` (4 MB) and a 512
-  frame table (8 KB) from the camera's 24 MB PSRAM pool (halved down to 1 MB if the pool cannot
+  frame table (8 KB) from the camera's 52 MB PSRAM pool (halved down to 1 MB if the pool cannot
   spare it; the log says how much it got and how full the pool is). Given back 10 seconds after
   detect mode stops looking (disarmed, battery, Low power mode). About 61 KB of fixed buffers in
   PSRAM (the clip list with room for 8 upload addresses, the task stack, write and read buffers).
@@ -1147,7 +1150,7 @@ in the portal: a decision for Lucas.
   default 2 minutes, 135 MB for the 10 minute limit. **Lucas to decide the longest `duration_s`
   the portal offers on 4G sites.**
 - **Memory while streaming:** CamThink's RTMP push keeps a send queue of 8 frames of up to 512 KB
-  (4 MB from the 24 MB PSRAM pool), freed when the stream ends; with clips on, their rolling
+  (6 MB from 9010, 4 MB before, from the 52 MB PSRAM pool), freed when the stream ends; with clips on, their rolling
   buffer (4 MB) is beside it. If the pool cannot spare it, the start fails with "not enough
   memory on the camera for the stream". The connecting task's stack (16 KB) and, DECISION, the
   RTMP push's send and auto-start tasks' stacks (8 KB to 16 KB each, for the TLS handshake during a
@@ -1324,7 +1327,7 @@ stops; leaving `connected` is always to `failed` or `off`, so this only adds the
   settings and the connection's state) and the wake task's 8 KB stack in PSRAM.
 - **Memory while connected**, measured on the build computer with the camera's TLS configuration
   and its eight built-in roots (`wake_e2e`, 64-bit, so a little more than on the camera): about
-  **125 KB** of heap, from the camera's 24 MB PSRAM pool (`hal_mem_*`): the TLS session (mbedTLS's
+  **125 KB** of heap, from the camera's 52 MB PSRAM pool (`hal_mem_*`): the TLS session (mbedTLS's
   16 KB in and out record buffers), the parsed roots (about 21 KB) and a copy of their text (10.5
   KB), the client. Plus the MQTT client task's **16 KB stack**, from the 256 KB FreeRTOS
   compatibility heap in PSRAM (the stock MQTT client takes the same when an installer uses it).
@@ -1409,6 +1412,287 @@ valgrind; the server stopped and started; a refused login with the camera's clie
 the camera's connection for it, see Known limits; the camera is connected again after its 5 second
 step); no key in any output or NanoMQ's log.
 
+## Live video quality (9010)
+
+**Bench, 1 Dec:** a still, dim, indoor scene in the portal's live video (RTMPS from the camera's
+own H.264 stream, 1280x720 at 30 frames a second) showed very large flat 16x16 blocks across a
+plain wall, while the burned-in label stayed fairly legible. The network was not the limit (Wi-Fi;
+the video server passes the H.264 through to WebRTC untouched). 9010 makes the camera say what its
+encoder is doing, removes the cause that the code can prove, and adds a setting for more bits.
+
+### What causes the blocks
+
+The question was whether CamThink's "QP-floor escape" is the cause: after 30 output buffer
+overflows in a row it raises the lowest QP (quantiser: higher is coarser) the rate control may use,
+by 8, and keeps it until the encoder is started again. **From the code: the mechanism is real and
+it does latch, but the code alone cannot show that it is what the bench saw.** The bit rate on its
+own gives the same picture in a dim, noisy scene. The new numbers (below) tell the two apart on
+the camera.
+
+What the code shows, step by step (`Custom/Hal/enc.c` and the VeriSilicon library in
+`Middlewares/Third_Party/VideoEncoder/source/h264/`):
+
+1. The encoder's output buffer was 292 KB (`VENC_OUT_BUFFER_SIZE`).
+2. A frame that does not fit is thrown away (`H264EncApi.c`, "After stream buffer overflow discard
+   the coded frame"). The camera uses one reference frame, so the library also sets
+   `H264ENCSTAT_START_STREAM`: the next frame must be a key frame (`enc.c` also asks for one).
+3. The rate control's update (`H264AfterPicRc`) is skipped for a thrown-away frame, and enc.c gives
+   a key frame a time increment of 0, so nothing in the rate control moves: the next key frame gets
+   the same QP, is the same size and overflows again. **Once one key frame overflows, every frame
+   after it does,** with no picture, until something changes the QP.
+4. After 30 (one second) the escape sets the floor to 25 + 8 = 33 (25 is `VENC_DEFAULT_RATE_CTRL_QP`),
+   then 41 and 49 if overflows go on. The floor stays until `enc_start` runs. That happens when the
+   video hub starts the camera pipeline for its first subscriber (live video, a clip's lead-in, the
+   web page's live view, RTSP, the installer's RTMP or MQTT telemetry), so a floor raised while
+   clips keep a lead-in running lasts into every later live stream until all of them stop.
+5. When does a key frame not fit 292 KB? The key frame's QP is not aimed at a size: it is the
+   average of the last P frame's QP and the average P frame QP of the last second
+   (`H264RateControl.c`, `PicQuant`). In a still scene P frames cost almost nothing, so the rate
+   control lowers their QP, down to CamThink's minimum of 10, and the next key frame follows.
+
+What we measured on the build computer instead of a camera: libx264, set as close to this encoder
+as it goes (main profile, CABAC, no 8x8 transform, simple search), on a synthetic dim wall (luma
+about 45 with a gentle gradient, sensor noise of standard deviation 3 to 16, through RGB565 as pipe
+1 delivers it). The VC8000NanoE is less efficient than libx264, so its frames are bigger than these.
+
+| Key frame, 1280x720 | QP 10 | QP 15 | QP 20 | QP 25 | QP 30 | QP 33 | QP 41 |
+|---|---|---|---|---|---|---|---|
+| dim wall, noise 3 | 360 KB | 190 KB | 65 KB | 6 KB | 1 KB | 1 KB | 1 KB |
+| dim wall, noise 6 | 508 KB | 337 KB | 186 KB | 67 KB | 4 KB | 1 KB | 1 KB |
+| dim wall, noise 10 | 641 KB | 470 KB | 310 KB | 168 KB | 45 KB | 10 KB | 1 KB |
+| dim wall, noise 16 | 772 KB | 602 KB | 435 KB | 285 KB | 134 KB | 65 KB | 1 KB |
+| uniform random noise (the worst picture) | 1362 KB | 1105 KB | 908 KB | 748 KB | 578 KB | 486 KB | 250 KB |
+
+| Bits for one second (30 frames, a key frame first) | QP 25 | QP 28 | QP 30 | QP 33 | QP 36 |
+|---|---|---|---|---|---|
+| dim wall, noise 6 | 15.8 Mbit | 4.1 Mbit | 0.9 Mbit | 0.2 Mbit | 0.1 Mbit |
+| dim wall, noise 10 | 40.2 Mbit | 21.4 Mbit | 10.8 Mbit | 2.2 Mbit | 0.2 Mbit |
+| dim wall, noise 16 | 68.3 Mbit | 46.2 Mbit | 32.0 Mbit | 15.5 Mbit | 4.1 Mbit |
+
+So:
+
+- **The latch is possible on this scene.** A noisy dim key frame at QP 10 to 20 is over 292 KB;
+  with the encoder's lower efficiency even QP 25 (the first frame) can be.
+- **The first rung (33) is enough for a natural dim scene,** and at QP 33 the wall's noise and its
+  gentle gradient are quantised away, leaving each 16x16 block flat: the bench picture. Rungs 41 and
+  49 need key frames over 292 KB at QP 33, which only something like pure random noise gives. If
+  the bench camera shows a floor of 41 or 49, something else is going on and the log will say.
+- **The bit rate alone gives the same picture.** Noise that changes every frame costs bits in every
+  P frame too. To fit about 1.84 Mbit/s the rate control needs QP of about 30 (noise 6), 33 (noise
+  10) or 36 (noise 16), the same flat blocks with no overflow and no floor at all. Doubling the bit
+  rate lowers that by only 1 to 2 QP; it helps less than taking the noise out of the picture would
+  (see Known limits).
+
+Two more things found on the way:
+
+- **A buffer overrun.** enc.c put the stream after a 64 byte header but told the encoder it had the
+  whole buffer, so the largest frames could be written up to 64 bytes past its end (into the next
+  PSRAM variable). Fixed: the encoder is given the buffer less the header.
+- **Colour steps.** Pipe 1 is RGB565: red and blue have 32 levels. At the brightness of a dim wall
+  that is a few levels across the whole wall, so a smooth gradient is drawn in steps; noise hides
+  them until the encoder quantises the noise away. See "YUV instead of RGB565" below.
+
+### What changed in 9010
+
+- **An output buffer the encoder's worst frame fits** (`ss_venc_out_buffer_bytes`, `enc.h`):
+  400 bytes a macroblock plus 2 KB for the SPS, PPS, slice headers and alignment pad, rounded up to
+  4 KB: **1,445,888 bytes at 1280x720** (3600 macroblocks), in PSRAM, replacing 292 KB. Why 400: the
+  H.264 standard limits a macroblock to 128 + 3072 bits (Annex A.3.1), and the encoder's own
+  integration guide (`Middlewares/Third_Party/VideoEncoder/doc`, section 4.2) recommends a buffer
+  "equal to encoded picture size", 384 bytes a macroblock. This encoder has no I_PCM mode, so the
+  standard's limit is not enforced by the hardware; the measured worst picture (uniform random
+  noise) is 1.36 MB at QP 10 with libx264 and 0.91 MB at QP 20, and the new range starts at 18. With
+  this buffer the latch cannot start in any real scene, so the ladder below should never move.
+- **The QP range for live video and clips: 18 to 40** (CamThink: 10 to 51). DECISION:
+  - 18: below it the rate control only spends bits on noise, and in a still scene it makes key
+    frames of most of a second's bits (0.2 to 0.8 MB at QP 10 to 15 above), which are too big for
+    the RTMP send queue and the web page's live view to pass on.
+  - 40: at 51 a picture is a few flat blocks. Capping cannot bring the overflow back: the worst
+    picture at QP 40 is about 0.28 MB, a fifth of the buffer. In a very noisy scene the rate control
+    may go over its bit rate rather than above QP 40 (noise 16 at QP 36 is 4.1 Mbit/s above, so a
+    small overshoot at worst; pure noise could reach tens of Mbit/s, which the send queue would
+    drop).
+  - The first frame's QP stays 25.
+- **The ladder comes back down** (`ss_venc_ladder_frame`, `ss_venc.h`). Up exactly as CamThink's
+  (30 overflows in a row, +8, at most 51, only overflows count). New: after 60 seconds with no
+  overflow the floor comes down by 4 (33, 29, 25, 21, then none: a floor at or below 18 is none),
+  each step a probe. If 5 overflows in a row follow a probe (once one overflows every following frame
+  does, so 5 is certain; about 170 ms of video), the floor goes back to the value that ran clean and
+  the next probe waits twice as long (2, 4, 8, 16, then every 32 minutes); a probe that holds halves
+  the wait again. Why CamThink made it stick: their #46 lowered the floor on the first good frame,
+  which put the encoder straight back into the setting that had just failed, and lost five hours of
+  capture on 2026-09-03. The host test runs that scene for five hours with a simulated encoder: the
+  old rule loses half of all frames (every key frame fails 30 times before one gets through), the
+  sticky rule loses 30, this ladder loses 95 (30, then 5 per failed probe, 13 probes).
+- **`set_video`** (below): `standard` (2 Mbit/s) or `hd` (4 Mbit/s).
+- **Bit rate**: standard is now 2,000,000 bit/s (CamThink's rule gave 1,843,200 at 720p30), scaled
+  by pixels a second for any other picture size.
+- **Frame limits downstream**: the RTMP send queue's slots (`rtmp_service.c`) and the web page's
+  live view (`websocket_stream_server.c`) passed frames of at most 512 KB and dropped bigger ones.
+  At 4 Mbit/s with a key frame every second, a still scene's key frame can reach about 500 KB, and a
+  dropped key frame breaks the picture until the next one, so both now take up to 768 KB. The RTMP
+  queue is 8 slots, so it now takes 6 MB from the PSRAM pool while a stream runs (was 4 MB); the
+  web page's limit is a check only (frames are sent from the encoder's buffer).
+- **The numbers**: `sitesentry.video` in uploads while the encoder runs, and the same in the
+  camera's log every 30 seconds (below).
+
+### The command
+
+```json
+{ "id": "<new uuid>", "type": "set_video", "quality": "hd" }
+{ "id": "<new uuid>", "type": "set_video", "quality": "standard" }
+```
+
+- `quality` is required: exactly `standard` or `hd` (lower case). Anything else is refused,
+  "quality must be standard or hd". An older fork camera answers "unknown command".
+- Kept in `/sitesentry.json` (`"video": { "quality": "hd" }`); **standard by default** and after the
+  file is deleted.
+- Acked at once (`ack_command_ids`). DECISION: accepted on any power source and any network, and
+  never refused on 4G. There is no technical reason on the camera: `hd` is the same picture size, so
+  the same memory, the same encoder load and the same power as `standard`; only the bits differ.
+  The 4G module is LTE category 1 (`cat1.c`), whose upload tops out at about 5 Mbit/s in theory and
+  is often 1 to 2 Mbit/s in practice, so 4 Mbit/s will often stutter there. **The portal decides**
+  (offer `hd` on Wi-Fi and Ethernet; `health.network` says which).
+- **The one encoder serves everything**: the portal's live video, alarm clips, the web page's live
+  view, RTSP and the installer's RTMP push all use the setting.
+- **While the encoder runs**, the change restarts it cleanly before its next frame (the codec is
+  released and started again with the hardware held): the next frame is a key frame with the SPS and
+  PPS, at the same picture size, so the portal's stream, a clip being recorded and the web page's
+  live view carry on with no reconnect (one frame time of gap). Its floor, counts and numbers start
+  again. The log says "encoder restarted for video quality hd (4000000 bit/s, qp 18 to 40)".
+- **Clips in hd** are about twice the size: about 5 MB for 10 seconds at 4 Mbit/s, over the
+  default `max_mb` of 4, so a clip stops early at 4 MB (about 8 seconds, never broken). Send
+  `set_clips` with `max_mb` 6 (or up to 8) when a camera with clips is set to `hd`. The rolling
+  buffer kept for the lead-in is `max_mb`, so that is 2 to 4 MB more PSRAM while armed.
+
+### What the portal sees
+
+In the upload's `sitesentry` block (from 9010 the block is also sent while the encoder runs, or
+when the setting is `hd`):
+
+```json
+"sitesentry": { "...": "...", "video_quality": "hd",
+  "video": { "quality": "hd", "width": 1280, "height": 720, "fps": 30, "kbps": 3950,
+             "target_kbps": 4000, "qp_avg": 27.5, "qp_min": 18, "qp_max": 40, "qp_floor": 0,
+             "overflows": 0, "errors": 0 } }
+```
+
+| Field | Meaning |
+|---|---|
+| `video_quality` | the setting kept on the camera, `standard` or `hd`; always in the block |
+| `video` | only while the encoder is running (live video, a clip lead-in, the web page's live view, ...); missing otherwise |
+| `quality` | the setting the encoder is running with now (differs from `video_quality` only for the frame or two after a `set_video`) |
+| `width`, `height` | the encoded picture (1280 and 720 in both settings) |
+| `fps` | frames that came out in the last full second (30 when healthy) |
+| `kbps` | the bits that came out in the last full second, in kbit/s (what the camera actually sent to its encoder output; the network may drop some) |
+| `target_kbps` | the rate control's target (2000 or 4000) |
+| `qp_avg` | the average frame QP over the last second, one decimal. About 20 to 28 is a good picture, 30 to 34 is soft with blocks on flat areas, 35 to 40 is blocky. `null` when no frame came out in the last 3 seconds (`fps` and `kbps` are then 0: the encoder is starved or failing) |
+| `qp_min`, `qp_max` | the configured range (18 and 40) |
+| `qp_floor` | the QP-floor in force, 0 = none. Anything above 0 means overflows happened in this encoder session |
+| `overflows` | output buffer overflows since the encoder started (should stay 0 from 9010) |
+| `errors` | other failed frames since then (mostly the VENC hardware timeout of ST errata ES0620 2.7.1, which CamThink's comments in enc.c say is common on still scenes; each is one dropped frame) |
+
+How to read it: `qp_floor` above 0 means the ladder raised the floor (the hypothesis); `qp_floor` 0
+with `qp_avg` 30 or more in a still dim scene means the bit rate is spent on noise (try `hd`, or
+more light); `fps` well under 30 means frames are failing or the encoder is falling behind.
+
+### HD: why not 1920x1080
+
+**Not in 9010. `hd` is 1280x720 at 4 Mbit/s with the new QP range.** What the repository shows:
+
+- **The encoder can take it on paper**: the VC8000NanoE supports up to 4080x4080, "60 fps at
+  1920 x 1080 for H.264", and "actual maximum frame rate will depend on the logic clock frequency and
+  the system bus performance" (integration guide, section 2.2). Its own memory for 1080p is about
+  4.2 MB of reference frames plus 0.4 MB (guide, tables 11 and 13), from the PSRAM pool.
+- **DCMIPP pipe 1 can give it**: CamThink's fast capture already sets pipe 1 to 1920x1080 and
+  2688x1520 (`device_service.c`, `fast_capture_resolution`).
+- **Memory is not the problem**: the build uses the 64 MB PSRAM layout, with a 52 MB pool. 1080p
+  would add about 6.9 MB of pipe 1 buffers (three RGB565 frames of 4.1 MB instead of 1.8 MB), 2.5
+  MB more encoder reference frames and 1.8 MB more output buffer: about 11 MB more, beside the 4 MB
+  of clip lead-in and the 6 MB send queue.
+- **Speed is the problem**: CamThink's own measurements in enc.c say a healthy 720p frame takes 14
+  to 19 ms in the encoder. The encoder reads its input, reference frames and writes its output in
+  PSRAM, so its time grows with the pixels: 2.25 times the pixels is about 32 to 43 ms a frame,
+  against 33 ms for 30 frames a second, while pipe 1 writes 124 MB/s of 1080p RGB565 into the same
+  PSRAM and detect mode runs the AI on pipe 2. It would most likely run below 30 frames a second
+  (about 23 to 30), and the slower encode makes the ST VENC timeout errata (ES0620 2.7.1) more
+  exposed, not less. This cannot be measured without a camera.
+- **And pipe 1 is shared**: changing its size needs the camera stopped and started again (the
+  driver refuses new pipe 1 settings while it runs, `CAM_CMD_SET_PIPE1_PARAM`), which stops detect
+  mode's pipe 2 too; every photo (detect bursts, `capture`, the daily photo) would become 1920x1080
+  (bigger uploads, about twice the size); the RTMP and web limits above would need about 1.5 MB
+  slots; and a clip would be twice `hd`'s size again.
+- DECISION: 1080p is left for a later build, tried on the bench first with a test build that sets
+  pipe 1 and the encoder to 1920x1080 and reports `fps` and `errors` (the numbers above). `hd` now
+  buys the part of the quality that is a matter of bits.
+
+### What else uses pipe 1
+
+Nothing about pipe 1 changes in 9010 (still 1280x720 RGB565), so photos, the photo and live view
+label (it scales by picture size, `ss_osd.c`), the AI boxes, clips' picture size, the web page's
+live view and quick snapshots are as they were. What changes: the stream's bit rate and QP range
+(for every viewer of the one encoder), the frame limits above, and clip sizes in `hd` (above).
+
+### YUV instead of RGB565 (not done)
+
+Checked whether pipe 1 could hand the encoder YUV directly, which would remove the RGB565 colour
+steps:
+
+- **It can, at no memory cost.** DCMIPP's pixel packer has `YUV422_1` (YUYV, one plane, 2 bytes a
+  pixel like RGB565), and the encoder takes `H264ENC_YUV422_INTERLEAVED_YUYV` with only the luma
+  address (enc.c: "In both N6_VENC_INPUT_YUV2 and N6_VENC_INPUT_RGB565 only busLuma is used").
+  `pixel_format_map.c` already maps the two. Semi-planar YUV420 (NV12) would need two planes and
+  more driver changes.
+- **But pipe 1's frames are also drawn on and photographed as RGB565:** the label on the live view
+  and photos (`ss_osd_draw_rgb565`), the AI boxes (`ai_draw.c`, `blend_rgb565_pixel`), the photo
+  JPEG path (`jpegc.c` and DMA2D, which has no YUV422 input mapping in `pixel_format_map.c`) and
+  quick snapshots. Each would need a YUYV version, tested on a camera.
+- DECISION: not in 9010. It is a change to every picture the camera makes, not only video, and
+  cannot be checked without a camera. Worth doing later if the bench shows steps on walls once QP
+  is down where it should be.
+
+### Memory and size
+
+| | standard | hd |
+|---|---|---|
+| Encoder output buffer (fixed, PSRAM, outside the pool) | 1,445,952 bytes (was 299,008) | the same |
+| Encoder reference frames and tables (pool, while running) | about 2.0 MB (guide tables 11 and 13, single buffer mode) | the same |
+| Pipe 1 frames (pool, unchanged) | 3 x 1,843,200 bytes | the same |
+| RTMP send queue (pool, while a stream runs) | 6 MB (was 4 MB) | the same |
+| Clip lead-in (pool, while armed with clips on) | `max_mb`, 4 MB by default | `max_mb`; 6 MB suggested |
+
+The App grew by 6,184 bytes over 9009 (4,060,508 bytes); see `docs/SITESENTRY-BUILD.md`. The
+fixed PSRAM section grew by 1,146,944 bytes to 58,541,824 of its 60 MB. The 52 MB pool itself is
+unchanged.
+
+### The camera's log
+
+- At every encoder start: "encoder started: 1280x720, video quality standard (2000000 bit/s, qp 18
+  to 40)".
+- Every 30 seconds while it runs: "video standard 1280x720 30 fps 1912 kbit/s (target 2000) qp avg
+  28.4, range 18 to 40, floor 0, overflows 0, other errors 0", the same numbers as
+  `sitesentry.video`.
+- `set_video`: "SiteSentry: video quality hd", then, if the encoder runs, "encoder restarted for
+  video quality hd (4000000 bit/s, qp 18 to 40)".
+- The ladder: "encoder failed 30 consecutive frames (enc ret -8); QP floor raised to 33" (as
+  CamThink's), "encoder clean for 60 s; QP floor lowered from 33 to 29 (a probe)", "encoder
+  overflowed at QP floor 29; back to 33, next probe in 120 s".
+
+### Checked on the build computer
+
+`make -C Custom/Services/SiteSentry/test venc` (`test/venc_test.c`, 156 checks): `set_video` and
+every refusal (missing, null, upper case, spaces, empty, other words, numbers, booleans, arrays), in
+a reply, the saved copy; the two profiles and the bit rate scaling and clamps; the buffer size for
+1280x720 (1,445,888), 1920x1080 and other sizes, against the standard's limit, the picture size and
+the libx264 measurements; the ladder up (33, 41, 49, 51, exhausted said once; hardware timeouts
+never raise it and do not break a run), down (33, 29, 25, 21, none after a minute each), a failed
+probe (back, wait doubled, capped at 32 minutes, halved by a probe that holds); with a simulated
+encoder: CamThink's five-hour scene under the old rule, the sticky rule and this ladder, the same
+scene with the new buffer (nothing overflows), a heavy scene that turns light (no floor again within
+about 19 minutes), a scene that fits from QP 29 for 24 hours, timeouts on top; and the numbers: one
+second's fps, kbit/s and QP average, failures, 3 seconds stale, the tick wrapping, the exact JSON and
+log line. The encoder itself, the restart and the real frame sizes need a camera (bench section U).
+
 ## What the camera stores
 
 One file on the camera's internal flash, `/sitesentry.json`, written only when something
@@ -1423,6 +1707,7 @@ changes (a command arrives or is reported), never on a timer:
   "osd": { "enabled": true, "site_name": "Test Yard", "camera_name": "Sim Camera", "size": "small", "live_view": true },
   "power": { "power": "mains" },
   "clips": { "enabled": true, "duration_s": 10, "pre_s": 2, "max_mb": 4 },
+  "video": { "quality": "hd" },
   "guard_starts": 0 }
 ```
 
@@ -1431,7 +1716,7 @@ The live video address and stream key (9006) are never stored: they live in memo
 Instant wake (9008) keeps `"wake": { "enabled", "host", "port", "username", "topic" }` here, and its
 key in the camera's NVS beside the webhook secret (`ss_wake_key`), never in this file.
 
-`schedule`, `detect`, `checkin`, `osd`, `power`, `clips` and `wake` are the command payloads as received, read again with the
+`schedule`, `detect`, `checkin`, `osd`, `power`, `clips`, `wake` and `video` (9010) are the command payloads as received, read again with the
 same code at start-up. A damaged file is treated as empty (stock behaviour). Deleting it from
 the web page's file browser resets the camera's SiteSentry settings (delete
 `/sitesentry_osd.bin` too, or a wake from sleep keeps the old photo label until the next
@@ -1937,12 +2222,72 @@ the portal's wake server on `video.unifiedsec.com.au:8883`, installed by its
 130. **Off**: `set_wake` `enabled: false`: `"wake": "off"` with a check-in at once, and still off
      after a restart.
 
+**U. Live video quality (9010)** (bench camera on mains with Power source Mains, Full speed, on
+Wi-Fi; the same still, dim, indoor scene with a plain wall as on 1 Dec, lit the same way)
+
+131. **Before loading 9010**, on 9009: start live video on the dim scene for 2 minutes, then search the
+     camera's log for "QP floor raised to". Found means CamThink's escape raised the floor in that
+     session (note the number and the `enc ret`: -8 is an output buffer overflow); not found means it
+     did not, and the blocks came from the bit rate. Take a screenshot of the wall in the portal.
+132. Load 9010 (App only; the 9005 web package stays). Device Information shows `4.3.1.9010`;
+     uploads say `fw_version` `us-v4.3.1-10` and `"video_quality": "standard"`. The log shows
+     "encoder started: 1280x720, video quality standard (2000000 bit/s, qp 18 to 40)" when a
+     stream or clip lead-in starts.
+133. **The dim scene in standard**: live video for 2 minutes, nobody moving. In the check-ins, note
+     `video.fps`, `kbps`, `qp_avg`, `qp_floor`, `overflows`, `errors`; screenshot the wall. Expected:
+     `fps` 30, `qp_floor` 0, `overflows` 0. `qp_avg` 30 or more here means the bit rate is spent on
+     sensor noise.
+134. **The same in hd**: send `set_video` `hd` while the stream runs. The log shows "encoder restarted
+     for video quality hd (4000000 bit/s, qp 18 to 40)"; the portal's player keeps playing (at most
+     a short jump, no reconnect, no "starting"); the next check-in says `"video_quality": "hd"` and
+     `video.quality` `hd`, `target_kbps` 4000. Two minutes, the same numbers and a screenshot. Expected:
+     `qp_avg` lower than in step 133 (1 to 3 lower is what the build computer's numbers suggest for
+     a noisy scene), the wall less blocky. Put the two screenshots side by side for Lucas.
+135. **The numbers in the portal**: the log line every 30 seconds ("video hd 1280x720 30 fps ...")
+     matches the latest check-in's `video` object. `kbps` stays near or under `target_kbps` (a still
+     scene often uses less). Stop the stream with nothing else running: the next check-in has no
+     `video` object.
+136. **Motion**: in hd, then standard, walk across the scene for a minute. The picture follows
+     smoothly, with no grey or broken frames at key frames (every second); note the highest `kbps`
+     and `qp_avg` while moving and `errors` (each is one dropped frame; a few a minute is CamThink's
+     known VENC timeout).
+137. **Lights on**: `qp_avg` falls and the wall's texture comes back, in both settings.
+138. **Clips in hd**: with clips on, `max_mb` 4 (the default): walk in to make a detection. The clip
+     plays to the end in the portal; note its length (expected about 8 seconds, the log says it
+     stopped at the size limit) and size. Send `set_clips` with `max_mb` 6 and repeat: about 10
+     seconds, about 5 MB. Then the same in standard (`max_mb` 4): about 10 seconds, about 2.5 MB.
+139. **The camera's own web page** live view plays in hd and in standard (the web page's limit is
+     now 768 KB a frame).
+140. **30 minutes in hd**: keep live video running for 30 minutes (three 10 minute `live_stream`
+     requests back to back, or Keep watching). Throughout: `fps` 30, `overflows` 0, `qp_floor` 0,
+     no restart (uptime keeps counting), no "Queue full" or "Frame too large" lines from RTMP in the
+     log. **Heat**: note the camera's case temperature by hand or with a thermometer at the start
+     and after 30 minutes, and the same for 30 minutes of standard the same day; hd should be no
+     warmer (same picture size, the encoder does the same work). **Memory**: note the PSRAM pool use
+     the log prints when a clip lead-in starts ("PSRAM pool N KB used of M KB") at the start and
+     after the 30 minutes; it must not have grown.
+141. **Kept across a restart**: set `hd`, restart the camera: the first check-in says
+     `"video_quality": "hd"`. Send `standard` back at the end.
+142. If `overflows` is ever above 0 or `qp_floor` above 0 in any step, save the camera's log: from
+     9010 that is not expected in any real scene, and the log says what the ladder did.
+
 Not tested on the bench for now (not built): the SD archive and `upload_original`, battery
 check-ins on a timed wake, the NE303 PIR gate.
 
 ## Known limits and what is not built
 
 - **Not tested on hardware.** Everything above is the plan to find out.
+- **Live video quality** (9010):
+  - **Not measured on a camera**: the real frame sizes, QP and bit rate of the dim scene, the
+    encoder restart on `set_video`, heat and memory over time (bench section U). The cause of the 1
+    Dec picture is narrowed to two (the floor or the bit rate), not proven; the new numbers say which.
+  - **1920x1080 is not built** (see "HD: why not 1920x1080"); `hd` is 1280x720 at 4 Mbit/s.
+  - **Noise is the bigger lever in dim scenes**: more bits help by only 1 to 2 QP there. The encoder
+    library has a noise filter (`noiseReductionEnable`, `H264Denoise.c`, only where the hardware
+    has it: `hwCfg.dnfSupport`) and the ISP has its own; neither is tried, both need a camera.
+  - **Pipe 1 stays RGB565** (see "YUV instead of RGB565"): smooth dim gradients can show steps.
+  - **`qp_avg` is the frame QP the rate control chose**; with macroblock rate control on, the QP of
+    single blocks varies a little around it.
 - **Patch 4 (SD archive, `upload_original`) is not built.**
 - **Battery cameras do not wake for check-ins.** A battery NE301 picks up commands at the wakes
   it already makes (the daily check photo, the button). A timed 30 minute wake needs a new

@@ -1,4 +1,4 @@
-# Portal changes needed for SiteSentry firmware us-v4.3.1-9
+# Portal changes needed for SiteSentry firmware us-v4.3.1-10
 
 For the SiteSentry portal team. The firmware fork (`docs/SITESENTRY.md` has the full detail and
 every payload) adds things the portal does not handle yet. Until these are made, a fork camera
@@ -870,3 +870,86 @@ sha256 checked) with an access list of `ss/${username}/wake`, read only, per use
   lost") with a check-in, the portal puts it back on 10 second check-ins, and it reconnects through
   its back-off (5 s, 10 s, 30 s, then every 60 s). Worth raising with NanoMQ, or limiting who can
   reach 8883, if it is seen in practice.
+
+## 16. Live video quality (`set_video`, `sitesentry.video`, us-v4.3.1-10)
+
+The 1 Dec bench picture (large flat blocks on a plain wall in a still, dim scene) has two possible
+causes on the camera: CamThink's encoder could lock itself into a raised minimum QP after its
+output buffer overflowed, or the 1.8 Mbit/s target is spent on sensor noise. us-v4.3.1-10 removes
+the first (a buffer the worst frame fits, and a floor that comes back down), adds a setting for more
+bits, and reports the encoder's numbers so the portal and staff can see which it is. The camera side
+is in `docs/SITESENTRY.md`, "Live video quality (9010)". **Everything here is optional**: a portal
+that ignores it gets the better encoder settings in `standard` anyway.
+
+### 1. The command (`src/gateway/types.ts`, `src/commands/validate.ts`, `src/gateway/ne301/reply.ts`)
+
+```json
+{ "id": "<new uuid>", "type": "set_video", "quality": "hd" }
+{ "id": "<new uuid>", "type": "set_video", "quality": "standard" }
+```
+
+| Field | Limits | Camera's reason when refused |
+|---|---|---|
+| `quality` | required; exactly `"standard"` or `"hd"` (lower case, no spaces) | "quality must be standard or hd" |
+
+- Acked at once (`ack_command_ids`), on any power source and any network; an older fork camera
+  answers "unknown command" (send it only to `fw_version` `us-v4.3.1-10` or later).
+- Kept on the camera across restarts; **`standard` by default**. As with `set_schedule`, expire an
+  older queued `set_video` when a newer one is queued for the same camera.
+- `standard`: 1280x720, 30 frames a second, 2 Mbit/s target, QP 18 to 40. `hd`: the same picture
+  at 4 Mbit/s. **Not 1920x1080** (the encoder and PSRAM are too slow for 1080p at 30 frames a
+  second alongside detect mode, and pipe 1 is shared with photos; see the camera doc).
+- **The camera never refuses `hd` on 4G**: there is no technical reason on the camera (same memory,
+  same encoder work). **The portal decides**: the 4G module is LTE category 1, whose upload is
+  often 1 to 2 Mbit/s, so offer `hd` only when `health.network` is `wifi` or `ethernet`, and send
+  `standard` if a camera moves to `lte`. Suggested: a per-camera staff setting "Live video quality:
+  Standard / HD" with the line "HD uses about twice the data (about 1.8 GB an hour of live video
+  against 0.9 GB). Use it on Wi-Fi."
+- **One encoder serves everything**: live video, alarm clips and the camera's own web page all
+  follow it. Changing it while live video plays restarts the encoder between two frames: the player
+  keeps playing (a short jump at most, no reconnect).
+- **Clips in `hd`** are about twice the size (about 5 MB for 10 seconds). With the default `max_mb`
+  of 4 a clip stops at 4 MB (about 8 seconds). When setting `hd` on a camera with clips on, also
+  send `set_clips` with `max_mb: 6` (the camera allows up to 8); back to 4 with `standard`. Storage
+  and data budgets: about 0.5 MB a second of clip in `hd`, 0.25 MB in `standard`.
+
+### 2. What the camera reports (`src/gateway/ne301/parse.ts`, `src/gateway/types.ts`)
+
+In the upload's `sitesentry` block. The block is now also sent while the camera's encoder runs and
+whenever the setting is `hd`. All fields are optional: treat a missing one as unknown.
+
+```json
+"sitesentry": { "...": "...", "video_quality": "hd",
+  "video": { "quality": "hd", "width": 1280, "height": 720, "fps": 30, "kbps": 3950,
+             "target_kbps": 4000, "qp_avg": 27.5, "qp_min": 18, "qp_max": 40, "qp_floor": 0,
+             "overflows": 0, "errors": 0 } }
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `video_quality` | `"standard"` or `"hd"` | the setting kept on the camera (always in the block from us-v4.3.1-10) |
+| `video` | object or missing | present only while the encoder runs (live video, a clip's lead-in while armed, the camera's web page live view); missing otherwise |
+| `video.quality` | `"standard"` or `"hd"` | the setting the encoder runs with now |
+| `video.width`, `video.height` | integer | the encoded picture, 1280 and 720 |
+| `video.fps` | integer | frames encoded in the last full second (30 when healthy; 0 when none in the last 3 s) |
+| `video.kbps` | integer | kbit/s that came out of the encoder in the last full second (0 when none in the last 3 s) |
+| `video.target_kbps` | integer | the rate control's target, 2000 or 4000 |
+| `video.qp_avg` | number (one decimal) or `null` | average frame QP over the last second; `null` when no frame came out in the last 3 s |
+| `video.qp_min`, `video.qp_max` | integer | the configured QP range, 18 and 40 |
+| `video.qp_floor` | integer | the QP floor in force, 0 = none; above 0 means overflows happened in this encoder session |
+| `video.overflows` | integer | output buffer overflows since the encoder started (expected 0) |
+| `video.errors` | integer | other failed frames since then (each a dropped frame; a few a minute is the chip's known encoder timeout) |
+
+Suggested display (staff camera page, beside Live video, only while `video` is present): "Video:
+HD, 30 fps, 3.9 Mbit/s, QP 27.5". Picture quality from `qp_avg`: under 30 "Good", 30 to 34
+"Soft", 35 and over "Blocky". A staff warning (not an alert) when `qp_floor` is above 0 or
+`overflows` above 0 ("the camera's encoder overflowed, send the camera's log to support"), and
+when `fps` is under 20 for two check-ins in a row while live video is `on`. Keep the latest values
+on the camera row; no history table is needed.
+
+### 3. Tests for the portal
+
+`validate.ts`: `standard` and `hd` accepted; missing, `null`, `"HD"`, `" hd"`, `""`, `"1080p"`,
+`1`, `true` refused; the reply builder (older `set_video` expired); sent only to us-v4.3.1-10 or
+later; `hd` not offered on `lte`. `parse.ts`: the block with and without `video`, `qp_avg` `null`,
+unknown `video_quality` kept as text, extra fields ignored.
