@@ -498,3 +498,40 @@ tuning overlay, `sitesentry.image` and the log line)**, 8 TLS checks, 80 certifi
 against mosquitto and 40 against NanoMQ 0.25.7, all passing. The image test needs nothing new: ST's
 ISP files compile for the computer with the two board headers in `test/isp_shim/`. Commits made
 inside the image, with CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-12 (2026-12-01)
+
+Branch `sitesentry` at commit `3a9b378` (the release commit; the commit after it is
+documentation only), built the same way from a clean tree with `make clean` then
+`make pkg VERSION_BUILD=9012`, behind the build sandbox's proxy: about 4 minutes. No warnings (the
+App is built with `-Werror`; the only warning in the log is Vite's chunk size note for the web pages,
+as before). Automatic white balance works on the IMX335: the profile without a reference colour (D65)
+is left out of the list the automatic white balance is given (wb auto, built-in tunings only), its
+errors are logged once and reported, and the hot-swap keeps the profile list in step. The web pages
+are unchanged: the web package is still `1.5.0.9005` (rebuilt, same size).
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9012_pkg.bin` (load this) | 4074176 | `cb9c6e76b38e567c28a91baf0cb055dea615565924fe7a5f51f2993c1dd93bad` |
+| `ne301_Web_v1.5.0.9005_pkg.bin` (unchanged web pages; a camera with 9005's needs nothing new) | 330304 | `f636a88c6e597d6e371b427469763749a041bd853177077dac45d4534ac703d5` |
+| `ne301_App.bin` | 4072108 | `1ec57401929d371cd1079e09e2d3658cc203aa57be0ddcb690730dc347272f92` |
+| `ne301_Web.bin` | 329280 | `29a0186d79d0c0003de553d03cd8bba4e2821225898555b9f046ca347f1eb13d` |
+
+The App grew by 2,200 bytes over 9011 (`ss_image_isp.o`, `ss_image_glue.o` and the hot-swap in
+`camera.c`). It may use 4,193,280 bytes, so 121,172 bytes (about 118 KB) are left. Memory: no new
+buffers; the PSRAM section is unchanged. `Script/verify_ota_package.py` passes on both packages (it
+prints the App as `4.3.1.52`, the low byte of 9012; the description carries the full `4.3.1.9012`).
+
+Host-side tests at the same commit (`make -C Custom/Services/SiteSentry/test NANOMQ=<path to
+nanomq>`, about 5 and a half minutes): 211 arming checks, 121 command checks, 1611 OSD and power
+checks, the label call-site check, 52 check-in checks, 297 clip checks (301 with the real stream),
+the real H.264 clip checks, 283 live stream checks, 339 instant wake checks, 156 video quality
+checks, **288 image checks (27 new: the list automatic white balance is given, the presets keeping
+every profile, the custom tuning as saved)**, **56 white balance checks (new, `awb`: ST's own
+`ISP_Algo_AWB_Process`, `isp_awb_algo.c` and `ISP_SVC_Stats_EvaluateUp` run frame by frame on the
+camera's tuning with the ISP simulated)**, **the white balance call-site check (new, `imagesites`:
+the custom tuning never goes through the change)**, 8 TLS checks, 80 certificate chain checks,
+7 RTMPS certificate checks, 5 RTMP and RTMPS publishing checks, 67 instant wake end to end checks
+against mosquitto and 40 against NanoMQ 0.25.7, all passing. The white balance test needs nothing
+new: ST's `isp_algo.c` compiles for the computer with the same two board headers in `test/isp_shim/`.
+Commits made inside the image, with CamThink's commit hooks on.

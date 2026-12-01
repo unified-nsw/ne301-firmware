@@ -2081,8 +2081,9 @@ indoor, wb auto (auto, 4000 K), ...". See `docs/PORTAL-CHANGES.md` section 18.
 ### Memory and size
 
 No new buffers. The list is shortened in the tuning copy `camera_fill_isp_iq_scene` already fills (a
-600 byte profile list copy on the stack for a moment); the hot-swap compares the lists field by
-field. See `docs/SITESENTRY-BUILD.md`, build 9012.
+440 byte copy of the profile list on the stack for a moment); the hot-swap compares the lists field by
+field. The App grew by 2,200 bytes over 9011 (4,072,108 bytes); see `docs/SITESENTRY-BUILD.md`,
+build 9012.
 
 ### Checked on the build computer
 
@@ -2875,8 +2876,8 @@ check-ins on a timed wake, the NE303 PIR gate.
 - **The live stream key is reused for reconnects**: after a drop the camera reconnects with the
   same URL and key (up to 10 times, 5 seconds apart), so the video server must accept the same
   password for the whole stream, not just once.
-- **The App is 4.07 MB** (9011: 4,069,908 bytes) of the 4,193,280 bytes it may use (the 4 MB
-  slot less a 1 KB header): 123,372 bytes (about 120 KB) left, so later patches must stay
+- **The App is 4.07 MB** (9012: 4,072,108 bytes) of the 4,193,280 bytes it may use (the 4 MB
+  slot less a 1 KB header): 121,172 bytes (about 118 KB) left, so later patches must stay
   small. The label's font bitmaps are 79 KB of that; dropping the 30 and 42 px sizes would give
   back about 41 KB (1080p and 1520p photos would then use scaled 20 or 27 px text).
 - **Alarm clips are mains and solar only** (Lucas's brief); DESIGN.md's "Later phases" line says
