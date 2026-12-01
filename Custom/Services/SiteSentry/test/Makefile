@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc
 all: test
-test: arming proto osd osdsites checkin clip clipmp4 live wake tls chains rtmps wakee2e
+test: arming proto osd osdsites checkin clip clipmp4 live wake venc tls chains rtmps wakee2e
 
 $(B):
 	@mkdir -p $(B)
@@ -99,8 +99,8 @@ rtmps: $(B)/rtmps_test
 	@sh rtmps_e2e.sh $(B)/rtmps_test $(B)/rtmps
 
 # ---------- patch 2: reply commands and acks ----------
-PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(SS)/ss_live.c $(SS)/ss_wake.c $(SS)/ss_tls_why.c $(CJSON_DIR)/cJSON.c
-PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_tls_why.h $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h $(SS)/ss_live.h $(SS)/ss_wake.h
+PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(SS)/ss_live.c $(SS)/ss_wake.c $(SS)/ss_tls_why.c $(SS)/ss_venc.c $(CJSON_DIR)/cJSON.c
+PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_tls_why.h $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h $(SS)/ss_live.h $(SS)/ss_wake.h $(SS)/ss_venc.h
 
 $(B)/proto_test: proto_test.c $(PROTO_DEPS) | $(B)
 	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) proto_test.c $(PROTO_SRCS) -lm -o $@
@@ -149,6 +149,16 @@ $(B)/wake_test: wake_test.c $(PROTO_DEPS) | $(B)
 
 wake: $(B)/wake_test
 	@$(B)/wake_test
+
+# ---------- live video quality (set_video, us-v4.3.1-10) ----------
+# set_video, the profiles, the output buffer size, the QP-floor ladder (with a simulated encoder,
+# CamThink's five-hour failure included) and sitesentry.video
+$(B)/venc_test: venc_test.c $(PROTO_DEPS) | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) venc_test.c $(PROTO_SRCS) -lm -o $@
+
+venc: $(B)/venc_test
+	@echo "== Live video quality (us-v4.3.1-10) =="
+	@$(B)/venc_test
 
 # the real connection: CamThink's MQTT client and TLS layer, the fork's ss_wake_mqtt.c and
 # ss_wake.c, mbedTLS with the camera's configuration; only the RTOS calls are wake_shim/.
