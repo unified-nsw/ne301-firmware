@@ -193,15 +193,19 @@ static void VENC_H264_SetupConstantQp(H264EncRateCtrl *rate, int qp)
     rate->qpMax = qp;
 }
 
-static void VENC_H264_SetupVbr(H264EncRateCtrl *rate, int bitrate, int gopLen, int qp)
+static void VENC_H264_SetupVbr(H264EncRateCtrl *rate, int bitrate, int gopLen, int qp, int qp_min, int qp_max)
 {
     rate->pictureRc = 1;
     rate->mbRc = 1;
     rate->pictureSkip = 0;
     rate->hrd = 0;
+    /* SiteSentry fork (us-v4.3.1-10): CamThink had qpMin 10 and qpMax 51; now the video quality
+     * profile's (18 and 40, ss_venc.h). The first frame's QP stays inside them. */
+    if (qp < qp_min) qp = qp_min;
+    if (qp > qp_max) qp = qp_max;
     rate->qpHdr = qp;
-    rate->qpMin = 10;
-    rate->qpMax = 51;
+    rate->qpMin = qp_min;
+    rate->qpMax = qp_max;
     rate->gopLen = gopLen;
     rate->bitPerSecond = bitrate;
     rate->intraQpDelta = 0;
@@ -348,16 +352,20 @@ static int VENC_H264_Encode(enc_t *enc)
     int ret;
 
     uint8_t *p_out = enc->out_frame.frame_buffer + enc->out_frame.header_size;
+    /* SiteSentry fork (us-v4.3.1-10): the stream goes after the 64 byte header, so the room for it
+     * is the buffer less the header. CamThink passed the whole buffer size, which let the encoder
+     * write up to 64 bytes past the end of the buffer on its largest frames. */
+    size_t room = VENC_OUT_BUFFER_SIZE - enc->out_frame.header_size;
     if (!p_ctx->is_sps_pps_done)
     {
-        ret = VENC_H264_EncodeStart(p_ctx, p_out, VENC_OUT_BUFFER_SIZE, &start_len);
+        ret = VENC_H264_EncodeStart(p_ctx, p_out, room, &start_len);
         if (ret)
             return ret;
         p_ctx->is_sps_pps_done = 1;
     }
 
     p_out += start_len;
-    ret = VENC_H264_EncodeFrame(p_ctx, enc->in_buffer, p_out, VENC_OUT_BUFFER_SIZE - start_len, &frame_len, enc->is_intra_force, &enc->out_frame.frame_info);
+    ret = VENC_H264_EncodeFrame(p_ctx, enc->in_buffer, p_out, room - start_len, &frame_len, enc->is_intra_force, &enc->out_frame.frame_info);
     if (ret)
         return ret;
 
@@ -421,13 +429,24 @@ static int ENC_H264_Init(enc_t *enc)
     if(ret != H264ENC_OK){
         return ret;
     }
-    target_bitrate = ((enc->params.width * enc->params.height * 2) * enc->params.fps) / 30;
+    /* SiteSentry fork (us-v4.3.1-10): the video quality profile's rate (2 or 4 Mbit/s at 1280x720
+     * and 30 fps, scaled by pixels a second). CamThink's was w * h * 2 * fps / 30, 1.84 Mbit/s. */
+    ss_venc_profile(enc->quality, &enc->profile);
+    target_bitrate = (int)ss_venc_bitrate_for(&enc->profile, enc->params.width, enc->params.height, enc->params.fps);
+    enc->target_bitrate = (uint32_t)target_bitrate;
+    if (ss_venc_out_buffer_bytes(enc->params.width, enc->params.height) > VENC_OUT_BUFFER_SIZE - ENC_FRAME_HEADER_SIZE) {
+        LOG_DRV_WARN("encoder %dx%d: its worst frame may not fit the %u byte output buffer\r\n",
+                     enc->params.width, enc->params.height, (unsigned)(VENC_OUT_BUFFER_SIZE - ENC_FRAME_HEADER_SIZE));
+    }
     if (enc->params.rate_ctrl_mode == VENC_RATE_CTRL_QP_CONSTANT)
     {
         VENC_H264_SetupConstantQp(&rate, enc->params.rate_ctrl_dq);
+        enc->profile.qp_min = (uint8_t)enc->params.rate_ctrl_dq;
+        enc->profile.qp_max = (uint8_t)enc->params.rate_ctrl_dq;
     } else if (enc->params.rate_ctrl_mode == VENC_RATE_CTRL_VBR)
     {
-        VENC_H264_SetupVbr(&rate, target_bitrate, enc->params.fps, enc->params.rate_ctrl_dq);
+        VENC_H264_SetupVbr(&rate, target_bitrate, enc->params.fps, enc->params.rate_ctrl_dq,
+                           enc->profile.qp_min, enc->profile.qp_max);
     } else
     {
         return H264ENC_INVALID_ARGUMENT;
@@ -453,12 +472,21 @@ static int ENC_H264_Init(enc_t *enc)
  * cost five hours of capture on 2026-09-03. enc_start drops the floor and
  * re-inits the codec at the configured quality, so a session that needed
  * the escape keeps the floor that worked.
+ *
+ * SiteSentry fork (us-v4.3.1-10): the run, the rungs and the gate on the
+ * return code are the same, now in ss_venc_ladder_frame (ss_venc.c, tested on
+ * the build computer with a simulated encoder, CamThink's five-hour case
+ * included). New: after 60 s with no overflow the floor comes down by 4 as a
+ * probe; 5 overflows in a row put back the floor that ran clean and double
+ * the wait before the next probe (up to 32 minutes). With the output buffer
+ * now sized for the worst frame the ladder should not start at all; it stays
+ * as the safety net.
  */
-#define ENC_STARTUP_FAILURE_THRESHOLD 30  /* consecutive failures, ~1 s at 30 fps */
-#define ENC_STARTUP_QP_STEP           8
-#define ENC_QP_MAX                    51
 
-static int ENC_H264_SetQpFloor(int qp_floor)
+/* SiteSentry fork (us-v4.3.1-10): sets the floor (0 = none) inside the
+ * profile's range: qpMin = max(profile min, floor), qpMax = max(profile max,
+ * floor), qpHdr inside them (the setter refuses anything else). */
+static int ENC_H264_SetQpFloor(enc_t *enc, int qp_floor)
 {
     struct VENC_Context *p_ctx = &VENC_Instance;
     H264EncRateCtrl rate;
@@ -468,15 +496,57 @@ static int ENC_H264_SetQpFloor(int qp_floor)
     if (ret != H264ENC_OK)
         return ret;
 
-    /* qpHdr and qpMax must stay >= qpMin or the setter rejects the call;
-       constant-QP mode pins qpMax to the configured QP. */
-    rate.qpMin = qp_floor;
-    if (rate.qpHdr < qp_floor)
-        rate.qpHdr = qp_floor;
-    if (rate.qpMax < qp_floor)
-        rate.qpMax = qp_floor;
+    int lo = enc->profile.qp_min;
+    int hi = enc->profile.qp_max;
+    if (qp_floor > lo) lo = qp_floor;
+    if (qp_floor > hi) hi = qp_floor;
+    rate.qpMin = lo;
+    rate.qpMax = hi;
+    if (rate.qpHdr < lo)
+        rate.qpHdr = lo;
+    if (rate.qpHdr > hi)
+        rate.qpHdr = hi;
 
     return H264EncSetRateCtrl(p_ctx->hdl, &rate);
+}
+
+/* SiteSentry fork (us-v4.3.1-10) */
+static volatile int g_quality_req = SS_VIDEO_STANDARD;
+
+static uint32_t enc_now_ms(void)
+{
+    return (uint32_t)osKernelGetTickCount();   /* 1 ms ticks (tx_user.h) */
+}
+
+/* the frame QP the rate control chose for the frame just encoded */
+static uint8_t enc_last_qp(void)
+{
+    H264EncRateCtrl rate;
+    if (H264EncGetRateCtrl(VENC_Instance.hdl, &rate) != H264ENC_OK) return 0;
+    return (rate.qpHdr < 0) ? 0 : (uint8_t)rate.qpHdr;
+}
+
+static void enc_fill_report(enc_t *enc, ss_venc_report_t *r)
+{
+    r->quality = enc->quality;
+    r->width = (uint16_t)enc->params.width;
+    r->height = (uint16_t)enc->params.height;
+    r->target_kbps = enc->target_bitrate / 1000u;
+    r->qp_min = enc->profile.qp_min;
+    r->qp_max = enc->profile.qp_max;
+    r->qp_floor = enc->ladder.floor;
+    r->overflows = enc->ladder.overflows;
+    r->errors = enc->ladder.errors;
+    ss_venc_report_fill(&enc->stats, enc_now_ms(), r);
+}
+
+/* call with hw_mtx held, right after ENC_H264_Init succeeded */
+static void enc_session_reset(enc_t *enc)
+{
+    ss_venc_ladder_init(&enc->ladder, (uint8_t)enc->params.rate_ctrl_dq, enc->profile.qp_min, (uint16_t)enc->params.fps);
+    ss_venc_stats_reset(&enc->stats, enc_now_ms());
+    enc->qp_floor = 0;
+    enc->startup_failures = 0;
 }
 
 static void ENC_DeInit()
@@ -588,42 +658,83 @@ static void encProcess(void *argument)
         osMutexAcquire(enc->hw_mtx, osWaitForever);
         
 #if USE_H264_VENC
+        /* SiteSentry fork (us-v4.3.1-10): a new video quality restarts the
+           codec cleanly here, between frames, with the hardware held: the next
+           frame is a key frame with SPS and PPS, at the same picture size. */
+        if (enc->quality != (ss_video_quality_t)g_quality_req) {
+            ss_video_quality_t was = enc->quality;
+            ENC_DeInit();
+            enc->quality = (ss_video_quality_t)g_quality_req;
+            if (ENC_H264_Init(enc) != H264ENC_OK) {
+                LOG_DRV_ERROR("encoder restart for video quality %s failed, back to %s\r\n",
+                              ss_video_quality_name(enc->quality), ss_video_quality_name(was));
+                ENC_DeInit();
+                enc->quality = was;
+                g_quality_req = was;
+                if (ENC_H264_Init(enc) != H264ENC_OK)
+                    LOG_DRV_ERROR("encoder restart failed\r\n");
+            } else {
+                LOG_DRV_INFO("encoder restarted for video quality %s (%lu bit/s, qp %u to %u)\r\n",
+                             ss_video_quality_name(enc->quality), (unsigned long)enc->target_bitrate,
+                             (unsigned)enc->profile.qp_min, (unsigned)enc->profile.qp_max);
+            }
+            enc_session_reset(enc);
+            enc->is_intra_force = 1;
+        }
+
         encode_ret = VENC_H264_Encode(enc);
 
-        /* QP-floor escape: step the floor up after a run of consecutive
-           output-buffer overflows and hold it for the rest of the session.
-           Gated on H264ENC_OUTPUT_BUFFER_OVERFLOW because raising the floor
-           only makes frames smaller: a bus error, data error, timeout or reset
-           is not a size problem and the ladder cannot clear it. On this SoC the
+        /* QP-floor escape, up and back down (ss_venc_ladder_frame). Only
+           H264ENC_OUTPUT_BUFFER_OVERFLOW counts: raising the floor only makes
+           frames smaller, so a bus error, data error, timeout or reset is not
+           a size problem and the ladder cannot clear it. On this SoC the
            common background failure is H264ENC_HW_TIMEOUT, so counting every
            return code would let a transient fault leave a recovered stream
-           pinned at a raised floor for the rest of the session. Other failure
-           codes neither advance nor reset the run; only a successful encode
-           does, so an overflow run is still caught if an unrelated error lands
-           in the middle of it. */
-        if (encode_ret == 0) {
-            enc->startup_failures = 0;
-        } else if (VENC_Instance.last_enc_ret == H264ENC_OUTPUT_BUFFER_OVERFLOW &&
-                   ++enc->startup_failures >= ENC_STARTUP_FAILURE_THRESHOLD) {
-            int qp_floor = (enc->qp_floor ? enc->qp_floor
-                                          : enc->params.rate_ctrl_dq) +
-                           ENC_STARTUP_QP_STEP;
-
-            enc->startup_failures = 0;
-            if (qp_floor > ENC_QP_MAX)
-                qp_floor = ENC_QP_MAX;
-            /* Once the top of the ladder is in force there is nothing left to
-               try, so say so once rather than re-evaluating in silence. */
-            if (qp_floor > enc->qp_floor) {
-                if (ENC_H264_SetQpFloor(qp_floor) == H264ENC_OK) {
+           pinned at a raised floor. Other failure codes neither advance nor
+           reset the run; only a successful encode does. */
+        {
+            uint32_t now = enc_now_ms();
+            ss_venc_frame_t fr;
+            bool second;
+            if (encode_ret == 0) {
+                fr = SS_VENC_FRAME_OK;
+                second = ss_venc_stats_frame(&enc->stats, now, enc->out_frame.data_size, enc_last_qp());
+            } else {
+                fr = (VENC_Instance.last_enc_ret == H264ENC_OUTPUT_BUFFER_OVERFLOW) ? SS_VENC_FRAME_OVERFLOW
+                                                                                    : SS_VENC_FRAME_ERROR;
+                second = ss_venc_stats_fail(&enc->stats, now);
+            }
+            int was_floor = enc->ladder.floor;
+            ss_venc_ladder_event_t ev = ss_venc_ladder_frame(&enc->ladder, fr);
+            if (ev == SS_VENC_LADDER_TOP) {
+                LOG_DRV_WARN("encoder failed %d consecutive frames (enc ret %d) with the QP floor at %d (ladder exhausted)\r\n",
+                             SS_VENC_LADDER_RUN, VENC_Instance.last_enc_ret, was_floor);
+            } else if (ev != SS_VENC_LADDER_SAME) {
+                int qp_floor = enc->ladder.floor;
+                if (ENC_H264_SetQpFloor(enc, qp_floor) == H264ENC_OK) {
                     enc->qp_floor = qp_floor;
-                    LOG_DRV_WARN("encoder failed %d consecutive frames (enc ret %d); QP floor raised to %d%s\r\n",
-                                 ENC_STARTUP_FAILURE_THRESHOLD,
-                                 VENC_Instance.last_enc_ret, qp_floor,
-                                 (qp_floor == ENC_QP_MAX) ? " (ladder exhausted)" : "");
+                    if (ev == SS_VENC_LADDER_RAISED)
+                        LOG_DRV_WARN("encoder failed %d consecutive frames (enc ret %d); QP floor raised to %d%s\r\n",
+                                     SS_VENC_LADDER_RUN, VENC_Instance.last_enc_ret, qp_floor,
+                                     (qp_floor == SS_VENC_QP_TOP) ? " (ladder exhausted)" : "");
+                    else if (ev == SS_VENC_LADDER_PROBE)
+                        LOG_DRV_INFO("encoder clean for %lu s; QP floor lowered from %d to %d (a probe)\r\n",
+                                     (unsigned long)(enc->ladder.hold_s), was_floor, qp_floor);
+                    else
+                        LOG_DRV_WARN("encoder overflowed at QP floor %d; back to %d, next probe in %lu s\r\n",
+                                     was_floor, qp_floor, (unsigned long)enc->ladder.hold_s);
                 } else {
                     LOG_DRV_ERROR("encoder escape: QP floor %d rejected\r\n", qp_floor);
+                    ss_venc_ladder_set(&enc->ladder, (uint8_t)was_floor);
                 }
+            }
+            /* the same numbers as sitesentry.video, in the log every 30 seconds */
+            if (second && (enc->stats.windows % 30u) == 0u) {
+                ss_venc_report_t r = { .running = true };
+                char line[200];
+                enc_fill_report(enc, &r);
+                ss_venc_report_line(&r, line, sizeof(line));
+                LOG_DRV_INFO("%s\r\n", line);
             }
         }
 #else
@@ -679,6 +790,7 @@ static int enc_start(void *priv)
     enc->is_intra_force = 1;
     enc->startup_failures = 0;
     enc->qp_floor = 0;
+    enc->quality = (ss_video_quality_t)g_quality_req;   /* SiteSentry fork (us-v4.3.1-10) */
     osMutexRelease(enc->state_mtx);
 
     /* hardware initialization */
@@ -692,6 +804,10 @@ static int enc_start(void *priv)
         osMutexRelease(enc->hw_mtx);
         return AICAM_ERROR;
     }
+    enc_session_reset(enc);
+    LOG_DRV_INFO("encoder started: %dx%d, video quality %s (%lu bit/s, qp %u to %u)\r\n",
+                 enc->params.width, enc->params.height, ss_video_quality_name(enc->quality),
+                 (unsigned long)enc->target_bitrate, (unsigned)enc->profile.qp_min, (unsigned)enc->profile.qp_max);
 #else
     if (!encoder_jpeg_init(&enc->params)) {
         osMutexRelease(enc->hw_mtx);
@@ -1061,6 +1177,33 @@ static int enc_deinit(void *priv)
     return AICAM_OK;
 }
 
+
+/* ---------- SiteSentry fork (us-v4.3.1-10) ---------- */
+
+void enc_set_video_quality(ss_video_quality_t q)
+{
+    g_quality_req = (q == SS_VIDEO_HD) ? SS_VIDEO_HD : SS_VIDEO_STANDARD;
+}
+
+ss_video_quality_t enc_get_video_quality(void)
+{
+    return (ss_video_quality_t)g_quality_req;
+}
+
+void enc_get_video_report(ss_venc_report_t *r)
+{
+    if (!r) return;
+    memset(r, 0, sizeof(*r));
+    r->quality = (ss_video_quality_t)g_quality_req;
+    enc_t *enc = &g_enc;
+    if (!enc->is_init || !enc->hw_mtx || enc->state == ENC_STOP) return;
+    if (osMutexAcquire(enc->hw_mtx, 200) != osOK) return;
+    if (enc->state != ENC_STOP) {
+        r->running = true;
+        enc_fill_report(enc, r);
+    }
+    osMutexRelease(enc->hw_mtx);
+}
 
 /**
  * @brief register device
