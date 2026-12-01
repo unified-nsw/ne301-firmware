@@ -563,6 +563,22 @@ static void camera_copy_default_isp_iq(CMW_Sensor_Name_t sensor_id, ISP_IQParamT
     }
 }
 
+/* SiteSentry fork (us-v4.3.1-12): the sensor's built-in tuning as it is, without the set_image
+ * setting, for choosing a preset's profile from every profile the tuning has (with wb auto,
+ * camera_fill_isp_iq_scene leaves the unmeasured ones out of the white balance list). */
+void camera_fill_isp_iq_builtin(ISP_IQParamTypeDef *out_iq)
+{
+    if (!out_iq) {
+        return;
+    }
+    CMW_Sensor_Name_t sensor = CMW_UNKNOWN_Sensor;
+    if (CMW_CAMERA_GetSensorName(&sensor) != CMW_ERROR_NONE) {
+        memset(out_iq, 0, sizeof(ISP_IQParamTypeDef));
+        return;
+    }
+    camera_copy_default_isp_iq(sensor, out_iq);
+}
+
 void camera_fill_isp_iq_scene(cam_iq_scene_t scene, ISP_IQParamTypeDef *out_iq)
 {
     if (!out_iq) {
@@ -636,6 +652,21 @@ void camera_configure_pipe1_grayscale(pipe_params_t *pipe1, aicam_bool_t graysca
     (void)grayscale;
     /* Grayscale is applied via ISP (camera_apply_grayscale_iq); keep PIPE1 RGB565 so
      * video pipeline / encoder stride (bpp=2) stays consistent. */
+}
+
+/* SiteSentry fork (us-v4.3.1-12): two white balance profile lists differ (the enable flag aside) */
+static aicam_bool_t camera_awb_profiles_differ(const ISP_AWBAlgoTypeDef *a, const ISP_AWBAlgoTypeDef *b)
+{
+    if (memcmp(a->label, b->label, sizeof(a->label)) != 0 ||
+        memcmp(a->referenceColorTemp, b->referenceColorTemp, sizeof(a->referenceColorTemp)) != 0 ||
+        memcmp(a->ispGainR, b->ispGainR, sizeof(a->ispGainR)) != 0 ||
+        memcmp(a->ispGainG, b->ispGainG, sizeof(a->ispGainG)) != 0 ||
+        memcmp(a->ispGainB, b->ispGainB, sizeof(a->ispGainB)) != 0 ||
+        memcmp(a->coeff, b->coeff, sizeof(a->coeff)) != 0 ||
+        memcmp(a->referenceRGB, b->referenceRGB, sizeof(a->referenceRGB)) != 0) {
+        return AICAM_TRUE;
+    }
+    return AICAM_FALSE;
 }
 
 int camera_apply_isp_iq_runtime(ISP_HandleTypeDef *hIsp, ISP_IQParamTypeDef *iq)
@@ -712,6 +743,10 @@ int camera_apply_isp_iq_runtime(ISP_HandleTypeDef *hIsp, ISP_IQParamTypeDef *iq)
             ISP_SVC_ISP_SetColorConv(hIsp, &iq->colorConvStatic);
             cached->colorConvStatic = iq->colorConvStatic;
         }
+        /* SiteSentry fork (us-v4.3.1-12): the new tuning's profile list too (unused while the
+           algorithm is off), so the cache shows every profile of a preset's tuning even when the
+           camera was in auto, whose list leaves out the unmeasured ones */
+        cached->AWBAlgo = iq->AWBAlgo;
         cached->AWBAlgo.enable = 0;
         /* a white balance preset: note its colour temperature as ISP_SetWBRefMode does, for
            GET /api/v1/isp/awb */
@@ -733,6 +768,13 @@ int camera_apply_isp_iq_runtime(ISP_HandleTypeDef *hIsp, ISP_IQParamTypeDef *iq)
         ISP_SVC_ISP_SetColorConv(hIsp, &off_ccm);
         cached->ispGainStatic = iq->ispGainStatic;
         cached->colorConvStatic = iq->colorConvStatic;
+        cached->AWBAlgo = iq->AWBAlgo;
+        cached->AWBAlgo.enable = ISP_AWB_ENABLE_RECONFIGURE;
+    } else if (camera_awb_profiles_differ(&iq->AWBAlgo, &cached->AWBAlgo)) {
+        /* SiteSentry fork (us-v4.3.1-12): auto stays auto but the profile list changed (the
+           installer's custom tuning to indoor or outdoor, or back): CamThink kept the old list
+           until the next restart. Restart the algorithm with the new list; it works from the
+           current gains, so they are left as they are. */
         cached->AWBAlgo = iq->AWBAlgo;
         cached->AWBAlgo.enable = ISP_AWB_ENABLE_RECONFIGURE;
     }

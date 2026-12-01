@@ -218,6 +218,12 @@ ISP_HandleTypeDef* camera_get_isp_handle(void);
 void camera_fill_isp_iq_scene(cam_iq_scene_t scene, ISP_IQParamTypeDef *out_iq);
 
 /**
+ * @brief SiteSentry fork (us-v4.3.1-12): the sensor's built-in tuning exactly as it is (no scene,
+ *        no set_image setting), all zero when the sensor is unknown.
+ */
+void camera_fill_isp_iq_builtin(ISP_IQParamTypeDef *out_iq);
+
+/**
  * @brief Overlay grayscale (BT.601 luma) ISP settings on an IQ profile.
  * @param iq IQ buffer to modify in place.
  * @param grayscale AICAM_TRUE: disable AWB and use luma color matrix; AICAM_FALSE: no change.

@@ -1,6 +1,6 @@
 /**
  * @file ss_image_glue.c
- * @brief SiteSentry fork (us-v4.3.1-11): image colour and exposure on the camera. See ss_image_glue.h.
+ * @brief SiteSentry fork (us-v4.3.1-11, -12): image colour and exposure on the camera. See ss_image_glue.h.
  */
 #include "ss_image_glue.h"
 #include "ss_image_isp.h"
@@ -104,6 +104,16 @@ void ss_image_glue_overlay(ISP_IQParamTypeDef *iq)
     if (!iq) return;
     ss_image_cfg_t cfg;
     ss_image_glue_get(&cfg);
+    if (cfg.wb == SS_WB_AUTO) {
+        /* us-v4.3.1-12: the unmeasured profiles out of the automatic white balance's list (the
+         * overlay below does the same; done here first to log it, once a boot) */
+        static bool s_drop_logged = false;
+        char dropped[48];
+        if (ss_image_iq_awb_drop_unreferenced(iq, dropped, sizeof(dropped)) > 0 && !s_drop_logged) {
+            s_drop_logged = true;
+            LOG_SVC_INFO("SiteSentry: automatic white balance leaves out %s: it has no reference colour", dropped);
+        }
+    }
     (void)ss_image_overlay_iq(iq, &cfg);
 }
 
@@ -137,6 +147,26 @@ void ss_image_glue_frame(ISP_HandleTypeDef *hIsp, uint32_t frame_id)
     }
     s_last_frame_ms = now;
 
+    /* us-v4.3.1-12: ST's automatic white balance refusing to start (ISP_ERR_AWB from ISP_AWB_Init,
+     * every frame) was silent: CMW_CAMERA_Run's result is not read. Say so once, in plain words,
+     * and again only if it fails again after having run. */
+    if (hIsp) {
+        static bool s_awb_fail_logged = false;
+        if (ISP_GetStatus(hIsp) == ISP_ERR_AWB) {
+            if (!s_awb_fail_logged) {
+                s_awb_fail_logged = true;
+                char why[64];
+                if (ss_image_iq_awb_check(ISP_SVC_IQParam_Get(hIsp), why, sizeof(why))) {
+                    snprintf(why, sizeof(why), "the ISP refused its tuning");
+                }
+                LOG_SVC_WARN("SiteSentry: automatic white balance could not start (%s), so the picture has "
+                             "the sensor's own colours. A set_image wb preset fixes the colours", why);
+            }
+        } else if (s_awb_fail_logged && ISP_SVC_IQParam_Get(hIsp)->AWBAlgo.enable) {
+            s_awb_fail_logged = false;
+        }
+    }
+
     if (now - s_log_ms >= SS_IMAGE_LOG_EVERY_MS) {
         s_log_ms = now;
         ss_image_report_t r;
@@ -167,6 +197,11 @@ void ss_image_glue_report(ss_image_report_t *r)
     ISP_IQParamTypeDef *iq = ISP_SVC_IQParam_Get(h);
     r->awb_enabled = iq->AWBAlgo.enable != 0;
     r->awb_ok = ss_image_iq_awb_check(iq, r->awb_problem, sizeof(r->awb_problem));
+    /* us-v4.3.1-12: and ST's algorithm agrees (its error is in the ISP's status every frame) */
+    if (r->awb_ok && r->awb_enabled && ISP_GetStatus(h) == ISP_ERR_AWB) {
+        r->awb_ok = false;
+        snprintf(r->awb_problem, sizeof(r->awb_problem), "the ISP refused its tuning");
+    }
     r->flicker_hz = (uint32_t)iq->AECAlgo.antiFlickerFreq;
 
     ISP_ISPGainTypeDef g;

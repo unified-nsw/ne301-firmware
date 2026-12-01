@@ -625,14 +625,16 @@ static void do_set_image(const ss_command_t *c)
     cfg = old_cfg;
     ss_image_merge(&cfg, cmd);
 
-    /* the preset's profile, from the tuning the scene will use (the same sensor tuning in both) */
+    /* the preset's profile, from the sensor's tuning (the same in both scenes). us-v4.3.1-12: the
+     * built-in one as it is, as the preset will be applied to it: with wb auto kept,
+     * camera_fill_isp_iq_scene leaves the unmeasured profiles out of the list. */
     char label[32] = "";
     const char *prof = NULL;
     uint32_t prof_k = 0;
     if (cfg.wb != SS_WB_AUTO) {
         ISP_IQParamTypeDef *iq = (ISP_IQParamTypeDef *)buffer_calloc(1, sizeof(ISP_IQParamTypeDef));
         if (!iq) { record(c->id, AICAM_FALSE, SS_IMAGE_WHY_READ); return; }
-        camera_fill_isp_iq_scene(CAM_IQ_SCENE_INDOOR, iq);
+        camera_fill_isp_iq_builtin(iq);
         int p = ss_image_iq_pick_profile(iq, cfg.wb);
         if (p >= 0) {
             memcpy(label, iq->AWBAlgo.label[p], sizeof(label) - 1);
