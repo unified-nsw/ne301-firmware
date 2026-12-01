@@ -30,6 +30,8 @@
 #include "ss_live_glue.h"
 #include "ss_wake.h"
 #include "ss_wake_glue.h"
+#include "ss_venc.h"
+#include "enc.h"                  /* us-v4.3.1-10: enc_set_video_quality, enc_get_video_report */
 #include "webhook_service.h"
 #include "debug.h"
 #include "cmsis_os2.h"
@@ -132,6 +134,10 @@ typedef struct {
     cJSON *wake_json;                    /* set_wake without the key (the key is in NVS) */
     volatile uint32_t wake_seq;          /* wakes heard (written by the MQTT client's task only) */
     volatile uint32_t wake_heard_ms;     /* uptime (ms, low 32 bits) of the last one, for the log */
+
+    /* live video quality (us-v4.3.1-10) */
+    ss_video_quality_t video;
+    cJSON *video_json;                   /* set_video as kept: {"quality": "..."} */
 } ss_ctx_t;
 
 static ss_ctx_t g_ss;
@@ -195,6 +201,7 @@ static void state_load_locked(void)
     ss_health_set_power_override(g_ss.power_override);
     osd_sync_locked();
     ss_clip_set_config(&g_ss.clips);
+    enc_set_video_quality(g_ss.video);
 }
 
 static void state_read_locked(void)
@@ -205,6 +212,7 @@ static void state_read_locked(void)
     ss_osd_defaults(&g_ss.osd);
     ss_clips_defaults(&g_ss.clips);
     g_ss.power_override = SS_POWER_OVERRIDE_AUTO;
+    g_ss.video = SS_VIDEO_STANDARD;
 
     struct stat st = {0};
     if (flash_lfs_stat(SS_STATE_PATH, &st) != 0 || st.st_size <= 0 || st.st_size > SS_STATE_MAX_BYTES) {
@@ -259,6 +267,12 @@ static void state_read_locked(void)
         if (ss_parse_clips(clips, &g_ss.clips, why, sizeof(why))) g_ss.clips_json = clips;
         else { ss_clips_defaults(&g_ss.clips); cJSON_Delete(clips); }
     }
+    cJSON *vid = cJSON_DetachItemFromObjectCaseSensitive(root, "video");
+    if (vid) {
+        char why[SS_REASON_LEN];
+        if (ss_parse_video(vid, &g_ss.video, why, sizeof(why))) g_ss.video_json = vid;
+        else { g_ss.video = SS_VIDEO_STANDARD; cJSON_Delete(vid); }
+    }
     cJSON *wk = cJSON_DetachItemFromObjectCaseSensitive(root, "wake");
     if (wk) {
         char why[SS_REASON_LEN];
@@ -296,6 +310,7 @@ static aicam_result_t state_save_locked(void)
     if (g_ss.power_json) cJSON_AddItemToObject(root, "power", cJSON_Duplicate(g_ss.power_json, 1));
     if (g_ss.clips_json) cJSON_AddItemToObject(root, "clips", cJSON_Duplicate(g_ss.clips_json, 1));
     if (g_ss.wake_json) cJSON_AddItemToObject(root, "wake", cJSON_Duplicate(g_ss.wake_json, 1));
+    if (g_ss.video_json) cJSON_AddItemToObject(root, "video", cJSON_Duplicate(g_ss.video_json, 1));
     cJSON_AddNumberToObject(root, "guard_starts", g_ss.guard_starts);
     char *text = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -559,6 +574,25 @@ static void do_set_clips(const ss_command_t *c)
     set_clips_locked(&c->u.clips);
     record_locked(c->id, AICAM_TRUE, NULL);
     unlock();
+}
+
+/* us-v4.3.1-10: live video quality. Kept in the state file and handed to the encoder, which
+ * restarts cleanly before its next frame if it is running (live video, a clip's lead-in, the web
+ * page's live view). DECISION: accepted on any power source and any network. "hd" is the same
+ * 1280x720 picture at twice the bit rate, so it needs no more memory or power than "standard";
+ * whether a 4G camera should be given it is the portal's choice (docs/PORTAL-CHANGES.md 16). */
+static void do_set_video(const ss_command_t *c)
+{
+    if (!lock()) return;
+    state_load_locked();
+    g_ss.video = c->u.video;
+    if (g_ss.video_json) cJSON_Delete(g_ss.video_json);
+    g_ss.video_json = cJSON_CreateObject();
+    if (g_ss.video_json) cJSON_AddStringToObject(g_ss.video_json, "quality", ss_video_quality_name(c->u.video));
+    enc_set_video_quality(c->u.video);
+    record_locked(c->id, AICAM_TRUE, NULL);
+    unlock();
+    LOG_SVC_INFO("SiteSentry: video quality %s", ss_video_quality_name(c->u.video));
 }
 
 static void do_report_health(const ss_command_t *c)
@@ -1078,12 +1112,16 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
     /* alarm clips: clips_waiting, clip_done, clips_lost (their own lock) */
     ss_clip_build_upload(root, sent ? &sent->clips : NULL);
     ss_power_t power = ss_health_power_source();   /* for clips_state; asks the hardware, so not under the lock */
+    /* us-v4.3.1-10: the encoder's numbers, while it runs (waits up to 200 ms for a frame; not under the lock) */
+    ss_venc_report_t video;
+    enc_get_video_report(&video);
     if (!lock()) return;
     state_load_locked();
     ss_ledger_add_to_upload(&g_ss.ledger, root, sent);
     /* what the camera is doing, so staff can see it (the portal may ignore it) */
     if (g_ss.have_schedule || g_ss.detect.enabled || g_ss.checkin.enabled || g_ss.guard_tripped ||
-        ss_live_glue_state() != SS_LIVE_OFF || ss_wake_glue_state() != SS_WAKE_OFF) {
+        ss_live_glue_state() != SS_LIVE_OFF || ss_wake_glue_state() != SS_WAKE_OFF ||
+        video.running || g_ss.video != SS_VIDEO_STANDARD) {
         cJSON *st = cJSON_CreateObject();
         if (st) {
             int armed = g_ss.armed_cache;
@@ -1106,6 +1144,9 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
             ss_live_glue_status(st);
             /* us-v4.3.1-8: "off", "connecting", "connected" or "failed" (with wake_reason) */
             ss_wake_glue_status(st);
+            /* us-v4.3.1-10: the setting, and the encoder's numbers while it runs */
+            cJSON_AddStringToObject(st, "video_quality", ss_video_quality_name(g_ss.video));
+            ss_venc_report_json(st, &video);
             cJSON_AddItemToObject(root, "sitesentry", st);
         }
     }
@@ -1211,6 +1252,7 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
         case SS_CMD_LIVE_SNAPSHOTS: do_live(c); break;
         case SS_CMD_LIVE_STREAM: do_live_stream(c); break;
         case SS_CMD_SET_WAKE: do_set_wake(c); break;
+        case SS_CMD_SET_VIDEO: do_set_video(c); break;
         case SS_CMD_CAPTURE:
         case SS_CMD_REBOOT:
             if (!hand_to_task(c)) LOG_SVC_WARN("SiteSentry: command %s not queued, will be retried", c->id);
@@ -1315,6 +1357,7 @@ aicam_result_t ss_service_deinit(void)
     if (g_ss.power_json) { cJSON_Delete(g_ss.power_json); g_ss.power_json = NULL; }
     if (g_ss.clips_json) { cJSON_Delete(g_ss.clips_json); g_ss.clips_json = NULL; }
     if (g_ss.wake_json) { cJSON_Delete(g_ss.wake_json); g_ss.wake_json = NULL; }
+    if (g_ss.video_json) { cJSON_Delete(g_ss.video_json); g_ss.video_json = NULL; }
     g_ss.initialized = AICAM_FALSE;
     g_ss.state = SERVICE_STATE_UNINITIALIZED;
     return AICAM_OK;

@@ -39,7 +39,10 @@
 
 /* Async send queue configuration */
 #define RTMP_SEND_QUEUE_SIZE            8      // Frame queue size
-#define RTMP_MAX_FRAME_SIZE             (512*1024)  // Max frame size 512KB
+/* SiteSentry fork (us-v4.3.1-10): was 512 KB (4 MB in all). At 4 Mbit/s (video quality "hd") a still
+ * scene's key frame can reach about 500 KB, and a key frame dropped here breaks the portal's live
+ * video until the next one. 8 x 768 KB = 6 MB from the PSRAM pool, only while a stream runs. */
+#define RTMP_MAX_FRAME_SIZE             (768*1024)  // Max frame size 768KB
 /* SiteSentry fork: was 4096 * 2. This task reconnects after a drop, and an rtmps:// reconnect
  * runs the TLS handshake and librtmp's 4 KB SendConnectPacket here (us-v4.3.1-6). In PSRAM. */
 #define RTMP_SEND_TASK_STACK_SIZE       (4096 * 4)

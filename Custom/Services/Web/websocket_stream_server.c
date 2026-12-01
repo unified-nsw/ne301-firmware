@@ -22,7 +22,10 @@
 #include "Services/Video/video_stream_hub.h"
 
 #define MAX_CLIENTS 2
-#define MAX_FRAME_SIZE (1024 * 512)
+/* SiteSentry fork (us-v4.3.1-10): was 512 KB. At 4 Mbit/s (video quality "hd") a still scene's key
+ * frame can reach about 500 KB, and a dropped key frame leaves the live view broken until the next
+ * one. Frames are sent from the encoder's own buffer, so this is a check, not a buffer. */
+#define MAX_FRAME_SIZE (1024 * 768)
 
  /* ==================== Web Debug Logging (see WEB_DEBUG in web_config.h) ==================== */
  /* Per-video-frame (MG_EV_WAKEUP) logs are deliberately NOT emitted: 30 fps flood. */
