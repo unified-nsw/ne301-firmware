@@ -28,6 +28,8 @@
 #include "ss_checkin.h"
 #include "ss_clip_glue.h"
 #include "ss_live_glue.h"
+#include "ss_wake.h"
+#include "ss_wake_glue.h"
 #include "webhook_service.h"
 #include "debug.h"
 #include "cmsis_os2.h"
@@ -125,9 +127,19 @@ typedef struct {
     /* solar (9005): clips pause while the battery is low (ss_power_clips_low_battery) */
     volatile aicam_bool_t clips_low_battery;
     volatile int battery_pct;            /* last solar reading, -1 when not read or unreadable */
+
+    /* instant wake (us-v4.3.1-8) */
+    cJSON *wake_json;                    /* set_wake without the key (the key is in NVS) */
+    volatile uint32_t wake_seq;          /* wakes heard (written by the MQTT client's task only) */
+    volatile uint32_t wake_heard_ms;     /* uptime (ms, low 32 bits) of the last one, for the log */
 } ss_ctx_t;
 
 static ss_ctx_t g_ss;
+
+/* a wake puts this address on the SiteSentry task's queue, so the task wakes at once. It is only
+ * compared, never read as a command. */
+static uint8_t g_wake_marker_byte;
+#define SS_WAKE_MARKER ((ss_command_t *)(void *)&g_wake_marker_byte)
 
 static uint8_t ss_task_stack[SS_TASK_STACK] __attribute__((aligned(32))) IN_PSRAM;
 static TX_QUEUE ss_queue_cb __attribute__((aligned(8)));
@@ -176,6 +188,8 @@ static void state_load_locked(void)
     if (g_ss.loaded) return;
     g_ss.loaded = AICAM_TRUE;
     state_read_locked();
+    /* instant wake not set up (or the state file was deleted): no wake key is kept either */
+    if (!g_ss.wake_json) (void)storage_nvs_delete(NVS_USER, SS_WAKE_NVS_KEY);
     /* hand the loaded settings over: the power override to the health code, the OSD settings
      * and the site's offset rules to the capture paths */
     ss_health_set_power_override(g_ss.power_override);
@@ -245,6 +259,23 @@ static void state_read_locked(void)
         if (ss_parse_clips(clips, &g_ss.clips, why, sizeof(why))) g_ss.clips_json = clips;
         else { ss_clips_defaults(&g_ss.clips); cJSON_Delete(clips); }
     }
+    cJSON *wk = cJSON_DetachItemFromObjectCaseSensitive(root, "wake");
+    if (wk) {
+        char why[SS_REASON_LEN];
+        ss_wake_cfg_t cfg;
+        if (ss_parse_wake(wk, true, &cfg, why, sizeof(why)) && cfg.enabled) {
+            /* the key is kept apart, in NVS, as the webhook secret */
+            int n = storage_nvs_read(NVS_USER, SS_WAKE_NVS_KEY, cfg.password, sizeof(cfg.password));
+            cfg.password[sizeof(cfg.password) - 1] = '\0';
+            bool have_key = n > 0 && ss_wake_pass_ok(cfg.password);
+            if (!have_key) LOG_SVC_WARN("SiteSentry: instant wake is set up but its key could not be read");
+            ss_wake_glue_set(&cfg, have_key);
+            g_ss.wake_json = wk;
+        } else {
+            cJSON_Delete(wk);
+        }
+        ss_wake_wipe(&cfg, sizeof(cfg));
+    }
     const cJSON *guard = cJSON_GetObjectItemCaseSensitive(root, "guard_starts");
     if (cJSON_IsNumber(guard) && guard->valuedouble >= 0 && guard->valuedouble < 1000) {
         g_ss.guard_starts = (uint32_t)guard->valuedouble;
@@ -264,6 +295,7 @@ static aicam_result_t state_save_locked(void)
     if (g_ss.osd_json) cJSON_AddItemToObject(root, "osd", cJSON_Duplicate(g_ss.osd_json, 1));
     if (g_ss.power_json) cJSON_AddItemToObject(root, "power", cJSON_Duplicate(g_ss.power_json, 1));
     if (g_ss.clips_json) cJSON_AddItemToObject(root, "clips", cJSON_Duplicate(g_ss.clips_json, 1));
+    if (g_ss.wake_json) cJSON_AddItemToObject(root, "wake", cJSON_Duplicate(g_ss.wake_json, 1));
     cJSON_AddNumberToObject(root, "guard_starts", g_ss.guard_starts);
     char *text = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -570,6 +602,36 @@ static void do_live_stream(ss_command_t *c)
     record(c->id, refuse == NULL, refuse);
 }
 
+/* us-v4.3.1-8: instant wake. Acked when the settings are kept; whether the connection comes up is
+ * reported as sitesentry.wake, with a check-in at once. DECISION: accepted on any power source and
+ * kept, but the camera connects only on mains or solar power in Full speed (ss_wake_gate), so a
+ * camera whose power setting changes later needs no new set_wake. */
+static void do_set_wake(ss_command_t *c)
+{
+    ss_wake_cfg_t *w = &c->u.wake;
+    if (!lock()) { ss_wake_wipe(w, sizeof(*w)); return; }
+    state_load_locked();
+    if (w->enabled) {
+        /* the key first: settings that point to a key that is not there would only fail */
+        int r = storage_nvs_write(NVS_USER, SS_WAKE_NVS_KEY, w->password, strlen(w->password) + 1);
+        if (r < 0) {
+            record_locked(c->id, AICAM_FALSE, "could not save the wake key");
+            unlock();
+            ss_wake_wipe(w, sizeof(*w));
+            return;
+        }
+    }
+    if (g_ss.wake_json) { cJSON_Delete(g_ss.wake_json); g_ss.wake_json = NULL; }
+    if (w->enabled) g_ss.wake_json = ss_wake_to_json(w);
+    /* off: the settings go from the file first, then the key (enabled false forgets them) */
+    if (!w->enabled) (void)state_save_locked();
+    if (!w->enabled) (void)storage_nvs_delete(NVS_USER, SS_WAKE_NVS_KEY);
+    ss_wake_glue_set(w, true);
+    record_locked(c->id, AICAM_TRUE, NULL);
+    unlock();
+    ss_wake_wipe(w, sizeof(*w));
+}
+
 static void do_capture(const ss_command_t *c)
 {
     int taken = 0;
@@ -631,6 +693,7 @@ typedef struct {
     uint64_t next_armed_ms;
     uint64_t next_live_ms;
     aicam_bool_t warned_power;
+    ss_wake_coalesce_t wake;            /* instant wake: wakes coalesced into check-ins */
 } loop_t;
 
 /* solar (9005): the low battery pause of alarm clips, looked at with the power source */
@@ -748,9 +811,14 @@ static void detect_step(loop_t *L, uint64_t now, const ss_detect_cfg_t *d, int a
  * or, with battery_s 86400, for a day. */
 static void checkin_step(loop_t *L, uint64_t now, aicam_bool_t wanted, const ss_checkin_cfg_t *cfg)
 {
+    /* instant wake (us-v4.3.1-8): a wake asks for a check-in, at most one every 2 seconds, and one
+     * more after a check-in during which a wake arrived (ss_wake_coalesce) */
+    uint32_t wake_seq = g_ss.wake_seq;
+    bool wake_due = ss_wake_coalesce_due(&L->wake, now, wake_seq);
     ss_checkin_in_t in = {
         .wanted = wanted ? true : false,
-        .asked = g_ss.checkin_now ? true : false,   /* report_health, Check in now, a web page change */
+        /* report_health, Check in now, a web page change, a wake */
+        .asked = (g_ss.checkin_now || wake_due) ? true : false,
         .webhook_enabled = webhook_service_is_enabled() ? true : false,
         .guard_tripped = g_ss.guard_tripped ? true : false,
         .stays_awake = stays_awake() ? true : false,
@@ -766,8 +834,18 @@ static void checkin_step(loop_t *L, uint64_t now, aicam_bool_t wanted, const ss_
     g_ss.checkin_wanted = (in.wanted && !in.guard_tripped && in.stays_awake) ? AICAM_TRUE : AICAM_FALSE;
     if (!due) return;
     g_ss.checkin_now = AICAM_FALSE;
+    /* any check-in fetches what the portal had queued: it answers every wake heard up to now */
+    uint32_t heard_ms = g_ss.wake_heard_ms;
+    uint64_t start = rtc_get_uptime_ms();
+    ss_wake_coalesce_started(&L->wake, start, wake_seq);
     aicam_result_t r = webhook_service_push_checkin_wait(SS_CHECKIN_TIMEOUT_MS);
     uint64_t after = rtc_get_uptime_ms();
+    if (wake_due) {
+        /* the camera's side of the bench timing (docs/SITESENTRY.md "Instant wake", bench T) */
+        LOG_SVC_INFO("SiteSentry: wake check-in started %lu ms after the wake was heard, %s in %lu ms",
+                     (unsigned long)((uint32_t)start - heard_ms),
+                     r == AICAM_OK ? "answered" : "not answered", (unsigned long)(after - start));
+    }
     ss_checkin_sent(&L->checkin, r == AICAM_OK, after);
     g_ss.checkin_last_ok = (r == AICAM_OK) ? AICAM_TRUE : AICAM_FALSE;
     g_ss.checkin_last_ms = after ? after : 1;
@@ -857,6 +935,7 @@ static void ss_task(void *arg)
     guard_at_start();
     loop_t L;
     memset(&L, 0, sizeof(L));
+    ss_wake_coalesce_init(&L.wake, g_ss.wake_seq);
     /* first check-in shortly after start, once the network has had time to come up */
     L.started_ms = rtc_get_uptime_ms();
 
@@ -864,8 +943,10 @@ static void ss_task(void *arg)
         ss_command_t *c = NULL;
         if (osMessageQueueGet(g_ss.queue, &c, NULL, 200) == osOK) {
             if (!c) break;   /* stop signal */
-            execute_queued(c);
-            buffer_free(c);
+            if (c != SS_WAKE_MARKER) {   /* a wake only wakes the task; the check-in follows below */
+                execute_queued(c);
+                buffer_free(c);
+            }
         }
 
         uint64_t now = rtc_get_uptime_ms();
@@ -901,8 +982,12 @@ static void ss_task(void *arg)
         ss_clip_set_standby(clips && !live && d.enabled && !g_ss.guard_tripped && stays_awake() &&
                             ss_power_allows_detect(power_now(now)) && !g_ss.clips_low_battery &&
                             (g_ss.armed_cache != 0 || d.record_while_disarmed));
+        /* instant wake: a wake waiting for its check-in goes before the detect loop's next look,
+         * so the check-in starts within a second */
+        aicam_bool_t wake_waiting = (g_ss.wake_seq != L.wake.seen_seq || L.wake.pending) ? AICAM_TRUE : AICAM_FALSE;
+        if (wake_waiting) checkin_step(&L, rtc_get_uptime_ms(), checkins, &ck);
         if (!live) detect_step(&L, now, &d, g_ss.armed_cache);
-        checkin_step(&L, rtc_get_uptime_ms(), checkins, &ck);
+        if (!wake_waiting) checkin_step(&L, rtc_get_uptime_ms(), checkins, &ck);
     }
     LOG_SVC_INFO("SiteSentry task exited");
 }
@@ -954,6 +1039,24 @@ const char *ss_service_live_gate(void)
     return ss_live_gate(p, stays_awake() ? true : false);
 }
 
+const char *ss_service_wake_gate(aicam_bool_t have_key)
+{
+    ss_power_t p = g_ss.power_read_at ? g_ss.power : ss_health_power_source();
+    return ss_wake_gate(p, stays_awake() ? true : false, g_ss.guard_tripped ? true : false,
+                        webhook_service_is_enabled() ? true : false, have_key ? true : false);
+}
+
+void ss_service_wake_heard(void)
+{
+    g_ss.wake_heard_ms = (uint32_t)rtc_get_uptime_ms();
+    g_ss.wake_seq++;   /* one writer: the MQTT client's task */
+    if (g_ss.running && g_ss.queue) {
+        ss_command_t *m = SS_WAKE_MARKER;
+        /* when the queue is full the task is busy anyway and sees the count on its next pass */
+        (void)osMessageQueuePut(g_ss.queue, &m, 0, 0);
+    }
+}
+
 aicam_result_t ss_push_direct(const uint8_t *jpeg, uint32_t size, const mqtt_image_metadata_t *meta,
                               const mqtt_ai_result_t *ai)
 {
@@ -980,7 +1083,7 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
     ss_ledger_add_to_upload(&g_ss.ledger, root, sent);
     /* what the camera is doing, so staff can see it (the portal may ignore it) */
     if (g_ss.have_schedule || g_ss.detect.enabled || g_ss.checkin.enabled || g_ss.guard_tripped ||
-        ss_live_glue_state() != SS_LIVE_OFF) {
+        ss_live_glue_state() != SS_LIVE_OFF || ss_wake_glue_state() != SS_WAKE_OFF) {
         cJSON *st = cJSON_CreateObject();
         if (st) {
             int armed = g_ss.armed_cache;
@@ -1001,6 +1104,8 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
                                     g_ss.clips_low_battery));
             /* us-v4.3.1-6: "off", "starting", "on" or "failed" (with live_stream_reason) */
             ss_live_glue_status(st);
+            /* us-v4.3.1-8: "off", "connecting", "connected" or "failed" (with wake_reason) */
+            ss_wake_glue_status(st);
             cJSON_AddItemToObject(root, "sitesentry", st);
         }
     }
@@ -1105,6 +1210,7 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
         case SS_CMD_REPORT_HEALTH: do_report_health(c); break;
         case SS_CMD_LIVE_SNAPSHOTS: do_live(c); break;
         case SS_CMD_LIVE_STREAM: do_live_stream(c); break;
+        case SS_CMD_SET_WAKE: do_set_wake(c); break;
         case SS_CMD_CAPTURE:
         case SS_CMD_REBOOT:
             if (!hand_to_task(c)) LOG_SVC_WARN("SiteSentry: command %s not queued, will be retried", c->id);
@@ -1135,6 +1241,7 @@ aicam_result_t ss_service_init(void *config)
     ss_clips_defaults(&g_ss.clips);
     g_ss.mutex = osMutexNew(NULL);
     g_ss.queue = osMessageQueueNew(SS_QUEUE_COUNT, sizeof(ss_command_t *), &ss_queue_attr);
+    ss_wake_glue_init();   /* before the state file can be read: it hands the wake settings over */
     if (!g_ss.mutex || !g_ss.queue) {
         LOG_SVC_ERROR("SiteSentry: init failed");
         return AICAM_ERROR;
@@ -1166,6 +1273,8 @@ aicam_result_t ss_service_start(void)
     ss_clip_start();
     /* live video on demand: its own task, so connecting never holds up uploads or detection */
     ss_live_glue_start();
+    /* instant wake: its own task (connecting can take seconds); the MQTT client has another */
+    ss_wake_glue_start();
     if (lock()) {
         state_load_locked();
         ss_clips_cfg_t cfg = g_ss.clips;
@@ -1179,6 +1288,7 @@ aicam_result_t ss_service_start(void)
 aicam_result_t ss_service_stop(void)
 {
     if (!g_ss.running) return AICAM_OK;
+    ss_wake_glue_stop();
     ss_live_glue_stop();
     ss_clip_stop();
     g_ss.running = AICAM_FALSE;
@@ -1204,6 +1314,7 @@ aicam_result_t ss_service_deinit(void)
     if (g_ss.osd_json) { cJSON_Delete(g_ss.osd_json); g_ss.osd_json = NULL; }
     if (g_ss.power_json) { cJSON_Delete(g_ss.power_json); g_ss.power_json = NULL; }
     if (g_ss.clips_json) { cJSON_Delete(g_ss.clips_json); g_ss.clips_json = NULL; }
+    if (g_ss.wake_json) { cJSON_Delete(g_ss.wake_json); g_ss.wake_json = NULL; }
     g_ss.initialized = AICAM_FALSE;
     g_ss.state = SERVICE_STATE_UNINITIALIZED;
     return AICAM_OK;
@@ -1278,6 +1389,9 @@ cJSON *ss_settings_json(void)
         cJSON_AddBoolToObject(cl, "low_battery", g_ss.clips_low_battery);
         if (power == SS_POWER_OVERRIDE_SOLAR && g_ss.battery_pct >= 0) cJSON_AddNumberToObject(cl, "battery_pct", g_ss.battery_pct);
     }
+    /* us-v4.3.1-8: instant wake, read only (state, reason, server; never the key) */
+    cJSON *wk = cJSON_AddObjectToObject(root, "wake");
+    if (wk) ss_wake_glue_settings(wk);
     cJSON *p = cJSON_AddObjectToObject(root, "power");
     if (p) {
         ss_power_t detected = ss_health_power_detected();

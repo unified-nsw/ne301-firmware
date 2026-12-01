@@ -78,6 +78,20 @@ void ss_service_checkin_soon(void);
 const char *ss_service_live_gate(void);
 
 /**
+ * us-v4.3.1-8, instant wake: NULL while the wake connection is allowed (mains or solar power,
+ * Full speed, not in safe mode, the webhook set up, the key present), else the reason
+ * (ss_wake_gate). Takes no lock: called by the wake task.
+ */
+const char *ss_service_wake_gate(aicam_bool_t have_key);
+
+/**
+ * us-v4.3.1-8, instant wake: a message arrived on the camera's wake topic (called by the MQTT
+ * client's task). The SiteSentry task checks in within a second, coalesced (ss_wake_coalesce).
+ * Takes no lock and never blocks.
+ */
+void ss_service_wake_heard(void);
+
+/**
  * Sends a live snapshot straight to the webhook and waits for the answer. It is not stored on
  * the camera and not retried: a live frame that does not arrive is simply replaced by the next.
  * jpeg is not taken over (the caller still frees it).
