@@ -28,6 +28,7 @@
 #include "ss_osd.h"
 #include "ss_power.h"
 #include "ss_live.h"
+#include "ss_wake.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -56,6 +57,7 @@ typedef enum {
     SS_CMD_SET_POWER,            /* Lucas 2026-11-30: power source override (auto, mains, battery; solar 9005) */
     SS_CMD_SET_CLIPS,            /* Lucas 2026-11-30: a short video clip with each detect burst */
     SS_CMD_LIVE_STREAM,          /* us-v4.3.1-6: live video (RTMP) only while someone watches (ss_live.h) */
+    SS_CMD_SET_WAKE,             /* us-v4.3.1-8: instant wake, the wake server's settings (ss_wake.h) */
 } ss_cmd_type_t;
 
 /* ---------- patch 5: the site's arming schedule on the camera ---------- */
@@ -195,6 +197,7 @@ typedef struct {
         ss_power_override_t power;
         ss_clips_cfg_t clips;
         ss_live_stream_cmd_t live_stream;   /* holds the stream key: wiped after use */
+        ss_wake_cfg_t wake;                 /* holds the wake key: wiped after use */
     } u;
 } ss_command_t;
 

@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e
 all: test
-test: arming proto osd osdsites checkin clip clipmp4 live tls chains rtmps
+test: arming proto osd osdsites checkin clip clipmp4 live wake tls chains rtmps wakee2e
 
 $(B):
 	@mkdir -p $(B)
@@ -99,8 +99,8 @@ rtmps: $(B)/rtmps_test
 	@sh rtmps_e2e.sh $(B)/rtmps_test $(B)/rtmps
 
 # ---------- patch 2: reply commands and acks ----------
-PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(SS)/ss_live.c $(SS)/ss_tls_why.c $(CJSON_DIR)/cJSON.c
-PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_tls_why.h $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h $(SS)/ss_live.h
+PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(SS)/ss_live.c $(SS)/ss_wake.c $(SS)/ss_tls_why.c $(CJSON_DIR)/cJSON.c
+PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_tls_why.h $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h $(SS)/ss_live.h $(SS)/ss_wake.h
 
 $(B)/proto_test: proto_test.c $(PROTO_DEPS) | $(B)
 	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) proto_test.c $(PROTO_SRCS) -lm -o $@
@@ -142,6 +142,43 @@ $(B)/live_test: live_test.c $(PROTO_DEPS) | $(B)
 
 live: $(B)/live_test
 	@$(B)/live_test
+
+# ---------- instant wake (set_wake, us-v4.3.1-8) ----------
+$(B)/wake_test: wake_test.c $(PROTO_DEPS) | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) wake_test.c $(PROTO_SRCS) -lm -o $@
+
+wake: $(B)/wake_test
+	@$(B)/wake_test
+
+# the real connection: CamThink's MQTT client and TLS layer, the fork's ss_wake_mqtt.c and
+# ss_wake.c, mbedTLS with the camera's configuration; only the RTOS calls are wake_shim/.
+# wake_e2e.sh runs it against mosquitto over TLS with a test CA (skipped without mosquitto).
+MQTTC     := $(ROOT)/Custom/Hal/Network/mqtt_client
+PAHO      := $(ROOT)/Custom/Common/Lib/PahoMqtt
+WAKE_CAM_SRCS := $(MQTTC)/ms_mqtt_client.c $(MQTTC)/mqtt_outbox.c $(ROOT)/Custom/Hal/Network/ms_network_port/ms_network.c \
+             $(addprefix $(PAHO)/,MQTTPacket.c MQTTConnectClient.c MQTTSerializePublish.c MQTTDeserializePublish.c \
+             MQTTSubscribeClient.c MQTTUnsubscribeClient.c)
+WAKE_INC  := -Iwake_shim -I$(SS) -I$(MQTTC) -I$(ROOT)/Custom/Hal/Network/ms_network_port -I$(PAHO) -I$(CJSON_DIR)
+WAKE_CAM_OBJS := $(patsubst %.c,$(B)/wakecam/%.o,$(notdir $(WAKE_CAM_SRCS)))
+
+# CamThink's files as they are (warnings off, as for mbedTLS); the fork's with warnings as errors
+$(B)/wakecam/%.o: $(MQTTC)/%.c $(MBED_CONF_DEPS) | $(B)
+	@mkdir -p $(B)/wakecam
+	@$(CC) -std=gnu11 -O1 -g -w $(WAKE_INC) $(MBED_CFG) -c $< -o $@
+$(B)/wakecam/%.o: $(ROOT)/Custom/Hal/Network/ms_network_port/%.c $(MBED_CONF_DEPS) | $(B)
+	@mkdir -p $(B)/wakecam
+	@$(CC) -std=gnu11 -O1 -g -w $(WAKE_INC) $(MBED_CFG) -c $< -o $@
+$(B)/wakecam/%.o: $(PAHO)/%.c | $(B)
+	@mkdir -p $(B)/wakecam
+	@$(CC) -std=gnu11 -O1 -g -w -I$(PAHO) -c $< -o $@
+
+$(B)/wake_e2e: wake_e2e.c $(B)/gen_ca.h wake_shim/freertos_shim.c $(SS)/ss_wake_mqtt.c $(SS)/ss_wake_mqtt.h $(SS)/ss_wake.c $(SS)/ss_wake.h \
+               $(SS)/ss_tls_why.c $(WAKE_CAM_OBJS) $(MBED_OBJS)
+	@$(CC) $(CFLAGS) $(WAKE_INC) -I$(B) $(MBED_CFG) wake_e2e.c wake_shim/freertos_shim.c $(SS)/ss_wake_mqtt.c $(SS)/ss_wake.c \
+	  $(SS)/ss_power.c $(SS)/ss_tls_why.c $(CJSON_DIR)/cJSON.c $(WAKE_CAM_OBJS) $(MBED_OBJS) $(MBED_LIBS) -lm -o $@
+
+wakee2e: $(B)/wake_e2e
+	@sh wake_e2e.sh $(abspath $(B)/wake_e2e) $(abspath $(B)/wake)
 
 # ---------- the on-screen display (OSD) and the power override ----------
 # -O2 here so the cost printed is close to the camera's own build (-O2 as well)
