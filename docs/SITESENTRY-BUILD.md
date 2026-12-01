@@ -231,7 +231,8 @@ the Alarm clips switch on the SiteSentry tab) and the two Google Trust Services 
 The App grew by 34,192 bytes over 9003 (the clip rules about 10 KB, the MP4 muxer 5 KB, the
 camera side 13 KB, the two roots 3 KB, the rest small hooks). It may use 4,193,280 bytes, so
 166,212 bytes (about 162 KB) are left. New fixed buffers in PSRAM: about 61 KB; while clips are
-on and the site armed, the rolling buffer takes `max_mb` (4 MB) from the 24 MB PSRAM pool.
+on and the site armed, the rolling buffer takes `max_mb` (4 MB) from the PSRAM pool (52 MB on this
+build, `BOARD_PSRAM_SIZE=64`; this page said 24 MB until 9010, which is the 32 MB board's pool).
 `Script/verify_ota_package.py` passes on both packages (it prints the App as `4.3.1.44`, the low
 byte of 9004; the description carries the full `4.3.1.9004`).
 
@@ -417,3 +418,47 @@ NanoMQ 0.25.7 (new)**, all passing. NanoMQ is the pinned release package
 `dpkg-deb -x` and run from there (it was not installed on the build computer); without
 `NANOMQ` the NanoMQ checks are skipped. Commits made inside the image, with CamThink's commit hooks
 on.
+
+## SiteSentry build: us-v4.3.1-10 (2026-12-01)
+
+Branch `sitesentry` at commit `2e81664` (the release commit; the commit after it is
+documentation only), built the same way from a clean tree with `make clean` then
+`make pkg VERSION_BUILD=9010`, behind the build sandbox's proxy: about 3 minutes 50 seconds. No
+warnings (the App is built with `-Werror`; the only warning in the log is Vite's chunk size note for
+the web pages, as before). Live video quality: an encoder output buffer the worst frame fits, QP 18
+to 40, a QP-floor ladder that comes back down, `set_video` (`standard` 2 Mbit/s, `hd` 4 Mbit/s) and
+the encoder's numbers (`sitesentry.video`, the log). The web pages are unchanged: the web package is
+still `1.5.0.9005` (rebuilt, same size).
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9010_pkg.bin` (load this) | 4062560 | `16cce86856d4542f1b327bc02947ff54a5328b56f8e117764ea204fff14e1eb4` |
+| `ne301_Web_v1.5.0.9005_pkg.bin` (unchanged web pages; a camera with 9005's needs nothing new) | 330304 | `7da286c53127329bb2510f371c2701eb9676fa1f7c16eb8cefc7e2c2c529f913` |
+| `ne301_App.bin` | 4060508 | `caa99c0fc33add50d0a1db2e35179c92a66e9bf85801565bea05dabdf939d86c` |
+| `ne301_Web.bin` | 329280 | `a10d3916d2736b7e10b3b9bb87da3fe0a143919ceb658c3598ea50daeacd8be9` |
+
+The App grew by 6,184 bytes over 9009 (`ss_venc.o`, the encoder hooks in `enc.c` and the command
+in `ss_proto.c` and `ss_service.c`). It may use 4,193,280 bytes, so 132,772 bytes (about 130 KB) are
+left. Memory (from the link map and the code; nothing measured on a camera):
+
+- **Fixed, in PSRAM**: the encoder's output buffer is 1,445,952 bytes (was 299,008), so the PSRAM
+  section is 58,541,824 bytes of its 60 MB (was 57,394,880). Internal RAM is unchanged.
+- **From the 52 MB PSRAM pool, the same in `standard` and `hd`** (the same 1280x720 picture): the
+  RTMP send queue takes 6 MB while a stream runs (was 4 MB: 8 slots of 768 KB instead of 512 KB);
+  the encoder's own reference frames and tables (about 2.0 MB), pipe 1's three frames (5.5 MB) and
+  the clip lead-in (`max_mb`, 4 MB by default; 6 MB suggested with `hd`) are as before.
+
+`Script/verify_ota_package.py` passes on both packages (it prints the App as `4.3.1.50`, the low
+byte of 9010; the description carries the full `4.3.1.9010`).
+
+Host-side tests at the same commit (`make -C Custom/Services/SiteSentry/test NANOMQ=<path to
+nanomq>`, about 5 and a half minutes): 211 arming checks, 121 command checks, 1611 OSD and power
+checks, the label call-site check, 52 check-in checks, 297 clip checks (301 with the real stream),
+the real H.264 clip checks, 283 live stream checks, 339 instant wake checks, **156 video quality
+checks (new: `set_video`, the profiles, the buffer size, the ladder up and down with a simulated
+encoder and CamThink's five-hour failure, the numbers)**, 8 TLS checks, 80 certificate chain checks,
+7 RTMPS certificate checks, 5 RTMP and RTMPS publishing checks, 67 instant wake end to end checks
+against mosquitto and 40 against NanoMQ 0.25.7, all passing. The frame sizes in
+`docs/SITESENTRY.md` ("What causes the blocks") were measured with the build computer's ffmpeg and
+libx264 on synthetic dim frames (`test/venc_test.c` keeps the figures it relies on). Commits made
+inside the image, with CamThink's commit hooks on.
