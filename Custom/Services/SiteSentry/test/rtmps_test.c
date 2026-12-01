@@ -4,8 +4,8 @@
  * Built from the camera's own code: librtmp with the fork's TLS hook (rtmp.c), CamThink's RTMP
  * publisher (rtmp_publisher.c, the code rtmp_service uses), the fork's TLS layer (ss_rtmps.c)
  * and the firmware's copy of mbedTLS 3.6. Only the memory and tick functions are the C
- * library's (host_shim/), and the host mbedTLS uses its default configuration rather than the
- * camera's (which offloads ECC to hardware).
+ * library's (host_shim/). From us-v4.3.1-7 mbedTLS is built with the camera's own configuration
+ * (host_mbedtls/), only the STM32 hardware parts in software.
  *
  *   rtmps_test certs <ca.pem> <other_ca.pem> <port>
  *       TLS checks against `openssl s_server` on 127.0.0.1:<port> (certificate for "localhost"):

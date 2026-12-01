@@ -10,26 +10,48 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains
 all: test
-test: arming proto osd osdsites checkin clip clipmp4 live tls rtmps
+test: arming proto osd osdsites checkin clip clipmp4 live tls chains rtmps
 
 $(B):
 	@mkdir -p $(B)
 
-# ---------- patch 3: TLS host name check ----------
+# ---------- mbedTLS as the camera builds it (us-v4.3.1-7) ----------
+# The camera's own configuration file (config-ccm-psk-tls1_2.h) and the -DMBEDTLS_* flags from
+# Appli/Makefile, through host_mbedtls/ss_host_mbedtls_config.h, which swaps only the STM32
+# hardware parts for mbedTLS's software. The camera's port/ecdsa_alt.c and port/ecdh_alt.c are
+# compiled as they are (their P-256 PKA calls go to host_mbedtls/host_pka_p256.c). Every program
+# that includes mbedTLS headers must use MBED_CFG, so all see the same structures.
+CAM_MBED_DEFS := $(shell sed -n 's/^C_DEFS += \(-DMBEDTLS_[A-Z0-9_]*\)[[:space:]]*$$/\1/p' $(ROOT)/Appli/Makefile)
+MBED_CFG  := -DMBEDTLS_CONFIG_FILE='"ss_host_mbedtls_config.h"' $(CAM_MBED_DEFS) -Ihost_mbedtls \
+             -I$(MBED)/configs -Ihost_shim/Hal -I$(MBED)/include -I$(MBED)/library -I$(MBED)/port
+MBED_CONF_DEPS := host_mbedtls/ss_host_mbedtls_config.h $(MBED)/configs/config-ccm-psk-tls1_2.h \
+             $(ROOT)/Custom/Common/Lib/mmx108/morselib/include/mm_mbedtls_config.h $(ROOT)/Appli/Makefile
 MBED_SRCS := $(wildcard $(MBED)/library/*.c)
-MBED_OBJS := $(patsubst $(MBED)/library/%.c,$(B)/mbedtls/%.o,$(MBED_SRCS))
+MBED_OBJS := $(patsubst $(MBED)/library/%.c,$(B)/mbedtls/%.o,$(MBED_SRCS)) \
+             $(B)/mbedtls/port_ecdsa_alt.o $(B)/mbedtls/port_ecdh_alt.o $(B)/mbedtls/host_pka_p256.o
+MBED_LIBS := -lpthread
 
-$(B)/mbedtls/%.o: $(MBED)/library/%.c | $(B)
+$(B)/mbedtls/%.o: $(MBED)/library/%.c $(MBED_CONF_DEPS) | $(B)
 	@mkdir -p $(B)/mbedtls
-	@$(CC) -std=gnu11 -O1 -w -I$(MBED)/include -I$(MBED)/library -c $< -o $@
+	@$(CC) -std=gnu11 -O1 -w $(MBED_CFG) -c $< -o $@
 
+# the camera's ECDSA and ECDH dispatch, compiled with warnings as errors as the App is
+$(B)/mbedtls/port_%.o: $(MBED)/port/%.c $(MBED_CONF_DEPS) | $(B)
+	@mkdir -p $(B)/mbedtls
+	@$(CC) $(CFLAGS) $(MBED_CFG) -c $< -o $@
+
+$(B)/mbedtls/host_pka_p256.o: host_mbedtls/host_pka_p256.c $(MBED_CONF_DEPS) | $(B)
+	@mkdir -p $(B)/mbedtls
+	@$(CC) $(CFLAGS) $(MBED_CFG) -c $< -o $@
+
+# ---------- patch 3: TLS host name check ----------
 $(B)/gen_ca.h: $(ROOT)/Custom/Services/Webhook/webhook_service.c | $(B)
 	@sed -n '/^#define WEBHOOK_CA_ISRG_X1/,/^#define WEBHOOK_CA_CERT_MAX_SIZE/p' $< | grep -v WEBHOOK_CA_CERT_MAX_SIZE > $@
 
 $(B)/tls_test: tls_test.c $(B)/gen_ca.h $(MBED_OBJS)
-	@$(CC) $(CFLAGS) -I$(MBED)/include -I$(B) tls_test.c $(MBED_OBJS) -o $@
+	@$(CC) $(CFLAGS) $(MBED_CFG) -I$(B) tls_test.c $(MBED_OBJS) $(MBED_LIBS) -o $@
 
 $(B)/certs/ok: | $(B)
 	@mkdir -p $(B)/certs && cd $(B)/certs && \
@@ -45,6 +67,17 @@ tls: $(B)/tls_test $(B)/certs/ok
 	@openssl s_server -accept $(PORT) -cert $(B)/certs/srv.pem -key $(B)/certs/srv.key -quiet -naccept 5 >/dev/null 2>&1 & \
 	  sleep 1; $(B)/tls_test $(B)/certs/ca.pem $(B)/certs/other.pem $(PORT); r=$$?; kill %1 2>/dev/null; exit $$r
 
+# ---------- certificate chains like the real public ones (us-v4.3.1-7) ----------
+# chains.sh makes test CAs shaped like Let's Encrypt's (2024 and Generation Y) and Google Trust
+# Services', and checks each served chain offline and in a TLS handshake through ss_rtmps.c;
+# chain_test also checks the real public intermediates in public/ against the real built-in roots.
+$(B)/chain_test: chain_test.c $(B)/gen_ca.h $(SS)/ss_rtmps.c $(SS)/ss_rtmps.h $(PROTO_DEPS) $(MBED_OBJS)
+	@$(CC) $(CFLAGS) -DSS_HOST_TEST $(MBED_CFG) -I$(B) -I$(SS) -I$(CJSON_DIR) chain_test.c $(SS)/ss_rtmps.c \
+	  $(PROTO_SRCS) $(MBED_OBJS) $(MBED_LIBS) -lm -o $@
+
+chains: $(B)/chain_test
+	@sh chains.sh $(abspath $(B)/chain_test) $(abspath $(B)/chains) $(abspath public)
+
 # ---------- rtmps:// for live video (us-v4.3.1-6) ----------
 # librtmp with the fork's TLS hook, CamThink's publisher and ss_rtmps.c, as on the camera; only
 # the memory and tick calls come from host_shim/. rtmps_e2e.sh runs it against openssl s_server
@@ -58,16 +91,16 @@ $(B)/rtmp/%.o: $(RTMPD)/librtmp/%.c $(RTMPD)/librtmp/rtmp.h | $(B)
 	@$(CC) -std=gnu11 -O1 -w -Ihost_shim -include host_shim/Hal/mem.h -I$(RTMPD) -I$(RTMPD)/librtmp -c $< -o $@
 
 $(B)/rtmps_test: rtmps_test.c $(SS)/ss_rtmps.c $(SS)/ss_rtmps.h $(ROOT)/Custom/Hal/Network/rtmp_push_client/rtmp_publisher.c $(RTMP_OBJS) $(MBED_OBJS)
-	@$(CC) $(CFLAGS) -DSS_HOST_TEST -Ihost_shim -I$(SS) -I$(MBED)/include -I$(RTMPD) -I$(RTMPD)/librtmp \
-	  -I$(ROOT)/Custom/Hal/Network/rtmp_push_client rtmps_test.c $(SS)/ss_rtmps.c \
-	  $(ROOT)/Custom/Hal/Network/rtmp_push_client/rtmp_publisher.c $(RTMP_OBJS) $(MBED_OBJS) -o $@
+	@$(CC) $(CFLAGS) -DSS_HOST_TEST -Ihost_shim -I$(SS) $(MBED_CFG) -I$(RTMPD) -I$(RTMPD)/librtmp \
+	  -I$(ROOT)/Custom/Hal/Network/rtmp_push_client rtmps_test.c $(SS)/ss_rtmps.c $(SS)/ss_tls_why.c \
+	  $(ROOT)/Custom/Hal/Network/rtmp_push_client/rtmp_publisher.c $(RTMP_OBJS) $(MBED_OBJS) $(MBED_LIBS) -o $@
 
 rtmps: $(B)/rtmps_test
 	@sh rtmps_e2e.sh $(B)/rtmps_test $(B)/rtmps
 
 # ---------- patch 2: reply commands and acks ----------
-PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(SS)/ss_live.c $(CJSON_DIR)/cJSON.c
-PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h $(SS)/ss_live.h
+PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(SS)/ss_live.c $(SS)/ss_tls_why.c $(CJSON_DIR)/cJSON.c
+PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_tls_why.h $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h $(SS)/ss_live.h
 
 $(B)/proto_test: proto_test.c $(PROTO_DEPS) | $(B)
 	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) proto_test.c $(PROTO_SRCS) -lm -o $@
