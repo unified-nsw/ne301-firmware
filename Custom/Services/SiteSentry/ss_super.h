@@ -1,6 +1,6 @@
 /**
  * @file ss_super.h
- * @brief SiteSentry fork (us-v4.3.1-13): hang recovery, the parts that decide things.
+ * @brief SiteSentry fork (us-v4.3.1-13, -14): hang recovery, the parts that decide things.
  *
  * Bench, 1 Dec: a camera on us-v4.3.1-10 froze after 4156 s of uptime (Wi-Fi at -35 dBm, no command
  * pending, no live video, detect mode on) and stayed frozen for 70 minutes until it was power
@@ -22,6 +22,15 @@
  * restarts in a row until the portal answers again; (a)'s limits double after two and quadruple
  * after three. Together with the start-up guard (three starts in a row that did not last 10
  * minutes turn detect mode and check-ins off), a camera cannot restart in a loop.
+ *
+ * 9014 (bench, 2 Dec: 9013 restarted every 27 s after a brown-out, the IWDG each time, with no
+ * report and nothing counted): the supervisor no longer feeds the IWDG alone. wdgTask feeds it as
+ * stock for the first 2 minutes of uptime and after that while the supervisor has completed a
+ * pass in the last 30 s (ss_wdg_feed_ok). A card being mounted, recovered or formatted gives the
+ * watched tasks up to 5 minutes of grace (ss_sup_card). Watchdog and fault restarts are counted
+ * in NVS at every start (ss_loop_count_after_start); after 2 in a row the camera starts in
+ * recovery: the watchdog fed as before 9013, recording, clips and the card off, check-ins and the
+ * web page on, until it has run 10 minutes cleanly. See docs/SITESENTRY.md "Restart loop (9014)".
  *
  * Pure (cJSON and the C library only), tested on the build computer (test/super_test.c).
  */
@@ -70,6 +79,10 @@ typedef struct {
 
 typedef struct {
     ss_sup_slot_t slot[SS_SUP_TASKS];
+    /* 9014: the SD card being mounted, recovered or formatted (the SD task only) */
+    volatile uint32_t card_since, card_end;
+    volatile uint8_t card_busy;          /* how many card operations run now */
+    volatile uint8_t card_ended;
 } ss_sup_beats_t;
 
 void ss_sup_beat(ss_sup_beats_t *b, ss_sup_task_t t, uint32_t now_ms);
@@ -94,12 +107,29 @@ typedef struct {
     uint32_t stalled_ms;         /* how long without progress, or without an answer */
 } ss_sup_result_t;
 
+/* 9014: a card mount, its fault tolerant recovery or a format: tasks waiting on the card are not
+ * judged while it runs, for at most this long, and the wait counts as progress up to its end */
+#define SS_SUP_CARD_MAX_MS          300000u
+void ss_sup_card(ss_sup_beats_t *b, bool busy, uint32_t now_ms);
+
 /**
  * One pass (once a second). checkins_on: check-ins are running; link_up: the network reports a
  * link; contact: an upload or check-in was answered 2xx since the last pass.
  */
 ss_sup_result_t ss_sup_check(const ss_sup_beats_t *b, ss_sup_ci_t *ci, uint32_t now_ms, uint8_t restarts_in_row,
                              bool checkins_on, bool link_up, bool contact);
+
+/* ---------- 9014: who feeds the IWDG ---------- */
+
+#define SS_WDG_BOOT_GRACE_MS        120000u    /* start-up: fed as stock (card mount, network, services) */
+#define SS_WDG_PASS_MAX_MS           30000u    /* then: while the supervisor completed a pass this recently */
+
+/**
+ * wdgTask's rule, checked once a second. supervised: the supervisor has taken the watchdog over
+ * (false before it starts, and in recovery: fed as stock). The IWDG (16 s) then fires only when
+ * the supervisor has made no pass for 30 s, or the processor stops.
+ */
+bool ss_wdg_feed_ok(uint32_t now_ms, bool supervised, uint32_t last_pass_ms);
 
 /* ---------- the hang report (kept in NVS across the restart) ---------- */
 
@@ -151,8 +181,55 @@ void ss_hang_detail(const ss_hang_t *h, char *out, size_t n);
  */
 ss_restart_t ss_restart_from_flags(bool iwdg, bool wwdg, bool brownout, bool lockup);
 
+/* 9014: the RCC reset status register's flags (STM32N6 RCC_RSR) */
+#define SS_RSR_LCKRST   (1u << 17)
+#define SS_RSR_BORRST   (1u << 21)
+#define SS_RSR_PINRST   (1u << 22)
+#define SS_RSR_PORRST   (1u << 23)
+#define SS_RSR_SFTRST   (1u << 24)
+#define SS_RSR_IWDGRST  (1u << 26)
+#define SS_RSR_WWDGRST  (1u << 28)
+#define SS_RSR_LPWRRST  (1u << 30)
+
+/**
+ * 9014: the unexpected reset from RCC_RSR. A power-on sets the brown-out flag too (RSR 0x00e00000,
+ * main.c): 9013 called every power-on a brown-out. A brown-out is the brown-out flag without the
+ * power-on flag.
+ */
+ss_restart_t ss_restart_from_rsr(uint32_t rsr);
+/** 9014: every start's cause, for health.reset_cause: "power_on", "brownout", "watchdog",
+ *  "lockup", "software", "low_power", "reset_pin" or "unknown". */
+const char *ss_reset_cause_name(uint32_t rsr);
+
+/** 9014: when the App's firmware slot is confirmed good (see docs/SITESENTRY.md, "Automatic
+ *  rollback"): 10 minutes up with an upload or check-in answered, or 30 minutes up without, never
+ *  in recovery, and the supervisor passing (or not running at all). A planned sleep confirms too. */
+#define SS_SLOT_CONFIRM_MS          600000u
+#define SS_SLOT_CONFIRM_ALONE_MS   1800000u
+bool ss_slot_confirm_due(uint32_t up_ms, bool contacted, bool recovery, bool supervisor_ok);
+/** 9014: last_restart for a rollback: { "reason": "rolled_back", "from_version", "to_version",
+ *  "cause", "at_uptime_s": null, "detail" }. */
+cJSON *ss_rollback_json(const char *from_version, const char *to_version, ss_restart_t cause);
+
 /** sitesentry.last_restart: { "reason", "at_uptime_s" (null when not known), "detail" }. */
 cJSON *ss_last_restart_json(ss_restart_t reason, const ss_hang_t *h);
+
+/* ---------- 9014: the restart loop counter (NVS) and the recovery state ---------- */
+
+#define SS_LOOP_LIMIT               2          /* watchdog or fault restarts in a row: recovery */
+#define SS_LOOP_CLEAN_MS       600000u         /* 10 minutes up: the count goes back to 0 */
+
+/** Watchdog, lock-up and supervisor restarts add one; a brown-out, power-on, reset pin, the
+ *  reboot command and a firmware update leave the count as it is. */
+uint8_t ss_loop_count_after_start(uint8_t count, ss_restart_t why);
+bool ss_loop_recovery(uint8_t count);
+/** After 10 minutes without a restart: 0, but leaving recovery only steps down to one short of it
+ *  (another 10 minutes take it to 0), so a fault soon after recovery ends goes straight back. */
+uint8_t ss_loop_after_clean(uint8_t count);
+/** last_restart gains "restarts_in_row" and "recovery". */
+void ss_last_restart_add_loop(cJSON *j, uint8_t in_row, bool recovery);
+/** sitesentry.recovery while it is on: { "restarts_in_row", "clears_in_s", "detail" }; NULL when off. */
+cJSON *ss_recovery_json(uint8_t count, uint32_t up_ms);
 
 #ifdef __cplusplus
 }

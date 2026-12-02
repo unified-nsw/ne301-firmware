@@ -22,6 +22,9 @@
 #include "sd_file.h"
 #include "drtc.h"
 #include "buffer_mgr.h"
+#include "ss_super_glue.h"   /* us-v4.3.1-14: the reset cause */
+#include "ss_super.h"
+#include <stdio.h>
 #include <string.h>
 #include <ctype.h>
 
@@ -84,6 +87,21 @@ static int read_battery(uint32_t *mv_out)
     int pct = ss_power_battery_reading(rate, mv);
     if (pct >= 0 && mv_out) *mv_out = mv;
     return pct;
+}
+
+/* us-v4.3.1-14: the voltage on the battery input as the battery driver's ADC reads it (on a camera
+ * powered through the battery module's input, that is the supply), and the lowest seen since the
+ * start (sampled every 2 s by the SiteSentry task). Left out when it cannot be read. */
+static volatile uint32_t s_supply_min_mv;
+
+static bool read_supply(uint32_t *mv_out)
+{
+    device_t *bat = device_find_pattern(BATTERY_DEVICE_NAME, DEV_TYPE_MISC);
+    uint32_t mv = 0;
+    if (!bat || device_ioctl(bat, MISC_CMD_ADC_GET_VOLTAGE, (uint8_t *)&mv, 0) != 0) return false;
+    if (mv < 500 || mv > 30000) return false;
+    *mv_out = mv;
+    return true;
 }
 
 int ss_health_battery_pct(void)
@@ -210,5 +228,21 @@ cJSON *ss_health_build(void)
     cJSON_AddStringToObject(h, "fw_version", SITESENTRY_FW_VERSION);
     add_sd(h);
     cJSON_AddNumberToObject(h, "uptime_s", (double)(rtc_get_uptime_ms() / 1000ULL));
+    /* us-v4.3.1-14: why this start happened, every upload (brown-out apart from a power-on), and
+     * the supply as the battery input reads it */
+    uint32_t rsr = ss_super_reset_flags();
+    char flags[12];
+    snprintf(flags, sizeof(flags), "0x%08lx", (unsigned long)rsr);
+    cJSON_AddStringToObject(h, "reset_cause", ss_reset_cause_name(rsr));
+    cJSON_AddStringToObject(h, "reset_flags", flags);
+    uint32_t mv = 0;
+    if (read_supply(&mv)) cJSON_AddNumberToObject(h, "supply_mv", mv);
+    if (s_supply_min_mv) cJSON_AddNumberToObject(h, "supply_min_mv", s_supply_min_mv);
     return h;
+}
+
+void ss_health_supply_sample(void)
+{
+    uint32_t mv = 0;
+    if (read_supply(&mv) && (s_supply_min_mv == 0 || mv < s_supply_min_mv)) s_supply_min_mv = mv;
 }

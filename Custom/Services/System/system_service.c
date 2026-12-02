@@ -5,6 +5,7 @@
  *         Integrated with json_config_mgr for configuration management
  */
 
+#include "ss_super_glue.h"   /* SiteSentry fork (us-v4.3.1-14): the firmware slot */
 #include "system_service.h"
 #include "buffer_mgr.h"
 #include "debug.h"
@@ -2426,6 +2427,8 @@ static aicam_result_t prepare_for_sleep(void)
                   wakeup_flags, switch_bits, sleep_sec);
      
      // Enter sleep mode via U0 module with RTC alarms
+     /* SiteSentry fork (us-v4.3.1-14): a start that ends in a planned sleep confirms the firmware slot */
+     ss_super_slot_before_sleep();
      int ret = u0_module_enter_sleep_mode_ex(wakeup_flags, switch_bits, sleep_sec,
                                              alarm_a.is_valid ? &alarm_a : NULL,
                                              alarm_b.is_valid ? &alarm_b : NULL);

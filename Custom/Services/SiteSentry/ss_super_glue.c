@@ -1,13 +1,15 @@
 /**
  * @file ss_super_glue.c
- * @brief SiteSentry fork (us-v4.3.1-13): hang recovery on the camera. See ss_super_glue.h and
- *        ss_super.h.
+ * @brief SiteSentry fork (us-v4.3.1-13, -14): hang recovery on the camera. See ss_super_glue.h
+ *        and ss_super.h.
  *
  * The supervisor task runs once a second at high priority and never takes a lock that another
  * task can hold for long (it reads volatile counters only). While all is well it feeds the IWDG;
  * on a stall it writes the hang report to NVS and restarts the camera the way the reboot command
- * does. If it stops itself, or a fault stops the processor, nothing feeds the IWDG and the
- * hardware restarts the camera 16 s later.
+ * does. 9014: wdgTask also feeds it, as stock for the first 2 minutes and then while the
+ * supervisor has passed in the last 30 s, so if the supervisor stops (or a fault stops the
+ * processor) the IWDG restarts the camera 30 to 46 s later. Watchdog and fault restarts are
+ * counted in NVS at every start; after 2 in a row the camera runs in recovery (see ss_super.h).
  */
 #include "ss_super_glue.h"
 #include "ss_service.h"
@@ -27,12 +29,18 @@
 #include "lwip/tcpip.h"
 #include "lwip/netif.h"
 #include "api_ota_module.h"
+#include "sd_file.h"
+#include "device_service.h"
+#include "upgrade_manager.h"
+#include "ota_header.h"
 #include <string.h>
 #include <stdio.h>
 
 #define SUP_STACK          (4 * 1024)
 #define SUP_NVS_REPORT     "ss_hang"
 #define SUP_NVS_ROW        "ss_supk"
+#define SUP_NVS_LOOP       "ss_loop"   /* 9014: watchdog and fault restarts in a row */
+#define SUP_NVS_ROLLBACK   "ss_rbv"    /* 9014: the version a rollback was last reported for */
 #define SUP_PROBE_EVERY_MS 10000u
 
 static ss_sup_beats_t g_beats;
@@ -49,7 +57,20 @@ static struct {
     ss_restart_t pending;                /* last_restart waiting to be reported */
     ss_hang_t report;
     bool have_report;
+    uint8_t loop;                        /* 9014: watchdog and fault restarts in a row (NVS) */
+    uint32_t loop_from;                  /* uptime the 10 clean minutes are counted from */
+    bool start_fault;                    /* this start followed a watchdog or fault restart */
+    uint32_t rsr;                        /* 9014: this start's reset flags */
+    bool rollback;                       /* 9014: a rollback waiting to be reported */
+    uint8_t rb_from[16], rb_to[16];
+    bool slot_done;
 } g_sup;
+
+/* 9014: decided once, by whichever comes first: the SD task's boot mount or the service start */
+static volatile int g_decided;           /* 0 not yet, 1 deciding, 2 done */
+static volatile bool g_recovery;
+static volatile bool g_supervised;       /* the supervisor rules the watchdog (not in recovery) */
+static volatile uint32_t g_last_pass;
 
 static uint8_t sup_stack[SUP_STACK] __attribute__((aligned(32))) IN_PSRAM;
 
@@ -58,6 +79,64 @@ static uint32_t now32(void) { return (uint32_t)rtc_get_uptime_ms(); }
 void ss_super_beat(ss_sup_task_t t) { ss_sup_beat(&g_beats, t, now32()); }
 void ss_super_busy(ss_sup_task_t t, bool busy) { ss_sup_active(&g_beats, t, busy, now32()); }
 bool ss_super_test_hold(void) { return g_test == 1; }
+bool ss_super_recovery(void) { return g_recovery; }
+static bool sup_gate(void) { return ss_wdg_feed_ok(now32(), g_supervised, g_last_pass); }
+
+/* why this start happened, the restart count, the recovery state: once per start */
+static void decide(void)
+{
+    if (__atomic_exchange_n(&g_decided, 1, __ATOMIC_ACQ_REL) != 0) {
+        while (g_decided != 2) osDelay(1);
+        return;
+    }
+    g_sup.rsr = g_rsr_known ? g_rsr : READ_REG(RCC->RSR);   /* main.c clears them only at the end of start-up */
+    uint8_t k = 0;
+    if (storage_nvs_read(NVS_USER, SUP_NVS_ROW, &k, sizeof(k)) == (int)sizeof(k)) g_sup.k = k;
+    /* the report from before this start, else an unexpected reset from the flags (main.c clears
+     * them only at the end of start-up, so they are still there for the SD task) */
+    static ss_hang_t h;
+    if (storage_nvs_read(NVS_USER, SUP_NVS_REPORT, &h, sizeof(h)) == (int)sizeof(h) && ss_hang_valid(&h)) {
+        g_sup.report = h;
+        g_sup.have_report = true;
+        g_sup.pending = (ss_restart_t)h.reason;
+    } else {
+        /* 9014: a power-on sets the brown-out flag too; 9013 called every power-on a brown-out */
+        g_sup.pending = ss_restart_from_rsr(g_sup.rsr);
+    }
+    /* 9014: FSBL went back to this firmware from a newer one that did not stay up */
+    uint8_t from[16], to[16], seen[16];
+    if (get_rollback_info(FIRMWARE_APP, from, to)) {
+        if (storage_nvs_read(NVS_USER, SUP_NVS_ROLLBACK, seen, sizeof(seen)) != (int)sizeof(seen) || memcmp(seen, from, sizeof(seen)) != 0) {
+            memcpy(g_sup.rb_from, from, sizeof(from));
+            memcpy(g_sup.rb_to, to, sizeof(to));
+            g_sup.rollback = true;
+        }
+    }
+    uint8_t loop = 0;
+    if (storage_nvs_read(NVS_USER, SUP_NVS_LOOP, &loop, sizeof(loop)) != (int)sizeof(loop)) loop = 0;
+    uint8_t next = ss_loop_count_after_start(loop, g_sup.pending);
+    g_sup.start_fault = next != loop;
+    if (next != loop) (void)storage_nvs_write(NVS_USER, SUP_NVS_LOOP, &next, sizeof(next));
+    g_sup.loop = next;
+    g_recovery = ss_loop_recovery(next);
+    g_decided = 2;
+}
+
+/* sd_file.c: the card is not mounted in recovery */
+bool sd_mount_held(void)
+{
+    decide();
+    return g_recovery;
+}
+
+/* sd_file.c: a card mount, its recovery after a cut, or a format */
+void sd_card_busy(bool busy) { ss_sup_card(&g_beats, busy, now32()); }
+
+bool ss_super_start_was_fault(void)
+{
+    decide();
+    return g_sup.start_fault;
+}
 
 void ss_super_note_reset_flags(uint32_t rsr)
 {
@@ -131,6 +210,13 @@ static void build_report(ss_hang_t *h, ss_restart_t why, const ss_sup_result_t *
 static void restart(ss_restart_t why, const ss_sup_result_t *r)
 {
     static ss_hang_t h;
+    wdg_feed();   /* 9014: the report, the NVS writes and the U0 get the whole 16 s */
+    /* 9014: a card operation stuck when the camera restarts: the card is left alone next start */
+    uint32_t stuck = sd_card_stuck_ms();
+    if (stuck) {
+        sd_leave_alone_next_start();
+        LOG_SVC_ERROR("SiteSentry supervisor: an SD card operation has been stuck %lu s; the card is left alone after the restart", (unsigned long)(stuck / 1000u));
+    }
     build_report(&h, why, r);
     char d[400];
     ss_hang_detail(&h, d, sizeof(d));
@@ -157,12 +243,41 @@ static void sup_task(void *arg)
     ss_sup_ci_t ci;
     memset(&ci, 0, sizeof(ci));
     ci.since_ms = now32();
-    wdg_take_over();   /* from now on only this task feeds the watchdog */
-    LOG_SVC_INFO("SiteSentry supervisor started (%u restarts in a row before this start)", g_sup.k);
+    /* 9014: wdgTask keeps feeding by the supervisor's rule (ss_wdg_feed_ok); in recovery, as stock */
+    g_last_pass = now32();
+    g_supervised = !g_recovery;
+    wdg_set_gate(sup_gate);
+    LOG_SVC_INFO("SiteSentry supervisor started (%u restarts in a row, %u watchdog or fault restarts in a row%s)",
+                 g_sup.k, g_sup.loop, g_recovery ? ": RECOVERY, recording, clips and the SD card off for 10 minutes" : "");
     for (;;) {
         osDelay(1000);
-        if (g_test == 2) continue;   /* the console test: stop feeding, the IWDG restarts the camera */
+        if (g_test == 2) continue;   /* the console test: no passes, the IWDG restarts the camera (30 to 46 s) */
         uint32_t now = now32();
+        g_last_pass = now;
+
+        /* 9014: 10 minutes without a restart: the restart loop count steps down (ss_loop_after_clean),
+         * and recovery ends */
+        if (g_sup.loop && now - g_sup.loop_from >= SS_LOOP_CLEAN_MS) {
+            uint8_t next = ss_loop_after_clean(g_sup.loop);
+            g_sup.loop = next;
+            g_sup.loop_from = now;
+            (void)storage_nvs_write(NVS_USER, SUP_NVS_LOOP, &next, sizeof(next));
+            if (g_recovery) {
+                g_recovery = false;
+                ci.since_ms = now;
+                for (int t = 0; t < SS_SUP_TASKS; t++) if (g_beats.slot[t].active) ss_sup_beat(&g_beats, (ss_sup_task_t)t, now);
+                g_supervised = true;
+                sd_mount_release();
+                (void)device_service_image_reapply_isp();   /* a stored white balance preset is used again */
+                ss_service_checkin_soon();
+                LOG_SVC_INFO("SiteSentry supervisor: 10 minutes without a restart, recovery ended (the SD card, recording and clips back)");
+            }
+        }
+        /* 9014: in recovery nothing is judged: the watchdog is fed as before 9013 */
+        if (g_recovery) {
+            wdg_feed();
+            continue;
+        }
 
         /* DECISION: a firmware update from the web page stops the camera and keeps the processor
          * busy writing flash for a minute or two: nothing is judged while it runs (its own
@@ -230,19 +345,7 @@ void ss_super_start(void)
 {
     if (g_sup.started) return;
     g_sup.started = true;
-    uint8_t k = 0;
-    if (storage_nvs_read(NVS_USER, SUP_NVS_ROW, &k, sizeof(k)) == (int)sizeof(k)) g_sup.k = k;
-    /* the report from before this start, else an unexpected reset from the flags */
-    static ss_hang_t h;
-    if (storage_nvs_read(NVS_USER, SUP_NVS_REPORT, &h, sizeof(h)) == (int)sizeof(h) && ss_hang_valid(&h)) {
-        g_sup.report = h;
-        g_sup.have_report = true;
-        g_sup.pending = (ss_restart_t)h.reason;
-    } else {
-        uint32_t rsr = g_rsr_known ? g_rsr : READ_REG(RCC->RSR);
-        g_sup.pending = ss_restart_from_flags((rsr & RCC_RSR_IWDGRSTF) != 0, (rsr & RCC_RSR_WWDGRSTF) != 0,
-                                              (rsr & RCC_RSR_BORRSTF) != 0, (rsr & RCC_RSR_LCKRSTF) != 0);
-    }
+    decide();
     if (g_sup.pending != SS_RESTART_NONE) LOG_SVC_WARN("SiteSentry: the last restart was unexpected (%s)", ss_restart_name(g_sup.pending));
     ss_super_busy(SS_SUP_SITESENTRY, true);
     debug_cmdline_register(g_stall_cmds, 1);
@@ -254,16 +357,38 @@ void ss_super_start(void)
 void ss_super_add_to_status(cJSON *st, bool *sent)
 {
     if (sent) *sent = false;
-    if (!st || g_sup.pending == SS_RESTART_NONE) return;
+    if (!st) return;
+    /* 9014: while in recovery, every upload says so */
+    cJSON *rj = g_recovery ? ss_recovery_json(g_sup.loop, now32()) : NULL;
+    if (rj) cJSON_AddItemToObject(st, "recovery", rj);
+    if (g_sup.rollback) {
+        char f[24], t[24];
+        ota_version_to_string(g_sup.rb_from, f, sizeof(f));
+        ota_version_to_string(g_sup.rb_to, t, sizeof(t));
+        cJSON *rb = ss_rollback_json(f, t, g_sup.pending);
+        if (rb) {
+            ss_last_restart_add_loop(rb, g_sup.loop, g_recovery);
+            cJSON_AddItemToObject(st, "last_restart", rb);
+            if (sent) *sent = true;
+        }
+        return;
+    }
+    if (g_sup.pending == SS_RESTART_NONE) return;
     cJSON *j = ss_last_restart_json(g_sup.pending, g_sup.have_report ? &g_sup.report : NULL);
     if (!j) return;
+    ss_last_restart_add_loop(j, g_sup.loop, g_recovery);
     cJSON_AddItemToObject(st, "last_restart", j);
     if (sent) *sent = true;
 }
 
 void ss_super_status_done(bool sent)
 {
-    if (!sent || g_sup.pending == SS_RESTART_NONE) return;
+    if (!sent) return;
+    if (g_sup.rollback) {
+        g_sup.rollback = false;
+        (void)storage_nvs_write(NVS_USER, SUP_NVS_ROLLBACK, g_sup.rb_from, sizeof(g_sup.rb_from));
+    }
+    if (g_sup.pending == SS_RESTART_NONE) return;
     g_sup.pending = SS_RESTART_NONE;
     if (g_sup.have_report) {
         static ss_hang_t none;
@@ -275,5 +400,33 @@ void ss_super_status_done(bool sent)
 
 bool ss_super_has_status(void)
 {
-    return g_sup.pending != SS_RESTART_NONE;
+    return g_sup.pending != SS_RESTART_NONE || g_recovery || g_sup.rollback;
+}
+
+uint32_t ss_super_reset_flags(void)
+{
+    decide();
+    return g_sup.rsr;
+}
+
+/* 9014: the firmware slot is confirmed good once the camera has proven healthy (main.c, once a
+ * second, so it does not depend on the supervisor's own task) */
+static void slot_confirm(const char *why)
+{
+    g_sup.slot_done = true;
+    if (confirm_active_slot(FIRMWARE_APP)) LOG_SVC_INFO("SiteSentry: this firmware is confirmed good (%s); it will not be rolled back", why);
+}
+
+void ss_super_slot_step(void)
+{
+    if (g_sup.slot_done) return;
+    uint32_t now = now32();
+    bool sup_ok = !g_sup.started || g_recovery || (uint32_t)(now - g_last_pass) <= SS_WDG_PASS_MAX_MS;
+    if (ss_slot_confirm_due(now, ss_service_contacts() > 0, g_recovery, sup_ok)) slot_confirm("up and healthy");
+}
+
+void ss_super_slot_before_sleep(void)
+{
+    /* a battery camera's start ends in a planned sleep: a firmware that gets that far is healthy */
+    if (!g_sup.slot_done && !g_recovery) slot_confirm("a planned sleep");
 }

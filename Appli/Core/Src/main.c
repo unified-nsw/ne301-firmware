@@ -451,6 +451,9 @@ void StartMainTask(void *argument)
             flush_poll_div = 0;
             (void)system_service_poll_scheduled_flush();
         }
+        /* SiteSentry fork (us-v4.3.1-14): once a second, confirm this firmware's slot when the camera
+           has proven healthy (until then FSBL rolls back after three starts that did not get there) */
+        if (flush_poll_div % 10 == 0) ss_super_slot_step();
 
         // Check if system needs to enter sleep mode
         aicam_bool_t sleep_pending = AICAM_FALSE;

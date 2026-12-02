@@ -15,13 +15,16 @@ extern WWDG_HandleTypeDef hwwdg;
 static wdg_t g_wdg = {0};
 
 static int wdg_flag = 0;
-/* SiteSentry fork (us-v4.3.1-13): once the SiteSentry supervisor runs it is the only feeder; this
- * task then only keeps the `wdg start|stop` console switch. Until then (start-up) it feeds as stock. */
-static volatile int wdg_taken_over = 0;
+/* SiteSentry fork (us-v4.3.1-14): once the SiteSentry supervisor runs, this task feeds only while
+ * the supervisor's rule allows it (stock for the first 2 minutes, then only while the supervisor
+ * keeps passing; ss_wdg_feed_ok). 9013 stopped this task feeding at once and left the supervisor
+ * the only feeder from the middle of start-up: a supervisor held 16 s restarted the camera with no
+ * report, every start (bench, 2 Dec). Until the supervisor starts it feeds as stock. */
+static bool (*volatile wdg_gate)(void) = NULL;
 
-void wdg_take_over(void)
+void wdg_set_gate(bool (*gate)(void))
 {
-    wdg_taken_over = 1;
+    wdg_gate = gate;
 }
 
 void wdg_feed(void)
@@ -77,7 +80,8 @@ static void wdgProcess(void *argument)
     MX_WWDG_Init();
 #endif
     while (wdg->is_init) {
-        if (wdg_flag == 1 && !wdg_taken_over) {
+        bool (*gate)(void) = wdg_gate;
+        if (wdg_flag == 1 && (!gate || gate())) {
         #if WDG_IS_USE_IWDG
             HAL_IWDG_Refresh(&hiwdg);
         #else

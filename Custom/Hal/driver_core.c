@@ -87,7 +87,10 @@ bool driver_core_init(void)
 
     LOG_DRV_DEBUG("driver_core_init end \r\n");
     driver_test_main();
-    set_slot_boot_success(FIRMWARE_APP, true);
+    /* SiteSentry fork (us-v4.3.1-14): the App's slot is no longer counted good here, a few seconds
+     * into every start (three such starts made any firmware "active", so one that died 10 to 60 s
+     * after starting could never roll back). The SiteSentry supervisor confirms it once the camera
+     * has proven healthy (ss_super_slot_step, confirm_active_slot). */
 
     /* Detect the board revision strap last: the quick-snapshot pipeline is
      * already registered above, and the osDelay-based sampling yields the

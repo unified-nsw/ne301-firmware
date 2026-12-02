@@ -34,6 +34,8 @@ ss_power_t ss_health_power_detected(void);
  * or -1 when it cannot be read. Used for solar's low battery protection of alarm clips (9005).
  */
 int ss_health_battery_pct(void);
+/** us-v4.3.1-14: the SiteSentry task, every 2 s: the lowest supply voltage since the start. */
+void ss_health_supply_sample(void);
 
 /** Sets the override (called by the SiteSentry service when it loads or changes it). */
 void ss_health_set_power_override(ss_power_override_t o);

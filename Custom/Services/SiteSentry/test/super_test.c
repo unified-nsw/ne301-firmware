@@ -213,11 +213,245 @@ static void test_report(void)
            strcmp(ss_restart_name(SS_RESTART_TEST), "test") == 0);
 }
 
+/* ---------- 9014: the restart loop of 2 Dec, the feed rule, the card's grace, the loop counter ---------- */
+
+/*
+ * The bench, 2 Dec, on 9013: after a brown-out every start sent one check-in at 8 s of uptime and
+ * the IWDG restarted the camera about 27 s after the last, with no hang report and nothing
+ * counted, for good. 9013's feed rule: once the supervisor started (part way through start-up) it
+ * was the only feeder, so any 16 s in which it made no pass was a restart, and no restart of that
+ * kind was ever counted (only the supervisor's own restarts were). The model below runs starts
+ * one after another on a simulated clock with a simulated IWDG (16 s), wdgTask (once a second),
+ * the supervisor (starts at 5 s, once a second) and a long card mount after the cut that keeps the
+ * supervisor from passing (hold_ms from 8 s: the stand-in for whatever held it on the camera).
+ * With SUPER_AS_9013 defined the same checks run with 9013's rule and fail.
+ */
+#define SIM_IWDG_MS      16000u
+#define SIM_SUP_START_MS  5000u
+#define SIM_HOLD_FROM_MS  8000u
+#define SIM_BOOT_MS       3000u     /* FSBL and the reset itself, before the uptime clock starts */
+
+typedef struct {
+    uint8_t nvs_loop;               /* what NVS keeps across every restart */
+    bool nvs_has;
+    int restarts;
+    uint32_t last_restart_wall_ms;
+    uint32_t min_gap_ms;            /* the shortest run between two restarts after the second */
+} sim_t;
+
+static bool sim_feed_rule(uint32_t now, bool supervised, uint32_t last_pass, bool legacy)
+{
+    if (legacy) return !supervised;   /* 9013: wdgTask stopped feeding once the supervisor took over */
+    return ss_wdg_feed_ok(now, supervised, last_pass);
+}
+
+/* one start: returns the uptime of the IWDG restart, or 0 if it ran to `limit_ms`. The supervisor
+ * makes no pass from hold_from for hold_ms (0xffffffff: for ever), except in recovery, where the
+ * card that held it is not mounted. */
+static uint32_t sim_start(sim_t *s, ss_restart_t why, uint32_t hold_from, uint32_t hold_ms, uint32_t limit_ms, bool legacy,
+                          bool *was_recovery)
+{
+    uint8_t count = s->nvs_has ? s->nvs_loop : 0;
+    bool recovery = false;
+    if (!legacy) {
+        uint8_t next = ss_loop_count_after_start(count, why);
+        if (next != count) { s->nvs_loop = next; s->nvs_has = true; }
+        count = next;
+        recovery = ss_loop_recovery(count);
+    }
+    if (was_recovery) *was_recovery = recovery;
+    bool supervised = false;
+    uint32_t last_feed = 0, last_pass = 0, clean_from = 0;
+    for (uint32_t t = 0; t <= limit_ms; t += 100) {
+        bool sup_running = t >= SIM_SUP_START_MS;
+        if (t == SIM_SUP_START_MS) { supervised = !recovery; last_pass = t; }
+        bool held = !recovery && hold_ms && t >= hold_from && (hold_ms == 0xffffffffu || t < hold_from + hold_ms);
+        if (sup_running && !held && t % 1000 == 0 && t > SIM_SUP_START_MS) {
+            last_pass = t;
+            last_feed = t;   /* the supervisor feeds on a good pass (recovery: as stock) */
+            if (!legacy && count && t - clean_from >= SS_LOOP_CLEAN_MS) {
+                count = ss_loop_after_clean(count);
+                clean_from = t;
+                s->nvs_loop = count; s->nvs_has = true;
+                if (recovery) { recovery = false; supervised = true; }
+            }
+        }
+        if (t % 1000 == 0) {   /* wdgTask */
+            bool gate = sim_feed_rule(t, sup_running && supervised, last_pass, legacy);
+            if (!sup_running || gate) last_feed = t;
+        }
+        if (t - last_feed > SIM_IWDG_MS) return t;
+    }
+    return 0;
+}
+
+/* starts one after another for `wall_ms`, each with the same long mount after the cut */
+static void sim_run(sim_t *s, uint32_t hold_ms, uint32_t wall_ms, bool legacy, int *recovery_starts)
+{
+    memset(s, 0, sizeof(*s));
+    s->min_gap_ms = 0xffffffffu;
+    ss_restart_t why = SS_RESTART_BROWNOUT;   /* the first start after the cut */
+    uint32_t wall = 0;
+    if (recovery_starts) *recovery_starts = 0;
+    while (wall < wall_ms) {
+        bool rec = false;
+        uint32_t up = sim_start(s, why, SIM_HOLD_FROM_MS, hold_ms, wall_ms - wall, legacy, &rec);
+        if (rec && recovery_starts) (*recovery_starts)++;
+        if (!up) break;
+        wall += up + SIM_BOOT_MS;
+        if (s->restarts >= 2 && wall - s->last_restart_wall_ms < s->min_gap_ms) s->min_gap_ms = wall - s->last_restart_wall_ms;
+        s->last_restart_wall_ms = wall;
+        s->restarts++;
+        why = SS_RESTART_WATCHDOG;
+    }
+}
+
+static void test_boot_loop(void)
+{
+#ifdef SUPER_AS_9013
+    const bool legacy = true;
+    printf("== Restart loop (9014): the checks run with 9013's rule (SUPER_AS_9013), they must fail ==\n");
+#else
+    const bool legacy = false;
+    printf("== Restart loop (9014): the 2 Dec loop, the feed rule and recovery ==\n");
+#endif
+    sim_t s;
+    int rec = 0;
+    IT("9013's rule, as built, replayed: the supervisor held 20 s at 8 s by the mount gives the bench's loop");
+    sim_run(&s, 20000u, 3600000u, true, NULL);
+    printf("  9013: %d restarts in an hour, one every %lu s\n", s.restarts, (unsigned long)(s.last_restart_wall_ms / (s.restarts ? s.restarts : 1) / 1000u));
+    EXPECT(s.restarts > 100);   /* the loop is reproduced: never ends, about every 27 s */
+    {
+        sim_t one;
+        memset(&one, 0, sizeof(one));
+        uint32_t up = sim_start(&one, SS_RESTART_WATCHDOG, SIM_HOLD_FROM_MS, 20000u, 600000u, true, NULL);
+        EXPECT(up > 20000u && up < 26000u && up + SIM_BOOT_MS >= 25000u && up + SIM_BOOT_MS <= 29000u);
+    }
+
+    IT("a start that holds the supervisor 20 s (or 100 s) during start-up: no IWDG restart at all");
+    sim_run(&s, 20000u, 3600000u, legacy, NULL);
+    EXPECT(s.restarts == 0);
+    sim_run(&s, 100000u, 3600000u, legacy, NULL);
+    EXPECT(s.restarts == 0);
+
+    IT("held 20 s after start-up: no restart (up to 30 s without a pass is allowed)");
+    {
+        sim_t one;
+        memset(&one, 0, sizeof(one));
+        EXPECT(sim_start(&one, SS_RESTART_NONE, 300000u, 20000u, 600000u, legacy, NULL) == 0);
+    }
+
+    IT("a supervisor that never passes again: at most 2 restarts, then recovery runs, restarts at most every 10 minutes");
+    sim_run(&s, 0xffffffffu, 3600000u, legacy, &rec);
+    printf("  %d restarts in an hour, %d starts in recovery, shortest run after the second %lu s\n", s.restarts, rec,
+           (unsigned long)(s.min_gap_ms == 0xffffffffu ? 0 : s.min_gap_ms / 1000u));
+    EXPECT(s.restarts >= 2 && s.restarts <= 2 + 3600000 / (int)SS_LOOP_CLEAN_MS);
+    EXPECT(rec == s.restarts - 1);   /* every start after the second is in recovery */
+    EXPECT(rec >= 1);
+    EXPECT(s.min_gap_ms >= SS_LOOP_CLEAN_MS);
+
+    IT("the IWDG still fires when the supervisor stops after start-up (30 s, then 16 s)");
+    {
+        sim_t one;
+        memset(&one, 0, sizeof(one));
+        uint32_t up = sim_start(&one, SS_RESTART_NONE, 300000u, 0xffffffffu, 900000u, legacy, NULL);
+        EXPECT(up >= 300000u + SS_WDG_PASS_MAX_MS && up <= 300000u + SS_WDG_PASS_MAX_MS + SIM_IWDG_MS + 1000u);
+    }
+}
+
+static void test_feed_rule(void)
+{
+    printf("== Restart loop (9014): who feeds the IWDG ==\n");
+    IT("before the supervisor, and in recovery: as stock");
+    EXPECT(ss_wdg_feed_ok(5000u, false, 0) && ss_wdg_feed_ok(9000000u, false, 0));
+    IT("the first 2 minutes: always (start-up, the card mount, the network)");
+    EXPECT(ss_wdg_feed_ok(0, true, 0) && ss_wdg_feed_ok(119999u, true, 0));
+    IT("then: while the supervisor passed in the last 30 s");
+    EXPECT(ss_wdg_feed_ok(200000u, true, 170000u) && !ss_wdg_feed_ok(200000u, true, 169999u));
+    IT("a pass stamped after now was read is a pass");
+    EXPECT(ss_wdg_feed_ok(200000u, true, 200500u));
+    IT("the clock wrapping");
+    EXPECT(ss_wdg_feed_ok(5000u, true, 0xfffff000u));
+}
+
+static void test_card_grace(void)
+{
+    printf("== Restart loop (9014): a card mount or recovery is not a hang ==\n");
+    ss_sup_beats_t b;
+    ss_sup_ci_t ci;
+    uint32_t at = 0;
+    IT("the webhook waits 200 s on a card being recovered: no restart (9013: restarted at 181 s)");
+    memset(&b, 0, sizeof(b)); memset(&ci, 0, sizeof(ci));
+    ss_sup_active(&b, SS_SUP_WEBHOOK, true, 0);
+    ss_sup_card(&b, true, 0);
+    ss_sup_result_t r = run(&b, &ci, 0, 200000u, SS_SUP_WEBHOOK, 0, false, true, 0, &at);
+    EXPECT(r.verdict == SS_SUP_OK);
+    ss_sup_card(&b, false, 200000u);
+    ss_sup_active(&b, SS_SUP_WEBHOOK, false, 201000u);
+    r = run(&b, &ci, 201000u, 3600000u, -1, 0, false, true, 0, &at);
+    EXPECT(r.verdict == SS_SUP_OK);
+    IT("still stuck after the card is done: judged from the end of the card's work");
+    memset(&b, 0, sizeof(b)); memset(&ci, 0, sizeof(ci));
+    ss_sup_active(&b, SS_SUP_WEBHOOK, true, 0);
+    ss_sup_card(&b, true, 0);
+    ss_sup_card(&b, false, 200000u);
+    r = run(&b, &ci, 200000u, 3600000u, SS_SUP_WEBHOOK, 0, false, true, 0, &at);
+    EXPECT(r.verdict == SS_SUP_STALLED && at == 200000u + 181000u);
+    IT("a card that takes for ever: the grace ends after 5 minutes");
+    memset(&b, 0, sizeof(b)); memset(&ci, 0, sizeof(ci));
+    ss_sup_active(&b, SS_SUP_WEBHOOK, true, 0);
+    ss_sup_card(&b, true, 0);
+    r = run(&b, &ci, 0, 3600000u, SS_SUP_WEBHOOK, 0, false, true, 0, &at);
+    EXPECT(r.verdict == SS_SUP_STALLED && at == SS_SUP_CARD_MAX_MS + 1000u);
+    IT("a second mount keeps its own start");
+    memset(&b, 0, sizeof(b));
+    ss_sup_card(&b, true, 1000u);
+    ss_sup_card(&b, true, 50000u);
+    EXPECT(b.card_since == 1000u);
+}
+
+static void test_loop_counter(void)
+{
+    printf("== Restart loop (9014): the count kept in NVS and the recovery state ==\n");
+    uint8_t nvs = 0;   /* NVS keeps a byte across every kind of restart */
+    IT("two watchdog restarts in a row: recovery at the second");
+    nvs = ss_loop_count_after_start(nvs, SS_RESTART_WATCHDOG);
+    EXPECT(nvs == 1 && !ss_loop_recovery(nvs));
+    nvs = ss_loop_count_after_start(nvs, SS_RESTART_WATCHDOG);
+    EXPECT(nvs == 2 && ss_loop_recovery(nvs));
+    IT("a brown-out, a power cycle, the reboot command or a firmware update in between change nothing");
+    EXPECT(ss_loop_count_after_start(1, SS_RESTART_BROWNOUT) == 1 && ss_loop_count_after_start(1, SS_RESTART_NONE) == 1);
+    EXPECT(ss_loop_recovery(ss_loop_count_after_start(ss_loop_count_after_start(0, SS_RESTART_WATCHDOG), SS_RESTART_BROWNOUT)) == false);
+    IT("lock-ups and the supervisor's own restarts count too");
+    EXPECT(ss_loop_count_after_start(0, SS_RESTART_LOCKUP) == 1 && ss_loop_count_after_start(0, SS_RESTART_STALLED) == 1 &&
+           ss_loop_count_after_start(0, SS_RESTART_NO_CHECKIN) == 1 && ss_loop_count_after_start(0, SS_RESTART_TEST) == 1);
+    IT("it never wraps back to 0");
+    EXPECT(ss_loop_count_after_start(250, SS_RESTART_WATCHDOG) == 250);
+    IT("sitesentry.recovery while it is on, and the time left");
+    cJSON *j = ss_recovery_json(2, 0);
+    EXPECT(j && cJSON_GetObjectItem(j, "restarts_in_row")->valuedouble == 2 && cJSON_GetObjectItem(j, "clears_in_s")->valuedouble == 600 &&
+           strstr(cJSON_GetObjectItem(j, "detail")->valuestring, "10 minutes") && !strstr(cJSON_GetObjectItem(j, "detail")->valuestring, "\xe2\x80\x94"));
+    cJSON_Delete(j);
+    j = ss_recovery_json(3, 599500u);
+    EXPECT(j && cJSON_GetObjectItem(j, "clears_in_s")->valuedouble == 1);
+    cJSON_Delete(j);
+    EXPECT(ss_recovery_json(1, 0) == NULL && ss_recovery_json(0, 0) == NULL);
+    IT("last_restart says how many in a row and whether it is in recovery");
+    j = ss_last_restart_json(SS_RESTART_WATCHDOG, NULL);
+    ss_last_restart_add_loop(j, 2, true);
+    EXPECT(cJSON_GetObjectItem(j, "restarts_in_row")->valuedouble == 2 && cJSON_IsTrue(cJSON_GetObjectItem(j, "recovery")));
+    cJSON_Delete(j);
+}
+
 int main(void)
 {
     test_stalls();
     test_checkins();
     test_report();
+    test_boot_loop();
+    test_feed_rule();
+    test_card_grace();
+    test_loop_counter();
     if (failures) { printf("%d of %d hang recovery checks FAILED\n", failures, checks); return 1; }
     printf("All %d hang recovery checks passed\n", checks);
     return 0;

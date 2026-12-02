@@ -360,6 +360,37 @@ void set_slot_boot_success(FirmwareType type, bool success)
     save_system_state();
 }
 
+/* SiteSentry fork (us-v4.3.1-14): the App confirms its slot once it has proven healthy (the
+ * SiteSentry supervisor's rule), not a few seconds into every start. Until then FSBL counts each
+ * start of a slot pending verification (check_and_select_boot_slot) and after MAX_BOOT_TRY starts
+ * marks it unbootable and boots the other slot. Returns 1 when the slot was just confirmed. */
+int confirm_active_slot(FirmwareType type)
+{
+    if (type >= FIRMWARE_TYPE_COUNT) return 0;
+    uint8_t active = g_sys_state.active_slot[type];
+    slot_info_t *slot = &g_sys_state.slot[type][active];
+    if (slot->status == ACTIVE) return 0;
+    slot->status = ACTIVE;
+    slot->boot_success = 1;
+    slot->try_count = 0;
+    save_system_state();
+    return 1;
+}
+
+/* SiteSentry fork (us-v4.3.1-14): FSBL went back from the other slot to this one: the other slot is
+ * unbootable after more than MAX_BOOT_TRY starts. Its version and this one's are copied out. */
+int get_rollback_info(FirmwareType type, uint8_t from_ver[16], uint8_t to_ver[16])
+{
+    if (type >= FIRMWARE_TYPE_COUNT) return 0;
+    uint8_t active = g_sys_state.active_slot[type];
+    uint8_t other = (active == SLOT_A) ? SLOT_B : SLOT_A;
+    const slot_info_t *o = &g_sys_state.slot[type][other];
+    if (o->status != UNBOOTABLE || o->try_count <= MAX_BOOT_TRY) return 0;
+    if (from_ver) memcpy(from_ver, o->version, 16);
+    if (to_ver) memcpy(to_ver, g_sys_state.slot[type][active].version, 16);
+    return 1;
+}
+
 int switch_active_slot(FirmwareType type)
 {
     if (type >= FIRMWARE_TYPE_COUNT) return -1;

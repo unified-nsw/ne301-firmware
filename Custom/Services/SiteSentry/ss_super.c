@@ -58,6 +58,22 @@ void ss_sup_beat(ss_sup_beats_t *b, ss_sup_task_t t, uint32_t now_ms)
     if (b && t < SS_SUP_TASKS) b->slot[t].last_ms = now_ms;
 }
 
+void ss_sup_card(ss_sup_beats_t *b, bool busy, uint32_t now_ms)
+{
+    if (!b) return;
+    /* several card users at once (the SD task's mount, the recorder's index): counted */
+    if (busy) {
+        if (__atomic_fetch_add(&b->card_busy, 1, __ATOMIC_ACQ_REL) == 0) b->card_since = now_ms;
+    } else {
+        uint8_t was = __atomic_load_n(&b->card_busy, __ATOMIC_ACQUIRE);
+        while (was && !__atomic_compare_exchange_n(&b->card_busy, &was, (uint8_t)(was - 1), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
+        if (was == 1) {
+            b->card_end = now_ms;
+            b->card_ended = 1;
+        }
+    }
+}
+
 void ss_sup_active(ss_sup_beats_t *b, ss_sup_task_t t, bool on, uint32_t now_ms)
 {
     if (!b || t >= SS_SUP_TASKS) return;
@@ -69,10 +85,15 @@ ss_sup_result_t ss_sup_check(const ss_sup_beats_t *b, ss_sup_ci_t *ci, uint32_t 
                              bool checkins_on, bool link_up, bool contact)
 {
     ss_sup_result_t r = { SS_SUP_OK, SS_SUP_TASKS, 0 };
-    if (b) {
+    /* DECISION (9014): while the card is mounted, recovered or formatted (5 minutes at most) a task
+     * waiting on it is not judged, and its wait counts as progress up to the end */
+    bool card = b && b->card_busy && now - b->card_since <= SS_SUP_CARD_MAX_MS;
+    if (b && !card) {
         for (int t = 0; t < SS_SUP_TASKS; t++) {
             if (!b->slot[t].active) continue;
-            uint32_t idle = now - b->slot[t].last_ms;
+            uint32_t from = b->slot[t].last_ms;
+            if (b->card_ended && (int32_t)(b->card_end - from) > 0) from = b->card_end;
+            uint32_t idle = now - from;
             if ((int32_t)idle < 0) continue;   /* a beat after "now" was read: progress */
             if (idle > ss_sup_limit_ms((ss_sup_task_t)t, k) && idle > r.stalled_ms) {
                 r.verdict = SS_SUP_STALLED;
@@ -98,6 +119,13 @@ ss_sup_result_t ss_sup_check(const ss_sup_beats_t *b, ss_sup_ci_t *ci, uint32_t 
         r.stalled_ms = now - ci->since_ms;
     }
     return r;
+}
+
+bool ss_wdg_feed_ok(uint32_t now, bool supervised, uint32_t last_pass)
+{
+    if (!supervised || now < SS_WDG_BOOT_GRACE_MS) return true;
+    uint32_t ago = now - last_pass;
+    return (int32_t)ago < 0 || ago <= SS_WDG_PASS_MAX_MS;
 }
 
 /* ---------- the report ---------- */
@@ -197,5 +225,93 @@ cJSON *ss_last_restart_json(ss_restart_t reason, const ss_hang_t *h)
                                                         : "the processor locked up";
         cJSON_AddStringToObject(j, "detail", d);
     }
+    return j;
+}
+
+uint8_t ss_loop_count_after_start(uint8_t count, ss_restart_t why)
+{
+    switch (why) {
+    case SS_RESTART_WATCHDOG:
+    case SS_RESTART_LOCKUP:
+    case SS_RESTART_STALLED:
+    case SS_RESTART_NO_CHECKIN:
+    case SS_RESTART_TEST:
+        return count < 250 ? (uint8_t)(count + 1) : count;
+    default:
+        return count;   /* brown-out, power-on, reset pin, reboot, firmware update */
+    }
+}
+
+bool ss_loop_recovery(uint8_t count)
+{
+    return count >= SS_LOOP_LIMIT;
+}
+
+uint8_t ss_loop_after_clean(uint8_t count)
+{
+    return ss_loop_recovery(count) ? (uint8_t)(SS_LOOP_LIMIT - 1) : 0;
+}
+
+void ss_last_restart_add_loop(cJSON *j, uint8_t in_row, bool recovery)
+{
+    if (!j) return;
+    cJSON_AddNumberToObject(j, "restarts_in_row", in_row);
+    cJSON_AddBoolToObject(j, "recovery", recovery);
+}
+
+cJSON *ss_recovery_json(uint8_t count, uint32_t up_ms)
+{
+    if (!ss_loop_recovery(count)) return NULL;
+    cJSON *j = cJSON_CreateObject();
+    if (!j) return NULL;
+    cJSON_AddNumberToObject(j, "restarts_in_row", count);
+    cJSON_AddNumberToObject(j, "clears_in_s", up_ms >= SS_LOOP_CLEAN_MS ? 0 : (SS_LOOP_CLEAN_MS - up_ms + 999u) / 1000u);
+    cJSON_AddStringToObject(j, "detail", "restarted by the watchdog or a fault twice or more in a row: recording, clips and the "
+                                         "SD card are off and the watchdog is fed as before 9013; check-ins and the web page "
+                                         "work; it ends after 10 minutes without a restart");
+    return j;
+}
+
+ss_restart_t ss_restart_from_rsr(uint32_t rsr)
+{
+    bool por = (rsr & SS_RSR_PORRST) != 0;
+    return ss_restart_from_flags((rsr & SS_RSR_IWDGRST) != 0, (rsr & SS_RSR_WWDGRST) != 0,
+                                 (rsr & SS_RSR_BORRST) != 0 && !por, (rsr & SS_RSR_LCKRST) != 0);
+}
+
+const char *ss_reset_cause_name(uint32_t rsr)
+{
+    if (rsr & SS_RSR_PORRST) return "power_on";
+    if (rsr & SS_RSR_BORRST) return "brownout";
+    if (rsr & SS_RSR_LCKRST) return "lockup";
+    if (rsr & (SS_RSR_IWDGRST | SS_RSR_WWDGRST)) return "watchdog";
+    if (rsr & SS_RSR_SFTRST) return "software";
+    if (rsr & SS_RSR_LPWRRST) return "low_power";
+    if (rsr & SS_RSR_PINRST) return "reset_pin";
+    return "unknown";
+}
+
+bool ss_slot_confirm_due(uint32_t up_ms, bool contacted, bool recovery, bool supervisor_ok)
+{
+    if (recovery || !supervisor_ok) return false;
+    if (up_ms >= SS_SLOT_CONFIRM_ALONE_MS) return true;
+    return contacted && up_ms >= SS_SLOT_CONFIRM_MS;
+}
+
+cJSON *ss_rollback_json(const char *from_version, const char *to_version, ss_restart_t cause)
+{
+    cJSON *j = cJSON_CreateObject();
+    if (!j) return NULL;
+    const char *from = from_version && from_version[0] ? from_version : "unknown";
+    const char *to = to_version && to_version[0] ? to_version : "unknown";
+    cJSON_AddStringToObject(j, "reason", "rolled_back");
+    cJSON_AddStringToObject(j, "from_version", from);
+    cJSON_AddStringToObject(j, "to_version", to);
+    cJSON_AddStringToObject(j, "cause", cause == SS_RESTART_NONE ? "none" : ss_restart_name(cause));
+    cJSON_AddNullToObject(j, "at_uptime_s");
+    char d[200];
+    snprintf(d, sizeof(d), "firmware %s did not stay up for three starts in a row, so the camera went back to %s by itself",
+             from, to);
+    cJSON_AddStringToObject(j, "detail", d);
     return j;
 }

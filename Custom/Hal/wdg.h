@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include "cmsis_os2.h"
 #include "dev_manager.h"
 
@@ -16,8 +17,9 @@ typedef struct {
 
 void wdg_register(void);
 void wdg_task_change_priority(osPriority_t priority);
-/* SiteSentry fork (us-v4.3.1-13): the supervisor takes the watchdog over and feeds it itself */
-void wdg_take_over(void);
+/* SiteSentry fork (us-v4.3.1-13, -14): the supervisor feeds it itself on every good pass, and
+ * gives wdgTask the rule it feeds by (NULL: stock, every second) */
+void wdg_set_gate(bool (*gate)(void));
 void wdg_feed(void);
 
 #endif

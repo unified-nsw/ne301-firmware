@@ -111,6 +111,9 @@ uint32_t get_slot_try_count(FirmwareType type);
 uint32_t get_update_partition(FirmwareType type);
 void set_slot_boot_success(FirmwareType type, bool success);
 int switch_active_slot(FirmwareType type);
+/* SiteSentry fork (us-v4.3.1-14): see upgrade_manager.c */
+int confirm_active_slot(FirmwareType type);
+int get_rollback_info(FirmwareType type, uint8_t from_ver[16], uint8_t to_ver[16]);
 int check_and_select_boot_slot(FirmwareType type);
 void clean_system_state(void);
 void verify_fsbl_version(const char* version);

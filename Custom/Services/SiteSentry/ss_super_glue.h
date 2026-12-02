@@ -1,7 +1,7 @@
 /**
  * @file ss_super_glue.h
- * @brief SiteSentry fork (us-v4.3.1-13): hang recovery on the camera: the supervisor task, the
- *        only feeder of the hardware watchdog from the time it starts, the heartbeats, the
+ * @brief SiteSentry fork (us-v4.3.1-13, -14): hang recovery on the camera: the supervisor task,
+ *        which rules the hardware watchdog from the time it starts, the heartbeats, the
  *        network probe, the hang report in NVS and sitesentry.last_restart. The rules are in
  *        ss_super.c (host tested); see docs/SITESENTRY.md "Hang recovery (9013)".
  */
@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-/** Starts the supervisor (from the SiteSentry service): it takes the watchdog over from wdgTask. */
+/** Starts the supervisor (from the SiteSentry service): wdgTask then feeds by its rule. */
 void ss_super_start(void);
 /** A task made progress (no lock, never blocks: callable from any task, the encoder's included). */
 void ss_super_beat(ss_sup_task_t t);
@@ -27,6 +27,17 @@ void ss_super_busy(ss_sup_task_t t, bool busy);
 void ss_super_note_reset_flags(uint32_t rsr);
 /** True while the serial console's "sitesentry_stall sitesentry" test holds the SiteSentry task. */
 bool ss_super_test_hold(void);
+/** 9014: the recovery state (2 or more watchdog or fault restarts in a row, for 10 minutes):
+ *  recording, clips and the SD card off; check-ins and the web page on. */
+bool ss_super_recovery(void);
+/** 9014: this start's RCC reset flags (health.reset_cause). */
+uint32_t ss_super_reset_flags(void);
+/** 9014: main.c, once a second: confirms the firmware slot once the camera has proven healthy. */
+void ss_super_slot_step(void);
+/** 9014: main.c, before a planned sleep: that confirms the slot too. */
+void ss_super_slot_before_sleep(void);
+/** 9014: this start followed a watchdog, lock-up or supervisor restart (for the start-up guard). */
+bool ss_super_start_was_fault(void);
 
 /** Webhook task: adds sitesentry.last_restart once after a start; *sent notes it was added. */
 void ss_super_add_to_status(cJSON *st, bool *sent);
