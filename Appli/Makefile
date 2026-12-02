@@ -240,6 +240,13 @@ C_SOURCES += ../Custom/Services/SiteSentry/ss_recfs.c
 C_SOURCES += ../Custom/Services/SiteSentry/ss_rec_glue.c
 C_SOURCES += ../Custom/Services/SiteSentry/ss_super.c
 C_SOURCES += ../Custom/Services/SiteSentry/ss_super_glue.c
+# SiteSentry fork (us-v4.3.1-18): the App is built without optimisation (-O0) and its slot was
+# nearly full. The pure SiteSentry modules (no RTOS, no hardware), which the build computer tests
+# at -O1 (Custom/Services/SiteSentry/test), are built for size. The glue and stock code stay as
+# they were.
+SS_PURE_OS := ss_proto ss_arming ss_osd ss_power ss_checkin ss_sdfmt ss_mp4 ss_clip ss_live ss_tls_why \
+              ss_wake ss_venc ss_image ss_recmode ss_recmp4 ss_recindex ss_recfs
+$(addprefix build/Custom/Services/SiteSentry/,$(addsuffix .o,$(SS_PURE_OS))): CFLAGS += -Os
 C_SOURCES += ../Custom/Services/Upload/upload_coordinator.c
 C_SOURCES += ../Custom/Services/System/system_service.c
 # video_stream_hub moved to Core/Video
