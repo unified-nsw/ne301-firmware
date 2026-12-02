@@ -20,6 +20,22 @@ const osThreadAttr_t sdTask_attributes = {
     .stack_size = sizeof(sd_tread_stack),
 };
 uint32_t fx_sd_media_memory[FX_STM32_SD_DEFAULT_SECTOR_SIZE / sizeof(uint32_t)] ALIGN_32;
+#ifdef FX_ENABLE_FAULT_TOLERANT
+#include "fx_fault_tolerant.h"
+/* SiteSentry fork (us-v4.3.1-13): FileX's fault tolerance on every card opened. Its log (one
+ * cluster on the card, noted in the boot sector) records each change to the FAT, the exFAT bitmap
+ * and the directories before it is made, and opening the card finishes or undoes one a power cut
+ * interrupted. Without it a cut while recording could leave the day's folder or a file unreadable
+ * (host tests, Custom/Services/SiteSentry/test/recfs_test.c). File data is not logged. */
+static uint32_t fx_sd_ft_memory[FX_FAULT_TOLERANT_MINIMAL_BUFFER_SIZE / sizeof(uint32_t)] ALIGN_32;
+static void sd_fault_tolerant_on(FX_MEDIA *media)
+{
+    UINT s = fx_fault_tolerant_enable(media, fx_sd_ft_memory, sizeof(fx_sd_ft_memory));
+    if (s != FX_SUCCESS) LOG_DRV_ERROR("SD fault tolerance not on: 0x%x\r\n", s);
+}
+#else
+static void sd_fault_tolerant_on(FX_MEDIA *media) { (void)media; }
+#endif
 
 osSemaphoreId_t sd_sem_tx;
 osSemaphoreId_t sd_sem_rx;
@@ -1505,6 +1521,7 @@ static void sdProcess(void *argument)
             sd->mode = SD_MODE_UNKNOWN;
         }else{
             /* USER CODE BEGIN fx_app_thread_entry 1 */
+            sd_fault_tolerant_on(&sd->sdio_disk);
             fx_media_close_notify_set(&sd->sdio_disk, media_close_callback);
             /* Register ops BEFORE publishing MEDIA_OPENED: sd_is_media_open()
              * gates disk_file(FS_SD) callers (upload storage switch, count
@@ -1538,6 +1555,7 @@ static void sdProcess(void *argument)
                     memset(&sd->sdio_disk, 0, sizeof(FX_MEDIA));
                     sd->mode = SD_MODE_UNKNOWN;
                 }else{
+                    sd_fault_tolerant_on(&sd->sdio_disk);
                     fx_media_close_notify_set(&sd->sdio_disk, media_close_callback);
                     /* Same publish-last ordering as the boot open above:
                      * register ops first, MEDIA_OPENED last - readers between
@@ -1646,6 +1664,7 @@ int sd_format(void)
 
     if (status == FX_SUCCESS) {
         LOG_DRV_INFO("SD opened successfully after format.\n");
+        sd_fault_tolerant_on(&g_sd.sdio_disk);
         sd_disk_info_t info;
         fx_media_close_notify_set(&g_sd.sdio_disk, media_close_callback);
         /* Same publish-last ordering: ops registered before MEDIA_OPENED. */

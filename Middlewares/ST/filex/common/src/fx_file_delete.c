@@ -308,8 +308,13 @@ ULONG        clusters_count;
 #ifdef FX_ENABLE_EXFAT
         if (dir_entry.fx_dir_entry_dont_use_fat & 1)
         {
+            /* SiteSentry fork (us-v4.3.1-13): the chain's end is exclusive (as in
+               fx_file_extended_truncate_release.c) and clusters_count is the number of clusters
+               less one, so "cluster + clusters_count" left the file's last cluster marked used:
+               one cluster lost on every delete of a contiguous exFAT file with the fault
+               tolerance on (host test recfs_test.c). */
             status = _fx_fault_tolerant_set_FAT_chain(media_ptr, FX_TRUE, 0,
-                                                      media_ptr -> fx_media_fat_last, cluster, cluster + clusters_count);
+                                                      media_ptr -> fx_media_fat_last, cluster, cluster + clusters_count + 1);
         }
         else
         {
