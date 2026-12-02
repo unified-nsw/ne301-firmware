@@ -16,5 +16,8 @@ typedef struct {
 
 void wdg_register(void);
 void wdg_task_change_priority(osPriority_t priority);
+/* SiteSentry fork (us-v4.3.1-13): the supervisor takes the watchdog over and feeds it itself */
+void wdg_take_over(void);
+void wdg_feed(void);
 
 #endif

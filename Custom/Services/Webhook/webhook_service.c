@@ -5,6 +5,7 @@
  */
 
 #include "webhook_service.h"
+#include "ss_super_glue.h"   /* SiteSentry fork (us-v4.3.1-13): hang recovery */
 #include "json_config_mgr.h"
 #include "json_config_internal.h"
 #include "http_client.h"
@@ -729,6 +730,7 @@ static void webhook_push_task(void *arg)
                      (unsigned long)msg->jpeg_size);
 
         g_webhook.push_in_progress = AICAM_TRUE;
+        ss_super_busy(SS_SUP_WEBHOOK, true);   /* SiteSentry fork (us-v4.3.1-13): watched while busy */
 
         /* Wait for network connectivity before push.
          * After sleep wake-up the interface may not be up yet. */
@@ -760,6 +762,7 @@ static void webhook_push_task(void *arg)
             msg->waiter = NULL;
         }
         g_webhook.push_in_progress = AICAM_FALSE;
+        ss_super_busy(SS_SUP_WEBHOOK, false);
         LOG_SVC_INFO("Webhook: push done (total=%lu, fail=%lu)",
                      (unsigned long)g_webhook.push_count, (unsigned long)g_webhook.fail_count);
 

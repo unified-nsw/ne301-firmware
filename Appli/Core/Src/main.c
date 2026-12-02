@@ -18,6 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "ss_super_glue.h"   /* SiteSentry fork: the reset flags for the hang recovery */
 #include "cmsis_os2.h"
 #include "adc.h"
 #include "csi.h"
@@ -431,7 +432,11 @@ void StartMainTask(void *argument)
         }
     }
 
-    if (__HAL_RCC_GET_FLAG(RCC_FLAG_IWDGRST)) __HAL_RCC_CLEAR_RESET_FLAGS();
+    /* SiteSentry fork (us-v4.3.1-13): the flags go to the hang recovery (sitesentry.last_restart),
+       then are cleared every start, so the next start shows only its own cause (stock cleared them
+       only after a watchdog reset, so a brown-out stayed flagged through later restarts) */
+    ss_super_note_reset_flags(READ_REG(RCC->RSR));
+    __HAL_RCC_CLEAR_RESET_FLAGS();
     
     printf("MAIN: %lu ms\r\n", (unsigned long)rtc_get_uptime_ms());
 

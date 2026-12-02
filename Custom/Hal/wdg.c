@@ -15,6 +15,25 @@ extern WWDG_HandleTypeDef hwwdg;
 static wdg_t g_wdg = {0};
 
 static int wdg_flag = 0;
+/* SiteSentry fork (us-v4.3.1-13): once the SiteSentry supervisor runs it is the only feeder; this
+ * task then only keeps the `wdg start|stop` console switch. Until then (start-up) it feeds as stock. */
+static volatile int wdg_taken_over = 0;
+
+void wdg_take_over(void)
+{
+    wdg_taken_over = 1;
+}
+
+void wdg_feed(void)
+{
+    if (wdg_flag == 1) {
+    #if WDG_IS_USE_IWDG
+        HAL_IWDG_Refresh(&hiwdg);
+    #else
+        HAL_WWDG_Refresh(&hwwdg);
+    #endif
+    }
+}
 const osThreadAttr_t wdgTask_attributes = {
     .name = "wdgTask",
     .priority = (osPriority_t) osPriorityRealtime,
@@ -58,7 +77,7 @@ static void wdgProcess(void *argument)
     MX_WWDG_Init();
 #endif
     while (wdg->is_init) {
-        if (wdg_flag == 1) {
+        if (wdg_flag == 1 && !wdg_taken_over) {
         #if WDG_IS_USE_IWDG
             HAL_IWDG_Refresh(&hiwdg);
         #else
