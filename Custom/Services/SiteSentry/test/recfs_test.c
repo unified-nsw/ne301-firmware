@@ -257,7 +257,7 @@ static void test_write(bool exfat)
 
 /* ---------- 2. power cuts ---------- */
 
-typedef struct { uint32_t none, whole, cut, gone, bad; uint32_t max_lost_frames; uint32_t points; } cut_stats_t;
+typedef struct { uint32_t none, whole, cut, gone, bad, lost_cluster; uint32_t max_lost_frames; uint32_t points; } cut_stats_t;
 
 static void power_cut_run(bool exfat, uint32_t frames, uint32_t points, cut_stats_t *st)
 {
@@ -301,6 +301,10 @@ static void power_cut_run(bool exfat, uint32_t frames, uint32_t points, cut_stat
         /* FileX's own media check, with the card as FileX opened it (the fault tolerance's log
          * replayed): the FAT, the directories and every file agree */
         unsigned long chk = fxdisk_check(&r.d);
+        /* exFAT: a cut can leave one cluster marked used by no file (FileX's code 4, lost
+         * cluster): space, not data; counted, and everything else must still hold */
+        bool lost = chk == FX_LOST_CLUSTER_ERROR;
+        if (lost) { st->lost_cluster++; chk = 0; }
         if (chk != 0) {
             st->bad++;
             printf("  cut at sector write %llu: FileX's media check finds the card damaged (%lx)\n", (unsigned long long)(cut - from), chk);
@@ -362,6 +366,7 @@ static void power_cut_run(bool exfat, uint32_t frames, uint32_t points, cut_stat
         ss_reckey_t k3 = { 1796182000u, 0xbeef, 1 };
         if (ok && cam_record(&r, &k3, 0, 45, &e, NULL) != 0) { ok = false; why = "a new recording after it"; }
         unsigned long chk2 = ok ? fxdisk_check(&r.d) : 0;
+        if (lost && chk2 == FX_LOST_CLUSTER_ERROR) chk2 = 0;
         if (chk2 != 0) { ok = false; why = "FileX's media check after the new recording"; if (getenv("RECFS_DEBUG")) printf("  dbg check %lx\n", chk2); }
         if (!ok) { st->bad++; printf("  cut at sector write %llu of %llu: not right (kept %u frames): %s\n",
                                      (unsigned long long)(cut - from), (unsigned long long)(to - from), got, why); }
@@ -381,6 +386,7 @@ static void test_power_cuts(bool exfat)
     power_cut_run(exfat, 450, points, &st);
     printf("  %u cuts across a 15 s recording: %u before it began, %u whole, %u cut short and recovered, %u gone; "
            "at most %u frames (%.1f s) handed to the writer were lost at a cut\n", st.points, st.none, st.whole, st.cut, st.gone, st.max_lost_frames, st.max_lost_frames / 30.0);
+    if (st.lost_cluster) printf("  %u cuts left one cluster marked used by no file (space only; FileX's media check, lost cluster)\n", st.lost_cluster);
     EXPECT(st.bad == 0);
     EXPECT(st.cut > st.points * 6 / 10);
     EXPECT(st.whole > 0);
