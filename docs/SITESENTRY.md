@@ -49,13 +49,14 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 21. [The service that hung from the start (9015)](#the-service-that-hung-from-the-start-9015)
 22. [Formatting the SD card (9016)](#formatting-the-sd-card-9016)
 23. [The web server fault after 9016 (9017)](#the-web-server-fault-after-9016-9017)
-24. [What the camera stores](#what-the-camera-stores)
-25. [Building](#building)
-26. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-27. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-28. [Bench test plan](#bench-test-plan)
-29. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-30. [Licence](#licence)
+24. [Playing a recording (9018)](#playing-a-recording-9018)
+25. [What the camera stores](#what-the-camera-stores)
+26. [Building](#building)
+27. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+28. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+29. [Bench test plan](#bench-test-plan)
+30. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+31. [Licence](#licence)
 
 ## What the fork does
 
@@ -82,6 +83,7 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 | Bench, 1 Dec | Image colour (corrected in 9013: the analysis below was of the IMX335 table, not the bench camera's OS04C10): the cause of the warm cast found (the IMX335 tuning stops ST's automatic white balance from starting, so no white balance is applied), white balance presets on the tuning's own profiles, anti-flicker 50 Hz by default, Indoor or Outdoor, all through `set_image`; the ISP's numbers and the sensor's frame rate in `sitesentry.image` and the log | Built (9011), compiled, host tested (ST's own white balance and exposure code on the camera's own tuning) |
 | Bench, 1 Dec | (Corrected in 9013: not the bench camera's sensor) Automatic white balance works on the IMX335: the profile without a reference colour (D65) is left out of the list the automatic white balance is given (wb auto, built-in tunings only), so ST's code starts; presets and the custom tuning unchanged; `awb_ok` true, a plain log line if it ever fails | Built (9012), compiled, host tested (ST's own white balance run frame by frame on the camera's tuning) |
 | Lucas, 2 Dec | Recording mode (`set_record_mode`, `upload_recording`): on a detection the camera records to its SD card from 2 s before until 5 s after the last detection, at most 5 minutes a file, kept in a crash-safe index on the card with the oldest overwritten when full; a recording is uploaded (index first, plays on phones) only when someone plays it; `recordings_new`, `recordings_gone`, `sitesentry.sd`; and a check-in at once when mains power goes or comes back (decision 229) | Built (9013), compiled, host tested (FileX itself, FAT32 and exFAT, with power cuts at every sector write; recordings from a real H.264 stream checked with ffprobe and ffmpeg frame by frame and played in Chrome) |
+| Lucas, 2 Dec | Playing a recording quickly (`play_recording`, `stop_playback`): the camera streams a recording from its SD card through the live video push, one frame at a time at its own pace, so it starts about as fast as live view; dragging to another event switches without a reconnect; detect bursts pause it; the 17 pure modules built for size to make room | Built (9018), compiled, host tested (FileX, a recording read while it is written, seek, pacing, the burst rule, the shared push); not yet on the bench |
 | Lucas, 2 Dec | The photo label is drawn on top of everything: the live stream's AI boxes stop at the top of the label's rows on every path (the camera draws no zone or grid); the band's size for the portal | Built (9013), compiled, host tested (the draw order on a synthetic frame) |
 | Bench, 1 Dec | Hang recovery: a supervisor, the only feeder of the hardware watchdog, restarts the camera cleanly when a key task stops making progress or no check-in is answered for 5 minutes with the network up, backing off so it cannot loop; a hang report in NVS sent once as `sitesentry.last_restart`, with unexpected resets (watchdog, brown-out, lock-up) from the reset flags; the ISP hot-swap no longer races the ISP's own algorithms | Built (9013), compiled, host tested (the rules, the back-off, the report) |
 | Lucas, 1 Dec | Instant wake (`set_wake`): a mains or solar camera keeps an MQTT-over-TLS connection to the portal's wake server; a message on its own topic means "check in now" and nothing else (`sitesentry.wake`) | Built (9008), compiled, host tested (the camera's own MQTT client and TLS code against mosquitto over TLS on the build computer) |
@@ -182,6 +184,8 @@ Rules the camera keeps:
 | `set_image` | `wb` (`auto`, `warm`, `office`, `neutral`, `daylight`), `anti_flicker` (`off`, `50`, `60`), `scene` (`indoor`, `outdoor`), each optional, at least one (9011) | Sets the white balance preset, anti-flicker and the stock Indoor or Outdoor ISP mode, kept and applied live, see [below](#image-colour-and-exposure-9011). A field left out keeps the camera's value | a value not in its list; `max_exposure` (not built); `wb` or `anti_flicker` without `scene` while the installer's custom tuning is in use |
 | `set_record_mode` | `mode` (`off`, `clips`, `recording`; required), `pre_s` 0 to 3 (2), `post_s` 2 to 30 (5), `max_s` 30 to 600 (300) (9013) | Sets the mode, see [Recording mode](#recording-mode-9013). Recording turns clips off and back; kept across restarts | a value outside its range; clips or recording on battery; recording in Low power mode; recording with no card ("no SD card") or one that cannot be written ("no SD card: the card in the camera cannot be written") |
 | `upload_recording` | `recording_id` (required), `url` (https, required), `headers`, `expires_at`, `max_bytes` (9013) | Sends that recording from the SD card to the address, index first; the outcome is `recording_done` or `recording_failed` | a field that cannot be read; 4 uploads already waiting |
+| `play_recording` | `recording_id` (required), `offset_ms` (0), `url` and `key` (as `live_stream`), `duration_s` 30 to 600 (300), `speed` 1 (9018) | Streams that recording from the SD card through the live video push, from the key frame at or before `offset_ms`; a new one replaces it (same address: no reconnect). See [Playing a recording](#playing-a-recording-9018) | a field that cannot be read; the same refusals as `live_stream`; recovery or safe mode; no card, card error, recording gone, a format running; `speed` other than 1 |
+| `stop_playback` | none (9018) | Stops playback (live view is not touched) | none |
 | `set_wake` | `enabled` (required); with true: `host`, `port`, `username`, `password`, `topic` (9008) | Keeps the wake server's settings (the key in NVS) and holds an MQTT-over-TLS connection to it while on mains or solar in Full speed; a message on the topic means "check in now", see [below](#instant-wake-9008). `enabled: false` disconnects and forgets them | a field outside its limits; the key could not be saved. Accepted on battery (it then does not connect) |
 
 Examples, as the portal would send them:
@@ -2415,6 +2419,10 @@ mode is left alone: no `/rec` folder is made.
 
 ### Playback (`upload_recording`)
 
+From 9018 the quick way to watch a recording is `play_recording`, which streams it through the live
+video push (see [Playing a recording](#playing-a-recording-9018)); `upload_recording` stays for
+downloads and evidence.
+
 The portal gives a one-time Storage upload address, as for clips. **The recording goes in
 `recording_id`**, not `id` (in the commands list `id` is the command's own id). The command is
 acknowledged when taken, and always ends in one `recording_done` or `recording_failed` for that
@@ -3420,6 +3428,146 @@ pages are unchanged; 1.5.0.9006 is already on the camera). Leaving the SiteSentr
 If the camera restarts by itself, export the log and send it: the `SiteSentry breadcrumb:` lines
 now carry every register, and a line `SiteSentry: N locks refused` names a bad lock that was stopped
 before it could fault.
+
+## Playing a recording (9018)
+
+**Lucas, 2 Dec:** "client drags to event it starts playing, drags to another event it starts
+playing that one ... we need to make this quicker". Until 9018 the only way to watch a recording
+was `upload_recording`: the whole MP4 (up to 50 MB at the portal's limit) went to Storage first.
+
+### What 9018 does
+
+The camera streams the recording from its SD card through the same RTMP push as live view
+(`live_stream`): the video server, then WebRTC to the browser. It reads one frame at a time and
+sends each at its own time, so the viewer sees it about as soon as live view starts. The portal's
+side is `docs/PORTAL-CHANGES.md` section 29 (`play_recording`, `stop_playback`,
+`sitesentry.playback`).
+
+- **The frames.** A recording on the card is ftyp, mdat (the frames as MP4 samples: 4 byte lengths,
+  no SPS or PPS inside), then moov. Its side file (`.idx`) has the recording's own SPS and PPS and
+  8 bytes a frame (size, key frame, time). The camera reads the side file (as the upload does,
+  `ss_recfs_load_track`), finds the frame's place in the file by adding up the sizes before it, reads
+  it, and turns its lengths into Annex B start codes in place (`ss_play_to_annexb`; same size, no
+  copy). The RTMP publisher takes Annex B.
+- **The parameter sets.** Before the first frame of each recording, and after any reconnect, the
+  recording's own SPS and PPS go out as the AVC sequence header, in order with the frames (a
+  "parameters" entry in the RTMP send queue). A recording made at another video quality therefore
+  plays with its own parameters. Whether every browser takes a change mid-stream is a bench
+  question; the portal gets `width`, `height` and `fps` so it can restart the viewer instead.
+- **Seek.** From the last key frame at or before `offset_ms` (`ss_play_seek`). The encoder makes a
+  key frame every second (`enc.c`: `gop_len = fps - 1`), so a start is at most about 1 s early.
+- **Pacing** (`ss_play_cur_tick`). Each frame is due at the start time plus its own time in the
+  recording; it is sent with that time as its stream time. Stream times only grow, also across a
+  switch to another recording. A frame more than 0.5 s late (a slow card or link) moves the clock
+  on instead of sending a run of frames at once. The camera keeps at most 4 frames queued ahead of
+  the video server.
+- **Replace.** A new `play_recording` with the same address keeps the connection: the queue is
+  emptied, the new recording's parameter sets and key frame follow (one side file read and one key
+  frame read: about 0.1 to 0.3 s on the camera). Another address reconnects (1 to 2 s).
+- **Alarm path first.** While a detect burst runs, nothing is sent and the recording's clock
+  stops; it carries on with the very next frame when the burst ends (the rule the recording upload
+  and the clips follow, without their 30 s limit, since nothing times out).
+- **The card.** As the upload: the recording is found in the index under the recorder's index lock
+  (at most 2 s), pinned so making room never removes it (a second pin beside the upload's:
+  `ss_recfs_make_room2`), and read outside the lock. One read is one frame at the recording's own
+  bit rate (0.1 to 0.5 MB/s), at the lowest priority. A recording still being written plays up to
+  what is on the card; at the end the side file is read again (at most once a second) and the new
+  frames follow; it ends 10 s after the last growth. The host test reads a recording while the
+  recorder writes it, on FileX itself, and the recording closes whole afterwards. A format stops
+  playback first and waits at most 3 s for it to let go of the card.
+- **Memory**, only while playing, from the PSRAM pool: the frame table (8 bytes a frame, about
+  72 KB for 5 minutes at 30 fps) and one buffer the size of the largest frame (at least 64 KB, at
+  most 768 KB). The RTMP queue is live view's (6 MB, only while a stream runs). Fixed: an 8 KB task
+  stack and a 4 KB scratch buffer in PSRAM.
+- **One push.** The live video task (`ss_live`) is the only one that starts or stops the RTMP
+  push, for live view and playback alike, so the two can never race. The latest command wins:
+  `play_recording` turns live view off, `live_stream` ends playback (`live view started`). The
+  installer's own RTMP stream still wins over both.
+
+### Every wait is bounded
+
+| Where | Bound |
+|---|---|
+| The reader task's loop | its semaphore, at most 20 ms (200 ms when idle); a pass never sleeps |
+| Playback's own lock (`ss_play_glue.c`) | taken for a few field copies only, always with a 200 ms limit; a check-in's status read gives up after 200 ms rather than wait |
+| The recorder's index lock | `ss_rec_play_pin`, `ss_rec_play_still_open`, `ss_rec_play_unpin`: at most 2 s each, as the upload and the web page |
+| A card read | one frame. FileX and CamThink's SD driver time out every transfer (`sd_io_wait`); a card stuck for 5 minutes is the supervisor's (`SS_SUP_CARD_MAX_MS`) |
+| The RTMP queue | never waited on: the service lock is tried for at most 20 ms (a connect holds it for seconds), a full queue answers busy at once, and the frame stays in the reader's buffer for the next pass. Only the queue's own lock, held by the others for a few instructions, is taken without a limit when a frame is committed |
+| The parameter sets at a start or reconnect | offered for at most 5 s, then `failed`, `the video server did not take the recording` |
+| A recording still being written | read again at most once a second; ends 10 s after it stopped growing |
+| The whole playback | the lease (`duration_s`, 30 to 600 s), checked by the live video task every 250 ms |
+| A format | waits at most 3 s for playback to let go of the card |
+
+**Priorities.** The reader runs at `osPriorityLow`, the recording upload task's: below the
+supervisor and `wdgTask` (the watchdog's feeder), the web server, the SiteSentry task, the webhook
+task, the recorder's writer (`osPriorityLow2`) and the encoder. It can never take the processor from
+them. The RTMP send task is stock (`osPriorityNormal`, as for live view). Connecting runs on the
+live video task (`osPriorityBelowNormal`), as for live view. `test/play_sites.sh` checks these
+points in the sources.
+
+### App space (decision with the coordinator)
+
+9017 left 5,980 bytes in the App's slot; playback needs about 17 KB. The App is built at `-O0`. The
+17 pure SiteSentry modules (no RTOS, no hardware, no locks, no tasks, no interrupt paths, all
+host tested) are now built with `-Os`: `ss_proto ss_arming ss_osd ss_power ss_checkin ss_sdfmt
+ss_mp4 ss_clip ss_live ss_tls_why ss_wake ss_venc ss_image ss_recmode ss_recmp4 ss_recindex
+ss_recfs`. The supervisor's rules (`ss_super`), the glue, `ss_play` and all stock code are built as
+before. This frees 43,312 bytes and is its own commit (`e790a1f`), so a build with it and without
+playback, or the reverse, can be made. The host suite passes with those modules at `-O1` and at
+`-Os`. The unused IMX335 table (660 bytes) and the HaLow WiFi firmware are left alone.
+
+### Tests
+
+- `play` (new, 787 checks): the command (every field and refusal; a refused one keeps its
+  recording id), the state machine (start, connect, replace with and without a reconnect, seek,
+  stop, end, lease, the power gate, a lost link, a failed connect, a damaged recording, every
+  refusal shown as `failed` with its reason), the reply as the camera parses it, the shared push
+  (live view and playback taking it from each other through the live video task's pass, and
+  neither's stop touching the other's stream), the two pins, the seek, the frame rate, Annex B in
+  place (and damaged frames), the pacing (each frame at its time, stream times across a switch,
+  no catching up after a stall), **the burst rule** (a burst from 2 s to 9 s: no frame sent during
+  it, the clock held 7 s, the next frame the one due when it began), and on FileX itself (FAT32
+  and exFAT): whole recordings frame for frame from the start and after a seek, a recording cut
+  short and recovered, **a recording read while the recorder writes it** (the recording then
+  closes whole and the disk checks clean), a recording whose files are gone.
+- `playsites` (new): the sources (no wait without a limit, the reader's priority, the burst check,
+  the lock in SRAM, the push started and stopped only by the live video task, the RTMP queue never
+  written where a frame is being sent).
+- Every other suite, all passing, at `-O1` and again with every pure module at `-Os`.
+- Not checked without a camera and the video server: MediaMTX and the browsers with a new sequence
+  header mid-stream, the time to first picture, the card's real read times while recording.
+
+### Bench test (for Lucas, once the portal sends `play_recording`)
+
+Only after 9017 has passed its own bench test (9018 is built on it).
+
+Load only `ne301_App_signed_v4.3.1.9018_pkg.bin` (the web pages are unchanged). The camera on mains,
+Power mode Full speed, Recording mode on, a card in, instant wake on. Make three recordings by
+walking in front of the camera (one at video quality `standard`, one at `hd` if you can), each at
+least 30 s long.
+
+1. **Play.** In the portal, play the first recording. Expect a picture within about 2 s, the
+   timeline moving, and on the camera's log `SiteSentry playback <id> from 0 ms asked for`,
+   `connected in ... ms`, `playing from 0 ms (1280x720, 30 fps)`.
+2. **Drag within it.** Drag to about 20 s. Expect the picture to jump within about a second, no
+   reconnect line in the log, `playing from 19xxx ms`.
+3. **Drag to another event.** Expect the other recording within about a second (no reconnect).
+   With the `standard` and `hd` pair: does the picture carry on, freeze, or go black? Say which
+   browser (phone and computer).
+4. **Live view, then play.** Open live view, then play a recording: live view stops, the
+   recording plays. Then open live view again: the recording stops (`live view started`).
+5. **Walk past during playback** (armed, detect mode on). Expect the photos as usual; the
+   recording pauses for a few seconds and then carries on from where it was.
+6. **The recording being made.** Play the newest event while you are still walking in front of
+   the camera. It plays up to now, keeps going while you walk, and ends about 10 s after you stop.
+7. **Leave it.** Close the player. Expect `stop_playback` and the stream to stop within a few
+   seconds. Leave one open: it stops by itself after 5 minutes (`the playback time ran out`).
+8. **Refusals.** Take the card out and play: `there is no SD card in the camera` in the player.
+   Switch Power source to battery and play: the battery reason.
+9. **Health.** All the way through: check-ins every 10 s, no restart, `web_stack_free` as before.
+
+Send the camera's log and say how long each start took, what each drag looked like, and anything
+odd.
 
 ## What the camera stores
 

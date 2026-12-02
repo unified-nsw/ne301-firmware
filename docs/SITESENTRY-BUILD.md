@@ -719,3 +719,41 @@ Host-side tests: every suite of 9016 again, all passing. New:
 
 The web tests were not run again: no web file changed. Commits are made inside the image, with
 CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-18 (2026-12-02)
+
+Branch `sitesentry`, built the same way with `make pkg VERSION_BUILD=9018`, behind the build
+sandbox's proxy. No warnings (the App is built with `-Werror`). New in 9018, in two commits that
+can be told apart:
+- `e790a1f`: the 17 pure SiteSentry modules built with `-Os` (`ss_proto ss_arming ss_osd ss_power
+  ss_checkin ss_sdfmt ss_mp4 ss_clip ss_live ss_tls_why ss_wake ss_venc ss_image ss_recmode
+  ss_recmp4 ss_recindex ss_recfs`); nothing with a lock, a task, the supervisor or an interrupt
+  path. On its own: App.bin 4,143,988 bytes (43,312 freed from 9017).
+- `095be98`: playing a recording over the live video push (`play_recording`, `stop_playback`,
+  `sitesentry.playback`; `docs/SITESENTRY.md` "Playing a recording (9018)"). It adds 17,128 bytes,
+  so it does not fit without the first commit.
+
+**The web pages did not change**: the web package is still 1.5.0.9006 and need not be loaded again.
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9018_pkg.bin` (load this) | 4163168 | `d5b58eecd390ec6bca84f7452f5e196501d9727868ec1b94521c73484243da44` |
+| `ne301_Web_v1.5.0.9006_pkg.bin` (unchanged pages, rebuilt) | 330833 | `75e98234c3b06bb5a073d33cff1dbd80c473599b1f27884fc5ade79c3b32bda2` |
+| `ne301_App.bin` | 4161116 | `2a46baa0b5ceea2ddbb3853baca23c82b8a7d06a3c606fb7a3c57d4e5b37e455` |
+| `ne301_Web.bin` | 329809 | `a56ef12485e53e91ecb31ace4df76d87263e4de73cec8a507e8339c6b43057fc` |
+
+The App shrank by 26,184 bytes from 9017 and may use 4,193,280 bytes, so **32,164 bytes (about
+31 KB) are left**. `Script/verify_ota_package.py` passes on both packages. The ELF is kept with the
+packages (`ne301_App_9018.elf`).
+
+Host-side tests: every suite of 9017 again, all passing, at `-O1` (as always) and again with every
+pure module at `-Os` (as the App now builds 17 of them). New:
+- `play`: 787 checks (the command, the state, the reply, the shared push, the pins, seek, pacing,
+  the detect burst rule, and recordings read off FileX FAT32 and exFAT, one while it is written);
+- `playsites`: source checks (bounded waits, the reader's priority, the burst check, one owner of
+  the push, the RTMP slot being sent never written).
+
+`chains` (9007's certificate chain test) failed once in each of the two full runs, a different
+handshake each time, while a firmware build ran beside it, and passed in seven runs on its own: it
+gives `openssl s_server` 0.3 s to start, which is short on a loaded machine. Not changed by 9018.
+Commits are made inside the image, with CamThink's commit hooks on.

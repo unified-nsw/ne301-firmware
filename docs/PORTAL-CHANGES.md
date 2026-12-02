@@ -83,6 +83,7 @@ evidence regardless); the event's outcome must keep "events only move up", as it
 - New in us-v4.3.1-3: `sitesentry.osd_size` (`small`, `medium` or `large`) and
   `sitesentry.osd_live_view` (true when the label is also on the camera's live video stream).
 - New in us-v4.3.1-6: `sitesentry.live_stream` and `sitesentry.live_stream_reason` (section 13).
+- New in us-v4.3.1-18: `sitesentry.playback` (section 29).
 - `failed_command_ids` entries are always `{ "id", "reason" }` objects.
 - New optional top-level `sitesentry` object: `armed` (true, false or null), `schedule`
   (`none`, `ok`, `expired`, `clock_not_set`), `detect`, `record_while_disarmed`, `power_mode`
@@ -111,6 +112,8 @@ the same limits (safety rule 6). Defaults in brackets apply when a field is left
 | `set_osd` | `enabled` (true), `site_name` (""), `camera_name` (""), `show_logo` (true), `show_time` (true); from us-v4.3.1-3 `size` and `live_view` (left out: the camera keeps its own) | names: text, at most 200 bytes (the camera keeps 40 characters); the switches: true or false; `size`: `small`, `medium` or `large` | Queued by the server (section 9) |
 | `set_power` | `power` (required) | `auto`, `mains` or `battery`; `solar` from us-v4.3.1-5 only (section 12) | Staff (sections 10 and 12) |
 | `live_stream` | `url`, `key`, `duration_s` (120); or `stop: true` | section 13 (us-v4.3.1-6 only) | Staff and client admins, from a "Live video" button |
+| `play_recording` | `recording_id` (required), `offset_ms` (0), `url`, `key`, `duration_s` (300), `speed` (1) | section 29 (us-v4.3.1-18 only) | Staff and client admins, from the recordings timeline |
+| `stop_playback` | none | section 29 (us-v4.3.1-18 only) | The portal, when the viewer leaves |
 
 Existing commands are unchanged (`capture` 1 to 3, `set_check_time` HH:MM, `set_confidence`
 0.30 to 0.90, `reboot`). `upload_original` is answered failed, "not supported yet", until
@@ -1755,3 +1758,151 @@ What the portal should do:
 
 Tests (`parse.ts`): `fault` with and without `web_closed`; a breadcrumb with every register; an
 upload with `web_stack_free`; one with `bad_lock`; an older upload without any of them.
+
+## 29. Playing a recording over the live video path (`play_recording`, us-v4.3.1-18)
+
+Lucas, 2 Dec: "client drags to event it starts playing, drags to another event it starts playing
+that one ... we need to make this quicker". `upload_recording` (section 24) sends the whole MP4
+before anything can play. From us-v4.3.1-18 the camera can instead stream a recording from its SD
+card through the same RTMP push as live video (section 13): the video server, then WebRTC to the
+browser, exactly as live view. The camera reads one frame at a time and sends it at its own time,
+so the viewer sees the recording about as soon as live view starts (expect 1 to 2 s, as live view).
+`upload_recording` is unchanged and stays the way to download a recording or keep it as evidence.
+
+### 1. Command `play_recording` (portal to camera)
+
+```json
+{ "id": "<new uuid>", "type": "play_recording",
+  "recording_id": "20261202T031522Z_a3f10007", "offset_ms": 12500,
+  "url": "rtmps://video.unifiedsec.com.au:1936/live",
+  "key": "<camera_id>?user=cam&pass=<one-time token>",
+  "duration_s": 300, "speed": 1 }
+```
+
+- `recording_id` (required): an id from `recordings_new`.
+- `offset_ms` (0): where to start, ms from the recording's start, 0 to 86,400,000. The camera
+  starts at the **key frame at or before** it. The camera makes one key frame a second, so a start
+  is at most about 1 s early. `sitesentry.playback.position_ms` says where it really started.
+- `url`, `key`: exactly as `live_stream` (section 13): `rtmp://` or `rtmps://`, host, optional
+  port and one app name; key 1 to 255 printable characters, no space and no `/`. Kept in memory
+  only and never logged in full. The same address as live view is fine: the stream key is the
+  stream's name on the video server.
+- `duration_s` (300): a lease, 30 to 600. Playback stops by itself when it runs out, whatever is
+  playing. A new `play_recording` starts a new lease. DECISION: a lease rather than `expires_at`,
+  because the camera's clock may not be set, and live view already works this way.
+- `speed` (1): only 1 in this version. Any other value is refused: `only normal speed (1) is supported`.
+- Acknowledged in `ack_command_ids` as soon as it is taken; what happens next is in
+  `sitesentry.playback`.
+
+**Replace, seek, and "drag to another event".** A new `play_recording` replaces the one playing
+(another recording, or the same one at another offset):
+- **same `url` and `key`** as the one playing: the connection to the video server is kept. The
+  camera drops the frames it had queued, sends the new recording's parameter sets (SPS and PPS)
+  and its key frame. The camera's part is one read of the recording's side file and one key frame
+  read from the card: about 0.1 to 0.3 s. The viewer's picture changes without a reconnect.
+- **another address**: the camera reconnects (about 1 to 2 s, as live view).
+
+So for seeking and dragging, keep the same stream key for the whole viewing session and send a new
+`play_recording` each time.
+
+### 2. Command `stop_playback` (portal to camera)
+
+```json
+{ "id": "<new uuid>", "type": "stop_playback" }
+```
+
+No fields. Stops playback and the stream (`sitesentry.playback.state` `off`). Acknowledged at once.
+Send it when the viewer closes the player or leaves the page. **The camera cannot tell whether
+anyone is watching** (an RTMP publisher gets no viewer count), so this command and the lease are
+what end an abandoned playback.
+
+### 3. `sitesentry.playback` (camera to portal, every upload that carries `sitesentry`)
+
+```json
+"playback": { "state": "playing", "recording_id": "20261202T031522Z_a3f10007",
+  "position_ms": 12000, "duration_ms": 58466, "width": 1280, "height": 720, "fps": 30 }
+```
+
+- `state`: `off` (nothing asked for, or stopped), `starting` (connecting, or reading the
+  recording), `playing` (frames are going out), `ended` (finished by itself), `failed` (refused or
+  gave up). `ended` and `failed` stay until the next `play_recording` or `stop_playback`.
+- `recording_id`: the recording asked for (also when refused). `null` before any.
+- `position_ms`: where the camera is in the recording, ms from its start, updated about 4 times a
+  second and sent with each check-in. Good for the timeline's cursor, not frame exact.
+- `duration_ms`, `width`, `height`, `fps`: the recording being played, once it is read
+  (`duration_ms` is `null` before). **New for the portal's player:** when two recordings differ in
+  `width`, `height` or `fps` (for example one recorded at video quality `standard` and one at
+  `hd`), the stream's parameter sets change mid-stream. The video server accepts this. If the
+  browser's decoder does not, the portal can restart the viewer's WebRTC session when it sees a
+  change, rather than relying on the browser.
+- `still_recording: true` (only when so): the recording was still being written when it was
+  opened. It plays up to what is on the card, then waits for more while the camera keeps recording
+  it. It ends with reason `the recording was still being made` once nothing new has arrived for
+  10 s.
+- `reason` (only with `ended` or `failed`), one of these, exactly:
+  - ended: `the end of the recording`, `the recording was still being made`,
+    `the playback time ran out` (the lease), `live view started` (a `live_stream` took the push);
+  - refused (the command is also in `failed_command_ids` with the same reason):
+    `the camera is on battery power, live video needs mains power`,
+    `the camera is in low power mode, set Power mode to Full speed`,
+    `the camera is in recovery, recordings are off for now`, `the camera is in safe mode`,
+    `the installer's RTMP stream is on, switch it off on the camera`,
+    `there is no SD card in the camera`, `the SD card cannot be read`,
+    `the camera no longer has this recording`, `the SD card is being formatted`,
+    `recordings are not running on this camera`, `only normal speed (1) is supported`, or a field
+    error (`recording_id must be a recording id`, `offset_ms must be a whole number of ms, 0 or more`,
+    the `url`, `key` and `duration_s` errors of `live_stream`);
+  - failed after it was taken: `the recording is damaged on the SD card`,
+    `the recording could not be read from the SD card`, `not enough memory on the camera to play it`,
+    `the video server did not take the recording`, `the stream was stopped on the camera`, and
+    the connection reasons of `live_stream` (`could not reach the video server`, the certificate
+    reason, `the video server refused the stream, check the stream key`,
+    `the connection to the video server was lost`).
+- **A refused `play_recording` is always shown here as `failed` with its reason** (contract
+  point 6), as well as in `failed_command_ids`, so the player can show it without matching command
+  ids. Whatever was playing stops.
+- A check-in is sent at once when playback starts playing, ends or fails, and when a command is
+  taken or refused.
+
+### 4. One RTMP push: live view and playback
+
+The camera has one RTMP push. **The latest command wins:**
+- `play_recording` while live view runs: live view stops (`sitesentry.live_stream` `off`) and
+  playback takes the push. With the same url and key the viewer stays on the same stream name.
+- `live_stream` during playback: playback ends (`ended`, `live view started`) and live view takes
+  the push.
+- `stop_playback` never stops live view, and a `live_stream` stop never stops playback.
+- The installer's own RTMP stream (the camera's web page) still wins over both: both are refused.
+
+### 5. What keeps running
+
+- **Detection, recording of new events, alarm photos and check-ins carry on throughout.** Playback
+  reads the card at the recording's own bit rate (0.1 to 0.5 MB/s) at the lowest priority, below
+  the recorder's writer, detection, check-ins, uploads and the camera's web page.
+- **Alarm photos go first:** while a detect burst runs (photos being taken and uploaded), playback
+  sends nothing and its clock stops; it carries on with the very next frame when the burst ends.
+  The viewer sees the picture pause for the burst (a few seconds).
+- The recording being played is never overwritten to make room on the card. A `format_sd` stops
+  playback first (`failed`, `the SD card is being formatted`).
+
+### 6. What the portal should do
+
+1. **Player**: on "play" or a drag to an event, queue `play_recording` with the event's
+   `recording_id` and `offset_ms` (the event's time minus the recording's start), and open the
+   WebRTC viewer for the stream key, as for live view. Keep the same stream key while the viewer
+   is open, so every further drag or seek is a new `play_recording` with no reconnect.
+2. **Send `play_recording` through instant wake** like `live_stream`: the camera checks in at once
+   on a wake and takes the command from the reply.
+3. **Show** `sitesentry.playback.state` and `reason` in the player (`starting` as a spinner; a
+   `failed` reason in plain words). Move the timeline's cursor from `position_ms`.
+4. **On a change of `width`, `height` or `fps`** between two recordings, the portal may restart the
+   WebRTC session (a cheap fallback if a browser stalls on the new parameter sets).
+5. **Send `stop_playback`** when the viewer closes the player or the page (best effort; the lease
+   is the backstop). Keep `duration_s` short (the default 300 s) and renew it with the next
+   `play_recording`.
+6. Do not offer playback when `sitesentry.live_stream` cannot work (battery, low power, recovery):
+   the same rules refuse both.
+7. Keep `upload_recording` for "Download" and evidence.
+
+Tests (`parse.ts`): each `playback.state`; a `playing` block with every field; `still_recording`;
+each `reason`; a refusal with `recording_id`; an upload with no `playback` (older firmware).
