@@ -1580,3 +1580,130 @@ What the portal should do:
 
 Tests (`parse.ts`): the new reason; a `last_restart` with and without `breadcrumb`; an upload with
 `sitesentry_busy` and no `sitesentry` block; a recording block with `recording_busy`.
+
+## 27. Formatting the SD card from the portal, and the card's state on every upload (us-v4.3.1-16)
+
+Bench, 2 Dec: the bench camera on 9015 reports `health.sd_status` `"error"` for the 128 GB card that
+was in it during the 9013 loop, and sends no `sitesentry.sd`, so nobody can see why. Lucas has no
+card reader and no serial cable. From us-v4.3.1-16:
+
+### 1. `sitesentry.sd` on every upload and check-in
+
+Sent always (every upload and check-in, card or not), so the portal can show why a card is not used:
+
+```json
+"sitesentry": { "...": "...",
+  "record_mode": "off",
+  "sd": { "status": "error",
+          "reason": "the SD card could not be opened (damaged, or not FAT32 or exFAT); format it on the camera or on a computer (exFAT)",
+          "oldest": null, "newest": null, "count": 0 } }
+```
+
+```json
+"sd": { "status": "ok", "size_mb": 121600, "free_mb": 121597, "fs": "exFAT",
+        "oldest": null, "newest": null, "count": 0 }
+```
+
+```json
+"sd": { "status": "formatting", "reason": "the SD card is being formatted",
+        "oldest": null, "newest": null, "count": 0,
+        "format": { "state": "running", "by": "portal", "since_s": 4 } }
+```
+
+```json
+"sd": { "status": "ok", "size_mb": 121600, "free_mb": 121597, "fs": "exFAT",
+        "oldest": null, "newest": null, "count": 0,
+        "format": { "state": "done", "by": "web" } }
+```
+
+```json
+"sd": { "status": "error", "reason": "the SD card could not be formatted; replace it",
+        "oldest": null, "newest": null, "count": 0,
+        "format": { "state": "failed", "by": "portal", "reason": "format failed 0x90" } }
+```
+
+- `status`: as section 4 of the recording contract (`ok`, `missing`, `error`, `read_only`,
+  `full_cycling`) plus two new values:
+  - `formatting`: a format is queued or running (a few seconds to a minute).
+  - `busy`: the card opened, but another task has held it for more than 2 s just now (the camera's
+    own `health.sd_status` says `error` then). Show it as "busy"; it is not a fault unless it stays.
+- `reason`: plain words for staff, present whenever `status` is not `ok` (do not parse it). The ones
+  a card in error can carry now:
+  - "the SD card stopped answering (read or write errors); ..." (8 failed reads or writes in a row)
+  - "the camera restarted while opening the SD card, so it is left alone; ..." (the NVS mark)
+  - "an SD card operation took too long and the camera restarted, so the card is left alone; ..."
+  - "the SD card could not be opened (damaged, or not FAT32 or exFAT); ..." (the mount failed)
+  - "not used while the camera is in recovery after restarting in a loop; ..."
+  - "the camera restarted while formatting the SD card, so it is left alone; format it again" (new)
+  - "the SD card could not be formatted; replace it" (new)
+  - "the SD card opened, but its free space could not be read; format it" (new)
+  - "the SD card is in the slot but could not be read; format it" (new: no other reason known)
+  - and, for `busy`, "another task has held the SD card for N s".
+- `size_mb`, `free_mb`, `fs` (`exFAT` or `FAT32`): whenever the card is open and readable, also
+  with Recording mode off. `oldest`, `newest`, `count`: as before (null, null, 0 without recordings).
+- `format`: present after a format since the camera started (and while one runs). `state`
+  `running`, `done` or `failed`; `by` `portal` (the command) or `web` (the camera's own page);
+  `since_s` while running; `reason` when failed (the same text as the command's failure, below).
+- `record_mode` is now always sent too (`"off"` when off).
+
+### 2. Command `format_sd` (portal to camera)
+
+```json
+{ "id": "<command id>", "type": "format_sd" }
+```
+
+- No other fields (any are ignored). Formats the card exFAT on the camera, gives it a fresh start in
+  the camera's card guard (clears the "left alone" mark and the failure count), opens it again and
+  starts the recorder's index afresh. **Everything on the card is deleted**: photos kept there and
+  all recordings. Ask staff to confirm ("Format the SD card in <camera>? Everything on it is
+  deleted.").
+- The format runs on the recorder's own task, never while the reply is handled. **The command is
+  not acknowledged when taken**: its id is reported once the format has ended, in `ack_command_ids`
+  (formatted and opened) or in `failed_command_ids` with one of these reasons, exactly:
+  - `no card: there is no SD card in the camera`
+  - `busy: a format is already running`
+  - `busy: a recording upload is running`
+  - `busy: the camera is in recovery, try in 10 minutes`
+  - `busy: the card is in use, try again`
+  - `the card does not answer`
+  - `format failed 0xNN` (FileX's status, two hex digits)
+  - `formatted, but it could not be opened 0xNN`
+  - `the camera restarted during the format; card left alone`
+  - `the camera restarted; the format's result is not known`
+  - `unknown command` (a camera older than us-v4.3.1-16)
+- While it runs, uploads and check-ins carry `sd.status` `formatting`; a check-in is sent when it
+  starts and when it ends. The same id sent again while it runs is ignored (it is not formatted
+  twice); sent again after it ended, the result is reported again, as for any command.
+- **If the camera restarts during the format** the card is left alone at the next start (`sd.status`
+  `error`, the "restarted while formatting" reason) and the command fails with `the camera
+  restarted during the format; card left alone`. Sending `format_sd` again (a new id) tries again.
+- The supervisor treats a format running for more than 10 minutes as stalled and restarts the
+  camera (then as above).
+- **Recordings:** the camera does not list each recording as gone. The first upload after a format
+  starts carries, at the top level, `"recordings_reset": true`, sent again until an upload carrying
+  it is answered 2xx (kept on the camera's flash across a restart). On it, mark **every** recording
+  the portal holds for that camera as gone (reason "card formatted"). Recordings listed in
+  `recordings_new` after it are on the new card. (Listing every id would need the old card's
+  index, which a damaged card often cannot give.)
+
+### 3. The camera's own page (for an installer on site)
+
+`POST /api/v1/sitesentry/sd/format` (signed in, as the other routes; no body) starts the same format
+and answers at once: `200` with `{ "started": true }`, or `409` with the refusal reason above.
+`GET /api/v1/sitesentry/settings` now carries the same `sd` object. The SiteSentry tab of Capture
+settings shows the card's state and a "Format SD card" button with a confirmation.
+
+### 4. What the portal should do
+
+1. **Parse** `sd` on every upload (all fields optional; older firmware sends it only in Recording
+   mode or with a card problem) and `recordings_reset`.
+2. **Staff camera page**: the card's state from `sd.status` and `sd.reason` (not from
+   `health.sd_status`, which cannot say why), size and free space, and a "Format SD card" button
+   (staff only, with the confirmation above) that queues `format_sd`. Show "Formatting..." while
+   `sd.status` is `formatting`, then the command's result.
+3. **On `recordings_reset: true`**: mark every recording of that camera gone, then answer 2xx.
+4. **Do not queue a second `format_sd`** while one is queued or the camera reports `formatting`.
+5. **Alert staff** when a camera reports `sd.status` `error` for an hour, or a `format_sd` fails.
+
+Tests (`parse.ts`): each `sd.status` including `formatting` and `busy`; an `sd` with and without
+`size_mb`; each `format.state`; `recordings_reset` true; a `format_sd` ack and each failure reason.
