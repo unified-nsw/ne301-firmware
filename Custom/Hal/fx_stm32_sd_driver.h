@@ -131,7 +131,9 @@ extern osSemaphoreId_t sd_sem_rx;
 /* USER CODE BEGIN FX_STM32_SD_READ_CPLT_NOTIFY */
 
 #define FX_STM32_SD_READ_CPLT_NOTIFY()                 do { \
-                                                          if(osSemaphoreAcquire(sd_sem_rx, FX_STM32_SD_DEFAULT_TIMEOUT) != osOK) \
+                                                          /* SiteSentry fork (us-v4.3.1-14): a DMA error ends the wait at once, \
+                                                             and every result feeds the card's guard (sd_file.c) */ \
+                                                          if(!sd_io_wait(sd_sem_rx, FX_STM32_SD_DEFAULT_TIMEOUT)) \
                                                             { \
                                                               return FX_IO_ERROR; \
                                                             } \
@@ -143,7 +145,9 @@ extern osSemaphoreId_t sd_sem_rx;
 /* USER CODE BEGIN FX_STM32_SD_WRITE_CPLT_NOTIFY */
 
 #define FX_STM32_SD_WRITE_CPLT_NOTIFY()                do { \
-                                                          if(osSemaphoreAcquire(sd_sem_tx, FX_STM32_SD_DEFAULT_TIMEOUT) != osOK) \
+                                                          /* SiteSentry fork (us-v4.3.1-14): a DMA error ends the wait at once, \
+                                                             and every result feeds the card's guard (sd_file.c) */ \
+                                                          if(!sd_io_wait(sd_sem_tx, FX_STM32_SD_DEFAULT_TIMEOUT)) \
                                                             { \
                                                               return FX_IO_ERROR; \
                                                             } \
@@ -171,6 +175,11 @@ extern osSemaphoreId_t sd_sem_rx;
 #define FX_STM32_SD_WRITE_TRANSFER_ERROR(_status_)
 
 /* USER CODE END FX_STM32_SD_WRITE_TRANSFER_ERROR */
+
+/* SiteSentry fork (us-v4.3.1-14): the card's guard, in sd_file.c */
+int sd_io_wait(osSemaphoreId_t sem, uint32_t timeout);
+int sd_io_dead(void);
+void sd_io_result(int ok);
 
 /* Exported functions prototypes ---------------------------------------------*/
 

@@ -37,14 +37,23 @@ static INT check_sd_status(uint32_t instance)
 {
   uint32_t start = FX_STM32_SD_CURRENT_TIME();
 
+  /* SiteSentry fork (us-v4.3.1-14): a dead card fails at once; the wait yields (it spun for up to
+     a second per request at the caller's priority, starving every task below it while a card cut
+     by a brown-out stayed busy), and a time-out counts against the card */
+  if (sd_io_dead())
+  {
+    return 1;
+  }
   while (FX_STM32_SD_CURRENT_TIME() - start < FX_STM32_SD_DEFAULT_TIMEOUT)
   {
     if (fx_stm32_sd_get_status(instance) == 0)
     {
       return 0;
     }
+    osDelay(1);
   }
 
+  sd_io_result(0);
   return 1;
 }
 

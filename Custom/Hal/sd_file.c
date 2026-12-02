@@ -5,6 +5,8 @@
 #include "common_utils.h"
 #include "drtc.h"
 #include "mem_map.h"
+#include "storage.h"
+#include "sd_guard.h"   /* SiteSentry fork (us-v4.3.1-14) */
 
 #define SD_CHUNK_SIZE           (32 * 1024)
 #define SD_CHUNK_ALIGN          32
@@ -36,6 +38,85 @@ static void sd_fault_tolerant_on(FX_MEDIA *media)
 #else
 static void sd_fault_tolerant_on(FX_MEDIA *media) { (void)media; }
 #endif
+
+/* SiteSentry fork (us-v4.3.1-14): the SiteSentry supervisor (ss_super_glue.c) overrides these. A
+ * card mount (with the fault tolerant log replayed after a cut) or a format tells it the card is
+ * busy, so tasks waiting on the card get a bounded grace; in its recovery state (restarted in a
+ * loop) the card is not mounted until it has run 10 minutes cleanly (sd_mount_release). */
+__attribute__((weak)) bool sd_mount_held(void) { return false; }
+__attribute__((weak)) void sd_card_busy(bool busy) { (void)busy; }
+
+/* SiteSentry fork (us-v4.3.1-14): the card's guard (sd_guard.h). Every block request is bounded
+ * (1 s, and none at all once the card is dead), a DMA error ends the wait at once, the open is
+ * marked in NVS so a start cut during it leaves the card alone next time, and an operation that
+ * holds the card too long is noted for the supervisor. */
+#define SD_NVS_STATE "sd_state"
+extern osSemaphoreId_t sd_sem_rx, sd_sem_tx;
+static sd_guard_io_t g_sd_io;
+static volatile uint32_t g_sd_dma_err;
+static volatile uint32_t g_sd_hold_since;       /* uptime ms the card's lock was taken, 0 none */
+static volatile sd_problem_t g_sd_problem;
+static volatile bool g_sd_left_alone;           /* not opened until it is taken out (NVS) */
+
+static void sd_state_write(uint8_t v)
+{
+    (void)storage_nvs_write(NVS_USER, SD_NVS_STATE, &v, sizeof(v));
+}
+
+int sd_io_dead(void) { return g_sd_io.dead ? 1 : 0; }
+
+void sd_io_result(int ok)
+{
+    if (sd_guard_io(&g_sd_io, ok != 0)) g_sd_problem = SD_PROBLEM_DEAD;   /* reported; no log from here (any task) */
+}
+
+int sd_io_wait(osSemaphoreId_t sem, uint32_t timeout)
+{
+    int ok = osSemaphoreAcquire(sem, timeout) == osOK && g_sd_dma_err == 0;
+    sd_io_result(ok);
+    return ok;
+}
+
+/* before a transfer: a token a DMA error left on the other semaphore must not end this wait */
+static void sd_io_start(void)
+{
+    g_sd_dma_err = 0;
+    while (osSemaphoreAcquire(sd_sem_rx, 0) == osOK) { }
+    while (osSemaphoreAcquire(sd_sem_tx, 0) == osOK) { }
+}
+
+const char *sd_problem_text(void)
+{
+    return sd_problem_reason(g_sd_problem);
+}
+
+uint32_t sd_card_stuck_ms(void)
+{
+    uint32_t since = g_sd_hold_since;
+    uint32_t now = (uint32_t)rtc_get_uptime_ms();
+    return sd_guard_stuck(since, now) ? now - since : 0;
+}
+
+void sd_leave_alone_next_start(void)
+{
+    sd_state_write(SD_STATE_STUCK);
+}
+
+void sd_note_recovery_hold(void)
+{
+    if (g_sd_problem == SD_PROBLEM_NONE) g_sd_problem = SD_PROBLEM_RECOVERY;
+}
+
+/* a card taken out or put in, or formatted: a fresh start */
+static void sd_guard_fresh(void)
+{
+    sd_guard_io_reset(&g_sd_io);
+    g_sd_problem = SD_PROBLEM_NONE;
+    if (g_sd_left_alone) {
+        g_sd_left_alone = false;
+        sd_state_write(SD_STATE_OK);
+    }
+}
 
 osSemaphoreId_t sd_sem_tx;
 osSemaphoreId_t sd_sem_rx;
@@ -150,9 +231,12 @@ INT fx_stm32_sd_read_blocks(unsigned int instance, unsigned int *buffer, unsigne
 
     UNUSED(instance);
 
+    if (sd_io_dead()) return 1;   /* SiteSentry fork (us-v4.3.1-14): a dead card fails at once */
+    sd_io_start();
     if(HAL_SD_ReadBlocks_DMA(&hsd1, (uint8_t *)buffer, start_block, total_blocks) != HAL_OK)
     {
         ret = 1;
+        sd_io_result(0);
     }
     if(ret != 0){
         LOG_DRV_ERROR("sd read: start_block=%lu, total_blocks=%lu\r\n", start_block, total_blocks);
@@ -174,7 +258,9 @@ INT fx_stm32_sd_write_blocks(unsigned int instance, unsigned int *buffer, unsign
     int retry = 0;
     INT ret = 0;
 
+    if (sd_io_dead()) return 1;   /* SiteSentry fork (us-v4.3.1-14): a dead card fails at once */
     for (retry = 0; retry < 3; retry++) {
+        sd_io_start();
         ret = HAL_SD_WriteBlocks_DMA(&hsd1, (uint8_t *)buffer, start_block, total_blocks);
         if (ret == HAL_OK) {
             return 0;
@@ -183,6 +269,7 @@ INT fx_stm32_sd_write_blocks(unsigned int instance, unsigned int *buffer, unsign
                start_block, total_blocks, hsd1.ErrorCode, retry + 1);
         osDelay(1);
     }
+    sd_io_result(0);
     return 1;
 }
 
@@ -213,17 +300,25 @@ void HAL_SD_RxCpltCallback(SD_HandleTypeDef *hsd)
 */
 void HAL_SD_ErrorCallback(SD_HandleTypeDef *hsd)
 {
+    /* SiteSentry fork (us-v4.3.1-14): this runs in the interrupt. Stock printed here (printf in an
+     * interrupt can fault or wait for ever on the console's lock, see camera.c) and left the waiting
+     * task to sit out its time-out; now the error is noted and the wait ends at once with an error */
     uint32_t error_code = HAL_SD_GetError(hsd);
-    printf("HAL_SD_ErrorCallback: ErrorCode=0x%08lX\r\n", error_code);
+    g_sd_dma_err = error_code ? error_code : 1u;
+    osSemaphoreRelease(sd_sem_rx);
+    osSemaphoreRelease(sd_sem_tx);
 }
 
 void sd_lock(void)
 {
     osMutexAcquire(g_sd.mtx_id, osWaitForever);
+    uint32_t now = (uint32_t)rtc_get_uptime_ms();
+    g_sd_hold_since = now ? now : 1;   /* SiteSentry fork (us-v4.3.1-14): how long the card is held */
 }
 
 void sd_unlock(void)
 {
+    g_sd_hold_since = 0;
     osMutexRelease(g_sd.mtx_id);
 }
 
@@ -1513,12 +1608,31 @@ static void sdProcess(void *argument)
     }
     
     sd->mode = SD_MODE_UNPLUG;
-    if(SD_IsDetected()){
+    /* SiteSentry fork (us-v4.3.1-14): a start cut while the card was being opened (or after an
+     * operation stuck on it) leaves the card alone until it is taken out and put back */
+    bool sd_hold = false;
+    {
+        uint8_t st = 0xff;
+        sd_problem_t why = SD_PROBLEM_NONE;
+        if (storage_nvs_read(NVS_USER, SD_NVS_STATE, &st, sizeof(st)) != (int)sizeof(st)) st = 0xff;
+        uint8_t keep = sd_guard_boot(st, &sd_hold, &why);
+        if (keep != st && st != 0xff) sd_state_write(keep);
+        if (sd_hold) {
+            g_sd_left_alone = true;
+            g_sd_problem = why;
+            LOG_DRV_WARN("SD card left alone: %s\r\n", sd_problem_reason(why));
+        }
+    }
+    if(SD_IsDetected() && !sd_hold && sd_mount_held()) sd_note_recovery_hold();
+    if(SD_IsDetected() && !sd_hold && !sd_mount_held()){
+        sd_card_busy(true);   /* SiteSentry fork (us-v4.3.1-14) */
+        sd_state_write(SD_STATE_MOUNTING);
         sd_status =  fx_media_open(&sd->sdio_disk, FX_SD_VOLUME_NAME, fx_stm32_sd_driver, (VOID *)FX_NULL, (VOID *) fx_sd_media_memory, FX_STM32_SD_DEFAULT_SECTOR_SIZE);
         /* Check the media open sd_status */
         if (sd_status != FX_SUCCESS){
             LOG_DRV_ERROR("sd_init error 0x%x\r\n",sd_status);
             sd->mode = SD_MODE_UNKNOWN;
+            if (g_sd_problem == SD_PROBLEM_NONE) g_sd_problem = SD_PROBLEM_OPEN_FAILED;
         }else{
             /* USER CODE BEGIN fx_app_thread_entry 1 */
             sd_fault_tolerant_on(&sd->sdio_disk);
@@ -1534,6 +1648,8 @@ static void sdProcess(void *argument)
             sd->mode = SD_MODE_NORMAL;
             file_ops_switch(sd->file_ops_handle);
         }
+        sd_state_write(SD_STATE_OK);
+        sd_card_busy(false);
     }
     sd->is_init = true;
 
@@ -1547,13 +1663,18 @@ static void sdProcess(void *argument)
                 continue;
             }
             HAL_NVIC_DisableIRQ(EXTI0_IRQn);
-            if(SD_IsDetected() && sd->media_status == MEDIA_CLOSED){
+            if(SD_IsDetected() && sd->media_status == MEDIA_CLOSED && !g_sd_left_alone && !sd_mount_held()){
                 LOG_DRV_DEBUG("SD card Detected.\r\n");
+                sd_card_busy(true);   /* SiteSentry fork (us-v4.3.1-14) */
+                sd_guard_io_reset(&g_sd_io);
+                g_sd_problem = SD_PROBLEM_NONE;
+                sd_state_write(SD_STATE_MOUNTING);
                 sd_status = fx_media_open(&sd->sdio_disk, FX_SD_VOLUME_NAME, fx_stm32_sd_driver, (VOID *)FX_NULL, (VOID *) fx_sd_media_memory, sizeof(fx_sd_media_memory));
                 if (sd_status != FX_SUCCESS){
                     LOG_DRV_ERROR("sd_init error 0x%x\r\n",sd_status);
                     memset(&sd->sdio_disk, 0, sizeof(FX_MEDIA));
                     sd->mode = SD_MODE_UNKNOWN;
+                    if (g_sd_problem == SD_PROBLEM_NONE) g_sd_problem = SD_PROBLEM_OPEN_FAILED;
                 }else{
                     sd_fault_tolerant_on(&sd->sdio_disk);
                     fx_media_close_notify_set(&sd->sdio_disk, media_close_callback);
@@ -1569,7 +1690,11 @@ static void sdProcess(void *argument)
                     sd->media_generation++;
                     sd->mode = SD_MODE_NORMAL;
                 }
+                sd_state_write(SD_STATE_OK);
+                sd_card_busy(false);
 
+            }else if(!SD_IsDetected() && sd->media_status == MEDIA_CLOSED){
+                sd_guard_fresh();   /* SiteSentry fork (us-v4.3.1-14): taken out: the next card is tried */
             }else if(!SD_IsDetected() && sd->media_status == MEDIA_OPENED){
                 LOG_DRV_DEBUG("Remove the SD card.\r\n");
                 if(sd->file_ops_handle != -1){
@@ -1582,6 +1707,7 @@ static void sdProcess(void *argument)
                         LOG_DRV_DEBUG("SD file system unregister. now handle:%d \r\n", sd->file_ops_handle);
                     }
                 }
+                sd_guard_fresh();   /* SiteSentry fork (us-v4.3.1-14) */
                 osSemaphoreAcquire(sd->sem_id, 1000);
             }
             HAL_NVIC_EnableIRQ(EXTI0_IRQn);
@@ -1601,7 +1727,25 @@ int sd_file_ops_switch(void)
     return -1;
 }
 
+static int sd_format_card(void);
+
+/* SiteSentry fork (us-v4.3.1-14): a format is a card operation the supervisor is told about */
 int sd_format(void)
+{
+    sd_guard_fresh();   /* a format gives the card a fresh start */
+    sd_card_busy(true);
+    int r = sd_format_card();
+    sd_card_busy(false);
+    return r;
+}
+
+/* SiteSentry fork (us-v4.3.1-14): the SiteSentry recovery state has ended: mount a card held back */
+void sd_mount_release(void)
+{
+    if (g_sd.is_init && g_sd.sem_id) osSemaphoreRelease(g_sd.sem_id);
+}
+
+static int sd_format_card(void)
 {
     if (g_sd.is_init != true) {
         LOG_DRV_ERROR("SD not initialized, cannot format.\n");
@@ -1701,6 +1845,10 @@ int sd_get_disk_info(sd_disk_info_t *info)
          * mistake an unmounted card for an empty/full one. */
         return -1;
     }
+    /* SiteSentry fork (us-v4.3.1-14): the web page and the health report never wait on a card that
+     * another task has held for more than 2 s */
+    uint32_t held = g_sd_hold_since;
+    if (held && (uint32_t)rtc_get_uptime_ms() - held > 2000u) return -3;
     FX_MEDIA *media = &g_sd.sdio_disk;
     ULONG64 available_bytes = 0;
     UINT status = fx_media_extended_space_available(&g_sd.sdio_disk, &available_bytes);

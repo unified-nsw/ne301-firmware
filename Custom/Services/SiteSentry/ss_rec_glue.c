@@ -377,7 +377,9 @@ static void card_mounted(uint64_t now)
         ss_rectrack_t t;
         uint32_t *s = (uint32_t *)hal_mem_alloc_large(24064u * 4u), *ts = (uint32_t *)hal_mem_alloc_large(24064u * 4u);
         ss_rectrack_init(&t, s, ts, (s && ts) ? 24064u : 0);
+        sd_card_busy(true);    /* 9014: replaying the index and finishing a cut recording is card work */
         int r = ss_recfs_boot(&g_ops, &g_rec.ix, random32(), &t, g_scratch, sizeof(g_scratch), &b);
+        sd_card_busy(false);
         if (s) hal_mem_free(s);
         if (ts) hal_mem_free(ts);
         if (r != 0) {
@@ -605,7 +607,7 @@ static void writer_task(void *arg)
     while (g_rec.running) {
         osDelay(REC_PASS_MS);
         uint64_t now = rtc_get_uptime_ms();
-        card_step(now);
+        if (!ss_super_recovery()) card_step(now);   /* 9014: the card is left alone in recovery */
 
         bool rec_mode = g_rec.cfg.mode == SS_RECMODE_RECORDING;
         bool wanted = false, need_sub = false, empty = false;
@@ -1064,7 +1066,8 @@ void ss_rec_upload_done(const ss_rec_sent_t *sent)
 
 bool ss_rec_has_status(void)
 {
-    return g_rec.started && (g_rec.cfg.mode != SS_RECMODE_OFF || g_rec.ix_ready);
+    /* 9014: a card the camera does not use (dead, left alone, held in recovery) is always reported */
+    return g_rec.started && (g_rec.cfg.mode != SS_RECMODE_OFF || g_rec.ix_ready || sd_problem_text() != NULL);
 }
 
 void ss_rec_status_json(cJSON *st)
@@ -1098,13 +1101,15 @@ void ss_rec_status_json(cJSON *st)
             cJSON_AddNumberToObject(r, "memory_kb", g_rec.arena_cap / 1024u);
         }
     }
-    if (g_rec.cfg.mode == SS_RECMODE_RECORDING || g_rec.ix_ready) {
+    const char *problem = sd_problem_text();   /* 9014: the card's guard */
+    if (g_rec.cfg.mode == SS_RECMODE_RECORDING || g_rec.ix_ready || problem) {
         cJSON *sd = cJSON_AddObjectToObject(st, "sd");
         if (sd) {
             ss_sd_status_t s = ss_rec_sd_status(NULL);
             if (s == SS_SD_UNKNOWN) s = SS_SD_OK;
+            if (problem && sd_is_detected()) s = SS_SD_ERROR;
             cJSON_AddStringToObject(sd, "status", ss_sd_status_name(s));
-            const char *why = ss_sd_status_reason(s, g_rec.full_other);
+            const char *why = (problem && s == SS_SD_ERROR) ? problem : ss_sd_status_reason(s, g_rec.full_other);
             if (why) cJSON_AddStringToObject(sd, "reason", why);
             if (s != SS_SD_MISSING && g_rec.total_b) {
                 cJSON_AddNumberToObject(sd, "size_mb", (double)(g_rec.total_b >> 20));

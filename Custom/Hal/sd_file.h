@@ -85,6 +85,15 @@ typedef struct {
 
 int sd_file_ops_switch(void);
 int sd_format(void);
+/* SiteSentry fork (us-v4.3.1-14): see sd_file.c */
+bool sd_mount_held(void);
+void sd_card_busy(bool busy);
+void sd_mount_release(void);
+/* SiteSentry fork (us-v4.3.1-14): the card's guard (sd_guard.h) */
+const char *sd_problem_text(void);          /* plain reason the card is not used, NULL when fine */
+uint32_t sd_card_stuck_ms(void);            /* how long an operation has held the card, when stuck */
+void sd_leave_alone_next_start(void);       /* the supervisor restarts with the card stuck */
+void sd_note_recovery_hold(void);
 int sd_get_disk_info(sd_disk_info_t *info);
 
 /* ---- SD bus speed / mode diagnostics ----------------------------------- */
