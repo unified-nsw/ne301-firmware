@@ -47,13 +47,14 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 19. [Hang recovery (9013)](#hang-recovery-9013)
 20. [The restart loop and the damaged card (9014)](#the-restart-loop-and-the-damaged-card-9014)
 21. [The service that hung from the start (9015)](#the-service-that-hung-from-the-start-9015)
-22. [What the camera stores](#what-the-camera-stores)
-23. [Building](#building)
-24. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-25. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-26. [Bench test plan](#bench-test-plan)
-27. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-28. [Licence](#licence)
+22. [Formatting the SD card (9016)](#formatting-the-sd-card-9016)
+23. [What the camera stores](#what-the-camera-stores)
+24. [Building](#building)
+25. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+26. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+27. [Bench test plan](#bench-test-plan)
+28. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+29. [Licence](#licence)
 
 ## What the fork does
 
@@ -2950,8 +2951,9 @@ guard's count was also kept in `/sitesentry.json` across a firmware change, so a
   the card is left alone at the next start;
 - the health report and the web page never wait more than 2 s for a card another task holds;
 - a card left alone is reported as `sitesentry.sd` `status` `error` with a plain `reason`, on every
-  camera (not only in Recording mode). Taking it out and putting it back, or a format, tries it
-  again. Without the card, photos are kept on the camera's flash as stock does, check-ins carry on
+  camera (not only in Recording mode). Taking it out and putting it back **while the camera is
+  on**, or a format, tries it again (corrected in 9016: with the camera off the mark stays, so a
+  card re-seated with the power off is still left alone; see "Formatting the SD card (9016)"). Without the card, photos are kept on the camera's flash as stock does, check-ins carry on
   and the web page works.
 
 **Brown-out.** Still reported (`last_restart` `brownout`), and not counted as a loop. A brown-out
@@ -3149,6 +3151,122 @@ About 8 KB more code than 9014 (about 13 KB left). The breadcrumb uses 12 RTC ba
 SiteSentry tab shows "Could not load the SiteSentry settings.", or the camera restarts by itself,
 export the log and send it: the lines starting `SiteSentry supervisor:`, `SiteSentry is busy` and
 `SiteSentry watchdog breadcrumb:` name the cause.
+
+## Formatting the SD card (9016)
+
+**Bench, 2 Dec.** 9015 ran 18 minutes clean with no card. Lucas then put back the 128 GB card that
+was in the camera during the 9013 loop. The camera stays up and checks in, `health.sd_status` says
+`"error"`, and no `sitesentry.sd` is sent (Recording mode was never set), so the portal cannot say
+why. Lucas has no card reader and no serial cable, so he cannot format it. 9016 adds a format the
+portal (or an installer on the camera's own page) can start, and sends the card's state on every
+upload.
+
+### Why this card is "error" now (from 9015's code, commit `68437d0`)
+
+`health.sd_status` is `error` when the card's mode is "unknown" (the open failed) or when the card
+is open but its size could not be read (`ss_health.c:234`). 9015 sends `sitesentry.sd` whenever the
+card's guard has a reason (`ss_rec_glue.c:1090`, used at `ss_service.c:1468`). So "error" with no
+`sitesentry.sd` means the guard had **no** reason. That rules out:
+
+- **The NVS "left alone" mark.** A card left alone at start-up is never opened, so its mode stays
+  "unplugged" (`sd_file.c:1610`) and health says `missing`, not `error` (`ss_health.c:229`); the
+  guard's reason would also have sent `sitesentry.sd`. The start-up log says `SD card left alone:
+  <reason>` (`sd_file.c:1623`) when this happens.
+- **A card that stopped answering** (8 failures in a row): it sets a reason too.
+
+What fits, most likely first:
+
+1. **The card opened but was held by another task** at every upload: the size read gives up after
+   2 s (`sd_file.c:1851`), health says `error`, the guard has no reason. A card damaged by the 9013
+   cuts that answers some reads slowly or with retries (each block waits up to 1 s; fewer than 8
+   failures in a row never mark it dead) fits this. Its free space unreadable (`sd_file.c:1856`) is
+   the same picture and is much less likely for exFAT.
+2. **The open failed** (`sd_init error 0xNN` in the log, `sd_file.c:1633` or `:1674`) and the
+   guard's reason was then cleared by a "card taken out" pass (`sd_file.c:1697`) while the
+   contacts bounced as the card went in, leaving the mode "unknown" with no reason.
+
+The log tells them apart: `sd_init error 0xNN` means the mount failed (the code says how: for
+example `0x02`, not a FAT or exFAT file system); `SD card left alone: ...` means the NVS mark; neither
+means case 1. From 9016 the camera also logs `SiteSentry: SD card <status>: <reason>` whenever the
+state changes, and `sitesentry.sd` says which (`busy`, or `error` with "the SD card is in the slot but
+could not be read; format it", or "the SD card opened, but its free space could not be read; format
+it"). A format clears every one of these.
+
+**Would 9015 have tried it again after re-seating?** Yes, **if the camera was on**: taking the card
+out clears the guard and its NVS mark (`sd_file.c:1697`, `:1710`) and putting it in opens it again
+(`sd_file.c:1666`). **With the camera off** an NVS mark stays (`sd_guard_boot` keeps it), so a card
+re-seated with the power off is still left alone; a card whose open simply failed has no mark and is
+tried again at every start. The 9014 section said re-seating always tries again; that is corrected.
+
+### The format
+
+- **Command `format_sd`** (`{ "id", "type": "format_sd" }`, no fields) and **`POST
+  /api/v1/sitesentry/sd/format`** on the camera (signed in). Both only ask; neither formats in the
+  reply path or the web task. Refused at once, with a plain reason, when: there is no card, a format
+  is already running, a recording upload is running, or the camera is in recovery.
+- **The worker is the recorder's writer task** (`ss_rec_glue.c`, `run_format`), the task that
+  already uses the card. It stops any recording in progress, then calls `sd_format_guarded`
+  (`sd_file.c`), which:
+  - waits at most 10 s for the card's lock, then holds it for the whole format, so no other task
+    touches the card while it is closed and rewritten;
+  - gives the card a fresh start in the guard (the "left alone" mark and the failure count
+    cleared) and writes the new NVS mark `SD_STATE_FORMATTING` (4);
+  - tells the supervisor the card is busy (its grace for card work);
+  - reads the card's size, starting the card first when it was never opened since start-up (stock
+    read a size of 0 for such a card and the format could not work);
+  - formats exFAT (as stock: one FAT, 128 KB clusters), opens it, tells the recorder it is a new
+    file system, and clears the mark.
+  On a failure the card is left alone until it is taken out or formatted again, with "the SD card
+  could not be formatted; replace it".
+- **Its result** reaches the portal as the command's ack, or `failed_command_ids` with `the card does
+  not answer`, `format failed 0xNN`, `formatted, but it could not be opened 0xNN` or `busy: the card
+  is in use, try again`. The SiteSentry task records it when the worker is done (`format_step`).
+  The same command sent again while it runs is ignored.
+- **A restart during the format.** The NVS mark makes the next start leave the card alone with "the
+  camera restarted while formatting the SD card, so it is left alone; format it again". The command's
+  id is kept in NVS (`ss_fmtid`) while the format runs, so after the restart the command fails with
+  `the camera restarted during the format; card left alone` (also when the portal sends it again),
+  instead of formatting again by itself. A new `format_sd` tries again.
+- **Supervised.** A format running more than 10 minutes makes the supervisor restart the camera
+  (`task_stalled`, where "SD card format"); the card is then left alone as above. The writer task
+  holds nothing the rest of the camera needs, so check-ins, photos (to flash) and the web page carry
+  on during a format.
+- **Recordings.** The recorder's index is emptied. Rather than list every old recording in
+  `recordings_gone` (a damaged card's index often cannot be read), uploads carry
+  `"recordings_reset": true` until one with it is answered 2xx; the flag is kept in NVS
+  (`ss_recrst`) across a restart. The portal marks every recording of the camera gone.
+- **`sitesentry.sd` on every upload and check-in**, card or not: `status` (adds `formatting` and
+  `busy`), `reason`, `size_mb`, `free_mb`, `fs` (also with Recording mode off), and `format` after a
+  format. `record_mode` is always sent too. See `docs/PORTAL-CHANGES.md` section 27.
+- **The camera's page**: the SiteSentry tab of Capture settings shows the SD card's state and a
+  "Format SD card" button with a confirmation ("Everything on it is deleted"). Web package
+  1.5.0.9006.
+
+### Memory and size
+
+About 5.5 KB more code than 9015; **8,228 bytes are left** in the App. No new buffers (the format's
+state is about 140 bytes in PSRAM; NVS gains `ss_fmtid`, 64 bytes, and `ss_recrst`, one byte). The
+web package grew 529 bytes (the slot holds 1 MB). See `docs/SITESENTRY-BUILD.md`.
+
+### Checked on the build computer
+
+- `sdfmt` (76 checks, new): `format_sd` parses (extra fields ignored); every refusal and its wording
+  (all fit the 63 character reason); queued, running, done and collected once; the same command again
+  ignored while it runs, another refused; from the web page; each result in plain words; the guard's
+  fresh start (a dead card is alive again); the format mark across a restart (the card left alone,
+  the reason kept at every start, the command failed with the cut reason, a new command taken); the
+  supervisor's 10 minute limit; the index emptied (nothing listed, no span) and `recordings_reset`
+  kept until an upload with it is answered; every branch of what `sitesentry.sd` says.
+- `proto` (122 checks): `format_sd` is now a known command (it was the example of an unknown one).
+- The web page's SD card line and confirmation (`Web/src/test/sitesentry.test.ts`, 6 new checks).
+- Every other suite as before, all passing.
+- Not checked without a camera: the format on the real card, the card's lock, the NVS marks.
+
+**For Lucas:** load `ne301_App_signed_v4.3.1.9016_pkg.bin` and then `ne301_Web_v1.5.0.9006_pkg.bin`
+from the camera's web page. Then either press "Format SD card" on the SiteSentry tab of Capture
+settings, or let the portal send `format_sd`. It takes under a minute; the tab then says "The SD card
+is working" with its size. If it fails, the tab and the portal give the reason; "the card does not
+answer" or "format failed" means the card should be replaced.
 
 ## What the camera stores
 

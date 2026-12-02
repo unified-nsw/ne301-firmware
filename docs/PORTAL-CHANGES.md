@@ -1638,7 +1638,7 @@ Sent always (every upload and check-in, card or not), so the portal can show why
   - "the SD card could not be formatted; replace it" (new)
   - "the SD card opened, but its free space could not be read; format it" (new)
   - "the SD card is in the slot but could not be read; format it" (new: no other reason known)
-  - and, for `busy`, "another task has held the SD card for N s".
+  - and, for `busy`, "another task has held the SD card for more than 2 s".
 - `size_mb`, `free_mb`, `fs` (`exFAT` or `FAT32`): whenever the card is open and readable, also
   with Recording mode off. `oldest`, `newest`, `count`: as before (null, null, 0 without recordings).
 - `format`: present after a format since the camera started (and while one runs). `state`
@@ -1689,8 +1689,9 @@ Sent always (every upload and check-in, card or not), so the portal can show why
 ### 3. The camera's own page (for an installer on site)
 
 `POST /api/v1/sitesentry/sd/format` (signed in, as the other routes; no body) starts the same format
-and answers at once: `200` with `{ "started": true }`, or `409` with the refusal reason above.
-`GET /api/v1/sitesentry/settings` now carries the same `sd` object. The SiteSentry tab of Capture
+and answers at once, in the camera's usual envelope (HTTP 200 always): `success` true with data
+`{ "started": true }`, or `success` false with error code 503 and the refusal reason above as
+`message`. `GET /api/v1/sitesentry/settings` now carries the same object as `record.sd`. The SiteSentry tab of Capture
 settings shows the card's state and a "Format SD card" button with a confirmation.
 
 ### 4. What the portal should do

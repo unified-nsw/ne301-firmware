@@ -649,3 +649,29 @@ from the start, the attempt rule, recovery judged, the report's new fields, the 
 **`super9014` (the same checks with 9014's rules fail, 7 of them)**, `super9013` (fails 9) and **56
 slot checks (7 new: no confirmation while the SiteSentry task is not passing or due check-ins are not
 attempted)**. Commits made inside the image, with CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-16 (2026-12-02)
+
+Branch `sitesentry`, built the same way with `make pkg VERSION_BUILD=9016`, behind the build
+sandbox's proxy. No warnings (the App is built with `-Werror`). New in 9016: `format_sd` and the
+camera's own `POST /api/v1/sitesentry/sd/format` (the format on the recorder's task, bounded and
+supervised, a mark in NVS while it runs), `sitesentry.sd` on every upload with the reason a card is
+not used, `recordings_reset`, and the SD card section with a "Format SD card" button on the
+SiteSentry tab. **The web pages changed: load the web package too** (1.5.0.9006).
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9016_pkg.bin` (load this) | 4187104 | `befec8ea3525ad0228de7c572e2534c595a143d36b7b71a3184e9340cdf642f0` |
+| `ne301_Web_v1.5.0.9006_pkg.bin` (load this too) | 330833 | `fb8688a08284f3b4f0947a711596b85930265c9b3ffc1799ea139d5abe048744` |
+| `ne301_App.bin` | 4185052 | `383d07e3532370da1baaf2f9f2616f1b46b049ec4cebb68d59d0fdfca43e6338` |
+| `ne301_Web.bin` | 329809 | `18b972c0cb2b5eef1ea41517b6f7960f365ed7968be1a748cf7029bb107bf457` |
+
+The App grew by 5,576 bytes over 9015 and may use 4,193,280 bytes, so **8,228 bytes (about 8 KB)
+are left**. The web package grew 529 bytes (its slot holds 1 MB). `Script/verify_ota_package.py`
+passes on both packages.
+
+Host-side tests at the same commit: every suite of 9015 again, all passing, plus **76 SD format
+checks (new, `sdfmt`)** and 122 command checks (`format_sd` now known). Web tests: the 6 new SD card
+checks pass; one older web test (`h264Player.test.ts`, "rejects payloads without an Annex-B start
+code") fails on 9015 too and is not touched by this build. Commits made inside the image, with
+CamThink's commit hooks on.
