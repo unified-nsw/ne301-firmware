@@ -1532,3 +1532,51 @@ What the portal should do:
 
 Tests (`parse.ts`): a check-in with `safe_mode` true and each reason; one with `safe_mode` false and
 `guard_starts` 0; an older upload with only `safe_mode` true.
+
+## 26. A service that never checks in, the watchdog breadcrumb and busy answers (us-v4.3.1-15)
+
+Bench, 2 Dec: on 9014 the camera's SiteSentry service hung from its first start (no photo, no
+check-in) and the camera's own settings tab never loaded. From us-v4.3.1-15 (`docs/SITESENTRY.md`,
+"The service that hung from the start (9015)"):
+
+- **New `last_restart.reason`: `"checkin_not_attempted"`.** Check-ins were due (the link up) for 12
+  minutes or more at a 10 s interval (2 x max(interval, 300 s) + 120 s) and the camera did not even
+  try one, so it restarted itself. The detail says where the SiteSentry task was:
+
+```json
+"last_restart": { "reason": "checkin_not_attempted", "at_uptime_s": 742,
+  "detail": "check-ins were due but none was attempted for 722 s; at \"settings\" for 715 s; SiteSentry lock held by ss_task; ..." }
+```
+
+- **New `last_restart.breadcrumb`** (string, only after a `watchdog` or `lockup` restart): what the
+  camera noted just before the hardware watchdog fired, for example `"before the restart: up 31 s;
+  wdgTask last ran at 14 s, the supervisor last passed at 14 s; wdgTask kept from running for 17 s
+  while webhook_push (priority 8) was ready above it"`, or a fault (`"...; a bus fault stopped the
+  processor in webhook_push at pc 0x..., lr 0x..., cfsr 0x..."`), or `"...; no task was seen above
+  wdgTask: interrupts or the scheduler stopped"`. The same words are appended to `detail`. Plain words for staff and
+  Claude; do not parse it.
+- **New `sitesentry_busy`** (string, top level of an upload): the SiteSentry lock was held for 5 s
+  while the upload was built, so the `sitesentry` block and the acks are left out of this upload; they
+  come with the next one. Text like `"SiteSentry is busy (upload): its lock is held by
+  ss_task; the SiteSentry task is at \"check-in\" for 40 s"`.
+- **New `sitesentry.recording.recording_busy`** (string): the recorder was busy with the SD card, so
+  the recording status is left out of this upload.
+- A firmware that hangs like this is never kept: it is not confirmed and FSBL rolls it back after
+  three starts (`sitesentry.rollback`, section 24).
+- After a rollback from 9015 to 9012, 9013 or 9014, the old firmware no longer starts in safe mode
+  because of a count 9015 left (it reads `guard_starts` 0).
+
+What the portal should do:
+
+1. **Parse** `checkin_not_attempted` as a known reason ("the camera's SiteSentry service stopped
+   checking in, so it restarted itself"), `last_restart.breadcrumb`, `sitesentry_busy` and
+   `recording_busy`, all optional.
+2. **Staff camera page**: show the breadcrumb under the restart line, in small text.
+3. **Do not treat an upload with `sitesentry_busy` as a camera with SiteSentry turned off**: keep
+   the last known `sitesentry` values, and do not count missing acks as refused. Commands queued for
+   it are sent again as usual.
+4. **Alert staff** once when a camera reports `checkin_not_attempted`, and when two uploads in a row
+   carry `sitesentry_busy`.
+
+Tests (`parse.ts`): the new reason; a `last_restart` with and without `breadcrumb`; an upload with
+`sitesentry_busy` and no `sitesentry` block; a recording block with `recording_busy`.

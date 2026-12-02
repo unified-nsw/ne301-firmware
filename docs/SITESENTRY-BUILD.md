@@ -619,3 +619,33 @@ card checks (new, `cardfault`: 14 kinds of damage on FAT32 and exFAT, FileX as 9
 9012 build it, the card's guard, a card that stops answering)** and **8 stalled wake server checks
 (new, `wakestall`)**, and the check-in suite now runs safe mode (91 checks: a camera in safe mode
 keeps checking in, safe mode ends after 10 clean minutes, a count from another firmware is cleared). Commits made inside the image, with CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-15 (2026-12-02)
+
+Branch `sitesentry`, built the same way with `make pkg VERSION_BUILD=9015`, behind the build
+sandbox's proxy. No warnings (the App is built with `-Werror`). New in 9015: a SiteSentry task that
+hangs from its first pass is restarted at its plain limit; the "check-ins due but not attempted"
+rule; recovery is judged; the slot is not confirmed while the SiteSentry task is not passing or due
+check-ins are not attempted; bounded locks for the web page, the upload and the recorder; the hang
+report says where the task was and who held the lock; the watchdog breadcrumb in the RTC backup
+registers; the start-up guard's count moved to `guard_n` (older builds read `guard_starts` 0); the
+first start of a new firmware clears the supervisor's NVS counts. The web pages are unchanged: the
+web package is still `1.5.0.9005` (rebuilt).
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9015_pkg.bin` (load this) | 4181536 | `3e30b9060e1d70073a8c973c4bf5d0a9c308754a52bc80a76a1fc15b30511e21` |
+| `ne301_Web_v1.5.0.9005_pkg.bin` (unchanged web pages) | 330304 | `000a9e8116e54a18f73c0e9e270b36141a0ec36509085c627fb79f222a13bc87` |
+| `ne301_App.bin` | 4179476 | `46dc08cc7e54b6b17799f9f4422ad4a623bfc50f82962368b5125065fd717b4d` |
+| `ne301_Web.bin` | 329280 | `7c9c38befd11c20572e744ff63bcee6620c2e7875f1f739b6c014d74ec65648b` |
+
+The App grew by 8,336 bytes over 9014 and may use 4,193,280 bytes, so **13,804 bytes (about 13 KB)
+are left**; nothing had to be taken out (the IMX335 tuning tables, unused with the OS04C10, remain
+the first place to make room). `Script/verify_ota_package.py` passes on both packages.
+
+Host-side tests at the same commit (`make -C Custom/Services/SiteSentry/test NANOMQ=<path to
+nanomq>`): every suite of 9014 again, all passing, plus **110 hang recovery checks (29 new: the hang
+from the start, the attempt rule, recovery judged, the report's new fields, the breadcrumb)**,
+**`super9014` (the same checks with 9014's rules fail, 7 of them)**, `super9013` (fails 9) and **56
+slot checks (7 new: no confirmation while the SiteSentry task is not passing or due check-ins are not
+attempted)**. Commits made inside the image, with CamThink's commit hooks on.

@@ -46,13 +46,14 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 18. [The label on top of the AI boxes (9013)](#the-label-on-top-of-the-ai-boxes-9013)
 19. [Hang recovery (9013)](#hang-recovery-9013)
 20. [The restart loop and the damaged card (9014)](#the-restart-loop-and-the-damaged-card-9014)
-21. [What the camera stores](#what-the-camera-stores)
-22. [Building](#building)
-23. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-24. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-25. [Bench test plan](#bench-test-plan)
-26. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-27. [Licence](#licence)
+21. [The service that hung from the start (9015)](#the-service-that-hung-from-the-start-9015)
+22. [What the camera stores](#what-the-camera-stores)
+23. [Building](#building)
+24. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+25. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+26. [Bench test plan](#bench-test-plan)
+27. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+28. [Licence](#licence)
 
 ## What the fork does
 
@@ -3004,6 +3005,150 @@ About 9 KB more code than 9013 (about 21 KB left); no new buffers (the counts an
   brown-out).
 - Not checked without a camera: the IWDG itself, the ISP, DCMIPP and sensor (the capture race cannot
   be run on a computer), the SD hardware, NVS.
+
+## The service that hung from the start (9015)
+
+**Bench, 2 Dec.** 9014 was loaded on the bench camera at about 13:26. From its first start the
+SiteSentry service sent no photo and no check-in, and the SiteSentry tab of the camera's web page
+stayed on "Loading the SiteSentry settings..." (the settings GET never answered). The log export
+showed the first check-in's push to the portal starting at about 13:26:47 and not finishing for 180
+s, while the SiteSentry task itself kept looping. The supervisor then restarted the camera
+(`task_stalled`, webhook), its report line cut short in the log. After three starts that did not
+confirm the slot, FSBL rolled back to 9012, which started in safe mode at 13:31:31 (9014 had left
+the start-up guard's count at 3 in the state file), sent no check-in, kept the settings tab hanging
+and was restarted by the IWDG at 13:43:15 (`RSR=0x04400000 PINRST IWDGRST`). Since that restart 9012
+has checked in every 10 s. Lucas did not power cycle it. Earlier starts on 9014 had also ended in an
+IWDG reset 24 to 35 s after a start.
+
+### What is proven and what is not
+
+Proven from the code (line numbers are 9014's, commit `3c70b41`, unless 9015 is named):
+
+1. **9014 did not restart quickly for a SiteSentry task that hangs from the start.** The "no
+   check-in" rule is armed only by `checkin_wanted`, which is set inside `checkin_step`
+   (`ss_service.c:1055`, read by `ss_service_checkins_on`, `:1320`); a task that never reaches its
+   first check-in never arms it. Each task's limit was scaled by the restart count (`ss_super.c:33`),
+   so a third start waited four times as long. In recovery nothing was judged at all
+   (`ss_super_glue.c:277`). And the slot was confirmed after 30 minutes up whatever the SiteSentry
+   task was doing (`ss_super.c:294`), so a hung firmware could still be kept.
+2. **The 9012 safe mode after the rollback came from 9014.** 9014 wrote `guard_starts` 3 to
+   `/sitesentry.json`; 9012 reads the same key and at 3 turns check-ins off.
+3. **The supervisor's report line was cut short by the log, not by the supervisor.** Every log line
+   is cut at 256 bytes (`Custom/Core/Log/debug.c:85`, `:977`), and the log writer runs at low
+   priority, so the last lines before a restart can be lost.
+4. **Who starts the IWDG, and its period.** FSBL starts it on every start, whatever path follows
+   (`FSBL/Core/Src/main.c:102`; prescaler 256, reload 2048, `FSBL/Core/Src/iwdg.c:41`, `:43`: about
+   16.4 s) and refreshes it once before jumping to the App (`main.c:130`). It cannot be stopped. In
+   the App only `wdgTask` refreshes it, once a second (`Custom/Hal/wdg.c:92`), at real-time priority
+   until start-up ends and then at normal priority (`Appli/Core/Src/main.c:411`). The processor's
+   fault handlers print and then spin, so a fault also ends in an IWDG reset about 16 s later. A
+   reset 24 to 35 s after a start therefore means `wdgTask` stopped running about 8 to 19 s into
+   the start: something at normal priority or above ran without stopping, the scheduler or the
+   interrupts stopped, or the processor faulted.
+5. **The camera's web server is one task at real-time priority** (`Custom/Services/Web/web_server.c:66`).
+   One handler that waits blocks every page. On 9012, 9013 and 9014 the settings GET waited for the
+   SiteSentry lock with no time limit (`ss_service.c:183`, `osWaitForever`, taken at `:1712`) and also
+   read the power hardware. So while the SiteSentry task held its lock (for example through a stalled
+   upload build) the settings tab hung, and every other page with it. The page does not poll: it
+   loads once, and after "Check in now" reloads at 3 s and 10 s. Requests time out in the browser
+   after 30 s (`Web/src/services/request.ts:134`); each "Try again" adds one more request behind the
+   blocked one, so requests do not pile up by themselves.
+
+Not proven: **where the 13:26:47 push stalled, what held the SiteSentry lock, and what kept `wdgTask`
+from running in the 24 to 35 s resets and at 13:43:15.** The logs end before the answer (the log
+writer is starved first). 9015 names each one:
+
+- The supervisor's report now says where the stalled task was and for how long, who held the
+  SiteSentry lock and when the SiteSentry task last passed: `at "http: waiting for the answer" for
+  170 s; SiteSentry lock held by ss_task; SiteSentry task last passed 2 s before`. It is logged in
+  pieces of 180 characters or fewer (`SiteSentry supervisor: ...`), and the restart waits up to 2 s
+  for the log to be written.
+- The settings API answers 503 within 2 s with `SiteSentry is busy (settings page): its lock
+  is held by X; the SiteSentry task is at "Y" for N s`, and logs the same line.
+- **The watchdog breadcrumb.** A 1 s timer (highest priority) notes in the RTC backup registers
+  (`TAMP BKP20R` to `BKP31R`, which survive the IWDG) when `wdgTask` last ran, when the supervisor
+  last passed, and, when `wdgTask` is more than 2 s late, the name and priority of the task that is
+  running instead. The fault handlers add the fault kind, CFSR, PC and LR. After an IWDG or lockup
+  restart the next start logs `SiteSentry watchdog breadcrumb: before the restart: up N s; wdgTask
+  last ran at X s, the supervisor last passed at Y s; ...` and sends it as
+  `last_restart.breadcrumb`. Either a task ("wdgTask kept from running for N s while `<name>` (priority P) was
+  ready above it"), a fault ("a bus fault stopped the processor in `<name>` at pc 0x..., lr 0x...,
+  cfsr 0x...") or "no task was seen above wdgTask: interrupts or the scheduler stopped" is the proof
+  that is missing now.
+
+### The fix
+
+- **The supervisor judges a task that has never passed at the plain limit** (not scaled by the
+  restart count), so a SiteSentry task that hangs from its first pass is restarted within its normal
+  limit (`ss_sup_task_limit_ms`, 9015 `ss_super.c:64`).
+- **New rule: check-ins due but not attempted** (`checkin_not_attempted`). The SiteSentry task
+  publishes whether check-ins are expected (from the settings it holds, before its first check-in)
+  and stamps each attempt just before the push. When check-ins have been expected, with the link up,
+  for 2 x max(interval, 300 s) + 120 s (12 minutes at a 10 s interval) and none was attempted, the
+  camera restarts (`ss_sup_attempt_late_ms`, 9015 `ss_super.c:97`). This catches a task that loops
+  but never reaches its check-in, which the "no answer" rule cannot.
+- **Recovery is judged too.** In recovery the SiteSentry task and the attempt rule are judged at
+  twice their limits (`ss_sup_check_recovery`); before, recovery fed the watchdog whatever happened.
+- **The slot is never confirmed while the SiteSentry task is not passing** (it must have passed and
+  be idle 60 s or less) **or while due check-ins are not being attempted**, and never on time alone
+  when check-ins are expected but none was answered (`ss_slot_confirm_due`, 9015 `ss_super.c:359`).
+  So a firmware that hangs like 9014 keeps restarting unconfirmed, and FSBL rolls it back after
+  three starts.
+- **Bounded locks.** Web handlers wait at most 2 s for the SiteSentry lock and the recorder's lock,
+  then answer 503 with the busy text (the page shows "Could not load the SiteSentry settings." with
+  Try again; the detail is at `/api/v1/sitesentry/settings`). The upload build waits at most 5 s and,
+  if busy, sends `sitesentry_busy` and no SiteSentry block. The settings GET and the clips setting
+  use the last power reading instead of reading the hardware. Every `osWaitForever` and open-ended
+  loop added in 9013 and 9014 was checked. The recorder's status, settings and upload calls now wait
+  at most 2 s; the waits left without a limit are taken only by the recorder's own writer and upload
+  threads, which the supervisor watches. Other callers of the supervisor's start-up decision now wait
+  at most 3 s. Older waits kept as they were: the upload's handling of the portal's answer (acks and
+  commands, from patch 2) still waits for the SiteSentry lock, because skipping it could act on a
+  command twice; it runs on the upload thread, which the supervisor watches, and its report names
+  the place ("acting on the answer").
+- **Immune to what an older build left behind, and cleaning it up.**
+  - The start-up guard's count is now `guard_n`; 9015 writes `guard_starts` 0 beside it, so an older
+    build (9012 to 9014) that is rolled back to reads 0 and does not start in safe mode.
+  - The first start of a new firmware clears the supervisor's NVS counts (`ss_supk`, `ss_loop`) and
+    any saved hang report (`ss_fwv` records the version).
+  - A saved hang report from 9013 or 9014 (version 1) is ignored.
+- **Note for a rollback from 9015 to 9014:** `ss_loop` is shared, so 9014 may start in recovery;
+  recovery keeps check-ins on.
+
+### "upload: flash record cap reached (32/32)"
+
+With no SD card, captures are kept on the camera's internal flash, at most 32 records
+(`upload_coordinator.c:1493`). When the 32nd is reached each new capture first deletes the oldest,
+sent ones first, then local, failed and only then unsent (`upload_coordinator.c:3442`, `:1757`), within a
+time limit. So the line is normal on a camera with no card that has taken 32 photos: it says the
+store is full and the oldest sent photo is being dropped. It matters only if all 32 are unsent (the
+portal unreachable for a long time); then the oldest unsent one is lost. It did not cause the hang.
+
+### Memory and size
+
+About 8 KB more code than 9014 (about 13 KB left). The breadcrumb uses 12 RTC backup registers and a
+1 s timer; the hang report gains 40 bytes in NVS. See `docs/SITESENTRY-BUILD.md`.
+
+### Checked on the build computer
+
+- `super` (110 checks, 29 new): the hang from the start replayed on a simulated clock: 9015 restarts
+  a SiteSentry task that never passes at its plain limit, restarts a task that loops but never
+  attempts a due check-in within 12 minutes, judges recovery, and the IWDG still fires; the attempt
+  rule's limits and the link; the report's new fields and wording; the breadcrumb's words and its
+  round trip through the registers.
+- `super9014`: the same checks with 9014's rules must fail, and do (7 of them): the hang is
+  reproduced. `super9013` still fails 9.
+- `slot` (56 checks): the slot is never confirmed while the SiteSentry task is not passing or due
+  check-ins are not attempted; a hung update rolls back on its fourth start.
+- Every other suite as before: check-ins, damaged cards (card out, good card and damaged card), the
+  wake against mosquitto and NanoMQ, recording, clips, TLS.
+- Not checked without a camera: the IWDG itself, the RTC backup registers, the real cause of the
+  stall.
+
+**For Lucas:** load `ne301_App_signed_v4.3.1.9015_pkg.bin` from the camera's web page. If the
+SiteSentry tab shows "Could not load the SiteSentry settings.", or the camera restarts by itself,
+export the log and send it: the lines starting `SiteSentry supervisor:`, `SiteSentry is busy` and
+`SiteSentry watchdog breadcrumb:` name the cause.
 
 ## What the camera stores
 
