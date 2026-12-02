@@ -29,6 +29,7 @@
 #include "fsbl_app_common.h"
 #include "wifi.h"
 #include "ss_service.h"   /* SiteSentry fork: photo label and power source */
+#include "ss_super_glue.h"   /* SiteSentry fork (us-v4.3.1-17): closed after a web fault */
 /* ==================== Helper Functions ==================== */
 
 static uint32_t restart_delay_seconds = 3;
@@ -2235,6 +2236,17 @@ aicam_result_t device_storage_format_handler(http_handler_context_t *ctx) {
     return api_response_success(ctx, json, "Flash formatted");
 }
 
+/* SiteSentry fork (us-v4.3.1-17): when the last start ended with a fault in the web server, the
+ * SiteSentry endpoints answer error_code 503 for this whole start, so a page left open cannot
+ * fault the camera again and again (the restart also counts toward recovery). */
+#define SS_WEB_CLOSED_TEXT "The camera restarted after a fault in its web server, so the SiteSentry settings are closed until the camera restarts again. The camera itself is running."
+static int sitesentry_closed(http_handler_context_t *ctx, aicam_result_t *r)
+{
+    if (!ss_super_web_blocked()) return 0;
+    *r = api_response_error(ctx, API_ERROR_SERVICE_UNAVAILABLE, SS_WEB_CLOSED_TEXT);
+    return 1;
+}
+
 /**
  * SiteSentry fork: GET/POST /api/v1/sitesentry/settings - the photo label (OSD) and the power
  * source override, for an installer on site. GET returns the settings with a preview of the
@@ -2245,6 +2257,8 @@ aicam_result_t device_storage_format_handler(http_handler_context_t *ctx) {
  */
 static aicam_result_t sitesentry_settings_handler(http_handler_context_t *ctx) {
     if (!ctx) return AICAM_ERROR_INVALID_PARAM;
+    aicam_result_t closed_r;
+    if (sitesentry_closed(ctx, &closed_r)) return closed_r;
     if (web_api_verify_method(ctx, "POST")) {
         cJSON *req = web_api_parse_body(ctx);
         if (!req) return api_response_error(ctx, API_ERROR_INVALID_REQUEST, "Invalid JSON");
@@ -2302,6 +2316,8 @@ static aicam_result_t sitesentry_settings_handler(http_handler_context_t *ctx) {
  */
 static aicam_result_t sitesentry_checkin_handler(http_handler_context_t *ctx) {
     if (!ctx) return AICAM_ERROR_INVALID_PARAM;
+    aicam_result_t closed_r;
+    if (sitesentry_closed(ctx, &closed_r)) return closed_r;
     if (!web_api_verify_method(ctx, "POST")) {
         return api_response_error(ctx, API_ERROR_METHOD_NOT_ALLOWED, "Only POST is allowed");
     }
@@ -2326,6 +2342,8 @@ static aicam_result_t sitesentry_checkin_handler(http_handler_context_t *ctx) {
  */
 static aicam_result_t sitesentry_sd_format_handler(http_handler_context_t *ctx) {
     if (!ctx) return AICAM_ERROR_INVALID_PARAM;
+    aicam_result_t closed_r;
+    if (sitesentry_closed(ctx, &closed_r)) return closed_r;
     if (!web_api_verify_method(ctx, "POST")) {
         return api_response_error(ctx, API_ERROR_METHOD_NOT_ALLOWED, "Only POST is allowed");
     }

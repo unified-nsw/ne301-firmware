@@ -2754,6 +2754,34 @@ const char *osMutexGetName(osMutexId_t mutex_id)
   *         [in]  timeout  Timeout Value or 0 in case of no time-out.
   * @retval status code that indicates the execution status of the function.
   */
+/* SiteSentry fork (us-v4.3.1-17): a mutex ID must point at RAM before it is read. On 2 Dec a web
+ * request passed an old pointer kept in PSRAM (never zeroed) and the read of tx_mutex_id was a
+ * precise bus fault (CFSR 0x8200) that restarted the camera. A pointer outside RAM is now refused
+ * with osErrorParameter, and the first one is kept with its caller for the SiteSentry report. */
+volatile uint32_t rtos2_bad_mutex_count;
+volatile uint32_t rtos2_bad_mutex_ptr;
+volatile uint32_t rtos2_bad_mutex_caller;
+
+static int rtos2_mutex_ptr_ok(const void *p, void *caller)
+{
+  uint32_t a = (uint32_t)p;
+  int ok = ((a & 3u) == 0u) &&
+           ((a >= 0x34000000u && a < 0x34400000u - sizeof(TX_MUTEX)) ||   /* AXI SRAM */
+            (a >= 0x24000000u && a < 0x24400000u - sizeof(TX_MUTEX)) ||   /* its non-secure alias */
+            (a >= 0x30000000u && a < 0x30080000u - sizeof(TX_MUTEX)) ||   /* DTCM */
+            (a >= 0x20000000u && a < 0x20080000u - sizeof(TX_MUTEX)) ||
+            (a >= 0x90000000u && a < 0x94000000u - sizeof(TX_MUTEX)));    /* PSRAM */
+  if (!ok && a != 0u)
+  {
+    if (rtos2_bad_mutex_count++ == 0u)
+    {
+      rtos2_bad_mutex_ptr = a;
+      rtos2_bad_mutex_caller = (uint32_t)caller;
+    }
+  }
+  return ok;
+}
+
 osStatus_t osMutexAcquire(osMutexId_t mutex_id, uint32_t timeout)
 {
   /* For ThreadX the control block pointer is the mutex identifier */
@@ -2771,8 +2799,9 @@ osStatus_t osMutexAcquire(osMutexId_t mutex_id, uint32_t timeout)
     /* Return osErrorISR error */
     status = osErrorISR;
   }
-  /* Check if the mutex ID is NULL or the mutex is invalid */
-  else if ((mutex_id == NULL) || (mutex_ptr -> tx_mutex_id != TX_MUTEX_ID))
+  /* Check if the mutex ID is NULL or the mutex is invalid (SiteSentry fork: or not in RAM) */
+  else if ((mutex_id == NULL) || !rtos2_mutex_ptr_ok(mutex_id, __builtin_return_address(0)) ||
+           (mutex_ptr -> tx_mutex_id != TX_MUTEX_ID))
   {
     /* Return osErrorParameter error */
     status = osErrorParameter;
@@ -2823,8 +2852,9 @@ osStatus_t osMutexRelease(osMutexId_t mutex_id)
     /* Return osErrorISR error */
     status = osErrorISR;
   }
-  /* Check if the mutex ID is NULL or the mutex is invalid */
-  else if ((mutex_id == NULL) || (mutex_ptr -> tx_mutex_id != TX_MUTEX_ID))
+  /* Check if the mutex ID is NULL or the mutex is invalid (SiteSentry fork: or not in RAM) */
+  else if ((mutex_id == NULL) || !rtos2_mutex_ptr_ok(mutex_id, __builtin_return_address(0)) ||
+           (mutex_ptr -> tx_mutex_id != TX_MUTEX_ID))
   {
     /* Return osErrorParameter error */
     status = osErrorParameter;

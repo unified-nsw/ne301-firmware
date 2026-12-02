@@ -89,7 +89,10 @@ static uint32_t now32(void) { return (uint32_t)rtc_get_uptime_ms(); }
 /* 9015: where each watched task is (a string constant), and since when */
 static const char *volatile g_where[SS_SUP_TASKS];
 static volatile uint32_t g_where_ms[SS_SUP_TASKS];
-static char g_crumb_text[240];           /* 9015: what the breadcrumb said at this start ("" none) */
+static char g_crumb_text[400];           /* 9015: what the breadcrumb said at this start ("" none) */
+static ss_crumb_t g_crumb;               /* us-v4.3.1-17: the breadcrumb read at this start */
+static volatile bool g_web_blocked;      /* us-v4.3.1-17: the last start died from a fault in web_server */
+extern volatile uint32_t rtos2_bad_mutex_count, rtos2_bad_mutex_ptr, rtos2_bad_mutex_caller;   /* cmsis_os2.c */
 
 void ss_super_where(ss_sup_task_t t, const char *where)
 {
@@ -112,14 +115,20 @@ bool ss_super_test_hold(void) { return g_test == 1; }
 bool ss_super_recovery(void) { return g_recovery; }
 static bool sup_gate(void) { return ss_wdg_feed_ok(now32(), g_supervised, g_last_pass); }
 
-static void crumb_read(ss_restart_t why);   /* 9015, below */
+static void crumb_load(void);   /* us-v4.3.1-17, below */
+static void crumb_text(ss_restart_t why);
 
 /* why this start happened, the restart count, the recovery state: once per start */
 static void decide(void)
 {
-    if (__atomic_exchange_n(&g_decided, 1, __ATOMIC_ACQ_REL) != 0) {
-        /* 9015: another caller waits a bounded time (9014 waited for ever: if the first caller
-         * blocked on the flash, so did every other); after it, this start counts as no recovery */
+    /* us-v4.3.1-17: 9014 to 9016 took the turn with an exchange that wrote 1 over "done" (2), so
+     * every call after the first waited (9014 for ever, 9015 and 9016 3 s each, with the warning)
+     * and the next caller found 1 again. Done is now final: it returns at once, and only the
+     * first caller moves 0 to 1 (ss_decide_turn, tested in super_test). */
+    int turn = ss_decide_turn(&g_decided);
+    if (turn == SS_DECIDE_DONE) return;
+    if (turn == SS_DECIDE_WAIT) {
+        /* another caller is deciding: wait a bounded time (9014 waited for ever) */
         for (uint32_t waited = 0; g_decided != 2 && waited < SUP_DECIDE_WAIT_MS; waited += 5) osDelay(5);
         if (g_decided != 2) LOG_SVC_WARN("SiteSentry: the restart count was not read within %u ms", SUP_DECIDE_WAIT_MS);
         return;
@@ -163,7 +172,13 @@ static void decide(void)
             g_sup.rollback = true;
         }
     }
-    crumb_read(g_sup.have_report ? SS_RESTART_NONE : g_sup.pending);   /* 9015 */
+    /* us-v4.3.1-17: the fault handlers restart at once (a software reset), so the breadcrumb, not
+     * the reset flags, says a fault ended the last start; it counts toward recovery like the
+     * watchdog. A fault in web_server also closes the SiteSentry web endpoints for this start. */
+    crumb_load();
+    if (!g_sup.have_report) g_sup.pending = ss_restart_with_crumb(g_sup.pending, &g_crumb);
+    g_web_blocked = g_sup.pending == SS_RESTART_FAULT && ss_crumb_fault_in(&g_crumb, "web_server");
+    crumb_text(g_sup.have_report ? SS_RESTART_NONE : g_sup.pending);   /* 9015 */
     uint8_t loop = 0;
     if (storage_nvs_read(NVS_USER, SUP_NVS_LOOP, &loop, sizeof(loop)) != (int)sizeof(loop)) loop = 0;
     uint8_t next = ss_loop_count_after_start(loop, g_sup.pending);
@@ -171,7 +186,7 @@ static void decide(void)
     if (next != loop) (void)storage_nvs_write(NVS_USER, SUP_NVS_LOOP, &next, sizeof(next));
     g_sup.loop = next;
     g_recovery = ss_loop_recovery(next);
-    g_decided = 2;
+    __atomic_store_n(&g_decided, 2, __ATOMIC_RELEASE);
 }
 
 /* sd_file.c: the card is not mounted in recovery */
@@ -209,7 +224,8 @@ static void probe_cb(void *ctx)
 static void stacks(ss_hang_t *h)
 {
     static const char *const names[SS_HANG_STACKS] = {
-        "sitesentry", "webhook_push", "ss_clip", "ss_rec", "ss_recup", "ss_wake", "encTask", "tcpip_thread"
+        "sitesentry", "webhook_push", "ss_clip", "ss_rec", "ss_recup", "ss_wake", "encTask", "tcpip_thread",
+        "web_server"   /* us-v4.3.1-17 */
     };
     osThreadId_t ids[48];
     uint32_t n = osThreadEnumerate(ids, 48);
@@ -220,15 +236,34 @@ static void stacks(ss_hang_t *h)
             if (!nm || strcmp(nm, names[w]) != 0) continue;
             TX_THREAD *t = (TX_THREAD *)ids[i];
             snprintf(h->stack_name[k], sizeof(h->stack_name[k]), "%.11s", nm);
-#ifdef TX_ENABLE_STACK_CHECKING
-            h->stack_free[k] = (uint32_t)((CHAR *)t->tx_thread_stack_highest_ptr - (CHAR *)t->tx_thread_stack_start);
-#else
-            h->stack_free[k] = (uint32_t)((CHAR *)t->tx_thread_stack_ptr - (CHAR *)t->tx_thread_stack_start);
-#endif
+            h->stack_free[k] = ss_super_stack_free(t);
             k++;
             break;
         }
     }
+}
+
+/* us-v4.3.1-17: the least free stack a task has had since it started (its high-water mark): the
+ * untouched fill words from the bottom (ThreadX fills a new stack with 0xEF) */
+uint32_t ss_super_stack_free(void *thread)
+{
+    TX_THREAD *t = (TX_THREAD *)thread;
+    if (!t || !t->tx_thread_stack_start || !t->tx_thread_stack_size) return 0;
+    const ULONG *p = (const ULONG *)t->tx_thread_stack_start;
+    ULONG n = t->tx_thread_stack_size / sizeof(ULONG), i = 0;
+    while (i < n && p[i] == 0xEFEFEFEFUL) i++;
+    return (uint32_t)(i * sizeof(ULONG));
+}
+
+uint32_t ss_super_web_stack_free(void)
+{
+    osThreadId_t ids[48];
+    uint32_t n = osThreadEnumerate(ids, 48);
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = osThreadGetName(ids[i]);
+        if (nm && strcmp(nm, "web_server") == 0) return ss_super_stack_free(ids[i]);
+    }
+    return 0;
 }
 
 static void build_report(ss_hang_t *h, ss_restart_t why, const ss_sup_result_t *r)
@@ -317,12 +352,14 @@ static void restart(ss_restart_t why, const ss_sup_result_t *r)
  * while tasks starve) writes once a second what it sees; the fault handlers write what stopped
  * the processor. The backup registers survive the IWDG and software resets. */
 
-static volatile uint32_t *const g_bkp = &TAMP->BKP20R;
+static volatile uint32_t *const g_bkp = &TAMP->BKP12R;
+/* words 0 to 11 in BKP20R to BKP31R (9015's place), 12 to 19 in BKP12R to BKP19R (us-v4.3.1-17) */
+static volatile uint32_t *bkp_word(uint32_t i) { return i < 12u ? &g_bkp[8u + i] : &g_bkp[i - 12u]; }
 static TX_TIMER g_crumb_timer;
 static volatile uint32_t g_crumb_sup_s;
 static volatile bool g_crumb_fault;
 
-static void crumb_put(uint32_t i, uint32_t v) { g_bkp[i] = v; }
+static void crumb_put(uint32_t i, uint32_t v) { *bkp_word(i) = v; }
 
 static void crumb_timer_cb(ULONG arg)
 {
@@ -355,15 +392,17 @@ static void crumb_timer_cb(ULONG arg)
     crumb_put(0, SS_CRUMB_MAGIC);
 }
 
-/* stm32n6xx_it.c: the fault handlers, before they spin (the IWDG then restarts the camera) */
+/* stm32n6xx_it.c: the fault handlers call this, then restart the camera at once (us-v4.3.1-17:
+ * 9015 and 9016 spun until the IWDG, 16 s) */
 void ss_crumb_fault(uint32_t kind, uint32_t exc_return, uint32_t entry_sp)
 {
     g_crumb_fault = true;
-    uint32_t pc = 0, lr = 0;
+    uint32_t pc = 0, lr = 0, r[5] = {0, 0, 0, 0, 0};
     uint32_t sp = (exc_return & 4u) ? __get_PSP() : entry_sp;
-    bool ram = (sp >= 0x34000000u && sp < 0x34200000u) || (sp >= 0x90000000u && sp < 0x94000000u);
+    bool ram = (sp >= 0x34000000u && sp < 0x34200000u - 32u) || (sp >= 0x90000000u && sp < 0x94000000u - 32u);
     if (ram && (sp & 3u) == 0) {
         const volatile uint32_t *f = (const volatile uint32_t *)sp;
+        for (int i = 0; i < 5; i++) r[i] = f[i];   /* r0 r1 r2 r3 r12 */
         lr = f[5];
         pc = f[6];
     }
@@ -378,23 +417,32 @@ void ss_crumb_fault(uint32_t kind, uint32_t exc_return, uint32_t entry_sp)
     crumb_put(9, SCB->CFSR);
     crumb_put(10, pc);
     crumb_put(11, lr);
+    crumb_put(12, SCB->BFAR);
+    crumb_put(13, SCB->MMFAR);
+    crumb_put(14, SCB->HFSR);
+    for (uint32_t i = 0; i < 5u; i++) crumb_put(15u + i, r[i]);
     crumb_put(0, SS_CRUMB_MAGIC);
+    __DSB();
 }
 
 /* at the start (decide): what the last start left, kept as text when this start followed a
  * watchdog or lock-up restart; then the registers are cleared for this start */
-static void crumb_read(ss_restart_t why)
+static void crumb_load(void)
 {
     HAL_PWR_EnableBkUpAccess();
     uint32_t w[SS_CRUMB_WORDS];
-    for (int i = 0; i < SS_CRUMB_WORDS; i++) w[i] = g_bkp[i];
-    ss_crumb_t c;
-    ss_crumb_from_words(&c, w);
+    for (uint32_t i = 0; i < SS_CRUMB_WORDS; i++) w[i] = *bkp_word(i);
+    ss_crumb_from_words(&g_crumb, w);
+    /* 9016 and older left BKP12R to BKP19R alone: a 9016 breadcrumb has no registers there */
+    for (uint32_t i = 0; i < SS_CRUMB_WORDS; i++) *bkp_word(i) = 0;
+}
+
+static void crumb_text(ss_restart_t why)
+{
     g_crumb_text[0] = '\0';
-    if ((why == SS_RESTART_WATCHDOG || why == SS_RESTART_LOCKUP) && ss_crumb_valid(&c)) {
-        ss_crumb_detail(&c, g_crumb_text, sizeof(g_crumb_text));
+    if ((why == SS_RESTART_WATCHDOG || why == SS_RESTART_LOCKUP || why == SS_RESTART_FAULT) && ss_crumb_valid(&g_crumb)) {
+        ss_crumb_detail(&g_crumb, g_crumb_text, sizeof(g_crumb_text));
     }
-    for (int i = 0; i < SS_CRUMB_WORDS; i++) g_bkp[i] = 0;
 }
 
 static void crumb_start(void)
@@ -428,6 +476,13 @@ static void sup_task(void *arg)
         uint32_t now = now32();
         g_last_pass = now;
         g_crumb_sup_s = (uint32_t)tx_time_get() / 1000u;   /* 9015: same clock as the breadcrumb */
+        /* us-v4.3.1-17: a lock refused because its pointer was not in RAM (it would have faulted) */
+        static uint32_t bad_seen;
+        if (rtos2_bad_mutex_count != bad_seen) {
+            bad_seen = rtos2_bad_mutex_count;
+            LOG_SVC_ERROR("SiteSentry: %lu locks refused, pointer not in RAM; first 0x%08lx from 0x%08lx", (unsigned long)bad_seen,
+                          (unsigned long)rtos2_bad_mutex_ptr, (unsigned long)rtos2_bad_mutex_caller);
+        }
 
         /* 9014: 10 minutes without a restart: the restart loop count steps down (ss_loop_after_clean),
          * and recovery ends */
@@ -555,6 +610,18 @@ static debug_cmd_reg_t g_stall_cmds[] = {
     { "sitesentry_stall", "bench test: hold the SiteSentry task, or stop the supervisor", stall_cmd },
 };
 
+static void crumb_log_line(const char *line, size_t len, void *ctx)
+{
+    (void)ctx;
+    LOG_SVC_WARN("SiteSentry breadcrumb: %.*s", (int)len, line);
+}
+
+bool ss_super_web_blocked(void)
+{
+    decide();
+    return g_web_blocked;
+}
+
 void ss_super_start(void)
 {
     if (g_sup.started) return;
@@ -562,10 +629,10 @@ void ss_super_start(void)
     decide();
     if (g_sup.pending != SS_RESTART_NONE) LOG_SVC_WARN("SiteSentry: the last restart was unexpected (%s)", ss_restart_name(g_sup.pending));
     /* 9015: what the processor was doing before a watchdog restart, in lines that fit the log */
-    if (g_crumb_text[0]) {
-        size_t len = strlen(g_crumb_text);
-        for (size_t at = 0; at < len; at += 180) LOG_SVC_WARN("SiteSentry watchdog breadcrumb: %.*s", (int)(len - at > 180 ? 180 : len - at), g_crumb_text + at);
-    }
+    /* us-v4.3.1-17: short lines cut at "; " (9016's 180 character pieces lost the lr to the
+     * log's 256 byte line) */
+    if (g_crumb_text[0]) (void)ss_split_lines(g_crumb_text, 100, crumb_log_line, NULL);
+    if (g_web_blocked) LOG_SVC_WARN("SiteSentry: the last start ended with a fault in the web server; the SiteSentry web page answers 503 until the next restart");
     crumb_start();
     ss_super_busy(SS_SUP_SITESENTRY, true);
     debug_cmdline_register(g_stall_cmds, 1);
@@ -578,6 +645,21 @@ void ss_super_add_to_status(cJSON *st, bool *sent)
 {
     if (sent) *sent = false;
     if (!st) return;
+    /* us-v4.3.1-17: the web server's stack high-water mark (32 KB stack), and any lock refused
+     * because its pointer was not in RAM (the first one's pointer and caller) */
+    cJSON_AddNumberToObject(st, "web_stack_free", ss_super_web_stack_free());
+    uint32_t bad = rtos2_bad_mutex_count;
+    if (bad) {
+        cJSON *b = cJSON_AddObjectToObject(st, "bad_lock");
+        if (b) {
+            char hex[12];
+            cJSON_AddNumberToObject(b, "count", bad);
+            snprintf(hex, sizeof(hex), "0x%08lx", (unsigned long)rtos2_bad_mutex_ptr);
+            cJSON_AddStringToObject(b, "pointer", hex);
+            snprintf(hex, sizeof(hex), "0x%08lx", (unsigned long)rtos2_bad_mutex_caller);
+            cJSON_AddStringToObject(b, "caller", hex);
+        }
+    }
     /* 9014: while in recovery, every upload says so */
     cJSON *rj = g_recovery ? ss_recovery_json(g_sup.loop, now32()) : NULL;
     if (rj) cJSON_AddItemToObject(st, "recovery", rj);
@@ -599,11 +681,13 @@ void ss_super_add_to_status(cJSON *st, bool *sent)
     /* 9015: a watchdog restart says what the breadcrumb saw */
     if (g_crumb_text[0]) {
         cJSON *d = cJSON_GetObjectItemCaseSensitive(j, "detail");
-        char buf[420];
+        char buf[800];   /* us-v4.3.1-17: the breadcrumb is longer (registers) */
         snprintf(buf, sizeof(buf), "%s; %s", cJSON_IsString(d) ? d->valuestring : "", g_crumb_text);
         cJSON_ReplaceItemInObjectCaseSensitive(j, "detail", cJSON_CreateString(buf));
         cJSON_AddStringToObject(j, "breadcrumb", g_crumb_text);
     }
+    /* us-v4.3.1-17: a fault in the web server: its pages were closed for this start */
+    if (g_sup.pending == SS_RESTART_FAULT) cJSON_AddBoolToObject(j, "web_closed", g_web_blocked);
     ss_last_restart_add_loop(j, g_sup.loop, g_recovery);
     cJSON_AddItemToObject(st, "last_restart", j);
     if (sent) *sent = true;

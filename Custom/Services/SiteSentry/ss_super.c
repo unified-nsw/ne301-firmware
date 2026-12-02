@@ -189,6 +189,7 @@ const char *ss_restart_name(ss_restart_t r)
     case SS_RESTART_LOCKUP: return "lockup";
     case SS_RESTART_TEST: return "test";
     case SS_RESTART_NO_ATTEMPT: return "checkin_not_attempted";
+    case SS_RESTART_FAULT: return "fault";
     default: return "none";
     }
 }
@@ -286,6 +287,8 @@ cJSON *ss_last_restart_json(ss_restart_t reason, const ss_hang_t *h)
         cJSON_AddNullToObject(j, "at_uptime_s");
         const char *d = reason == SS_RESTART_WATCHDOG
                             ? "the hardware watchdog restarted the camera: the supervisor itself stopped, or a fault stopped the processor"
+                        : reason == SS_RESTART_FAULT
+                            ? "a fault stopped the processor and the camera restarted at once (the breadcrumb says where)"
                         : reason == SS_RESTART_BROWNOUT ? "the supply voltage dropped too low (brown-out)"
                                                         : "the processor locked up";
         cJSON_AddStringToObject(j, "detail", d);
@@ -301,6 +304,7 @@ uint8_t ss_loop_count_after_start(uint8_t count, ss_restart_t why)
     case SS_RESTART_STALLED:
     case SS_RESTART_NO_CHECKIN:
     case SS_RESTART_TEST:
+    case SS_RESTART_FAULT:   /* us-v4.3.1-17 */
         return count < 250 ? (uint8_t)(count + 1) : count;
     default:
         return count;   /* brown-out, power-on, reset pin, reboot, firmware update */
@@ -391,6 +395,8 @@ void ss_crumb_to_words(const ss_crumb_t *c, uint32_t w[SS_CRUMB_WORDS])
     w[0] = c->magic; w[1] = c->up_s; w[2] = c->wdg_s; w[3] = c->sup_s;
     memcpy(&w[4], c->hog, 16);
     w[8] = c->info; w[9] = c->fault_cfsr; w[10] = c->fault_pc; w[11] = c->fault_lr;
+    w[12] = c->fault_bfar; w[13] = c->fault_mmfar; w[14] = c->fault_hfsr;
+    w[15] = c->r0; w[16] = c->r1; w[17] = c->r2; w[18] = c->r3; w[19] = c->r12;
 }
 
 void ss_crumb_from_words(ss_crumb_t *c, const uint32_t w[SS_CRUMB_WORDS])
@@ -400,6 +406,59 @@ void ss_crumb_from_words(ss_crumb_t *c, const uint32_t w[SS_CRUMB_WORDS])
     c->magic = w[0]; c->up_s = w[1]; c->wdg_s = w[2]; c->sup_s = w[3];
     memcpy(c->hog, &w[4], 16);
     c->info = w[8]; c->fault_cfsr = w[9]; c->fault_pc = w[10]; c->fault_lr = w[11];
+    c->fault_bfar = w[12]; c->fault_mmfar = w[13]; c->fault_hfsr = w[14];
+    c->r0 = w[15]; c->r1 = w[16]; c->r2 = w[17]; c->r3 = w[18]; c->r12 = w[19];
+}
+
+bool ss_crumb_is_fault(const ss_crumb_t *c)
+{
+    return ss_crumb_valid(c) && (c->info & (1u << 24)) != 0;
+}
+
+bool ss_crumb_fault_in(const ss_crumb_t *c, const char *task)
+{
+    if (!ss_crumb_is_fault(c) || !task) return false;
+    char name[17];
+    memcpy(name, c->hog, 16);
+    name[16] = '\0';
+    return strcmp(name, task) == 0;
+}
+
+ss_restart_t ss_restart_with_crumb(ss_restart_t from_flags, const ss_crumb_t *c)
+{
+    if (!ss_crumb_is_fault(c)) return from_flags;
+    if (from_flags == SS_RESTART_NONE || from_flags == SS_RESTART_WATCHDOG || from_flags == SS_RESTART_LOCKUP) return SS_RESTART_FAULT;
+    return from_flags;   /* a brown-out or the like after it */
+}
+
+int ss_split_lines(const char *text, size_t max, void (*put)(const char *line, size_t len, void *ctx), void *ctx)
+{
+    if (!text || !put || max < 8) return 0;
+    int lines = 0;
+    size_t len = strlen(text);
+    for (size_t at = 0; at < len;) {
+        while (at < len && text[at] == ' ') at++;
+        if (at >= len) break;
+        size_t take = len - at;
+        if (take > max) {
+            take = max;
+            for (size_t i = max; i > max / 3; i--) {
+                if (text[at + i - 1] == ';') { take = i; break; }
+            }
+        }
+        size_t out = take;
+        while (out > 0 && (text[at + out - 1] == ';' || text[at + out - 1] == ' ')) out--;
+        if (out) { put(text + at, out, ctx); lines++; }
+        at += take;
+    }
+    return lines;
+}
+
+int ss_decide_turn(volatile int *state)
+{
+    int expected = 0;
+    if (__atomic_compare_exchange_n((int *)state, &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return SS_DECIDE_MINE;
+    return expected == 2 ? SS_DECIDE_DONE : SS_DECIDE_WAIT;
 }
 
 static const char *fault_name(uint32_t kind)
@@ -428,8 +487,13 @@ void ss_crumb_detail(const ss_crumb_t *c, char *out, size_t n)
     else PUT("; wdgTask had not run");
     if (c->sup_s) PUT(", the supervisor last passed at %lu s", (unsigned long)c->sup_s);
     if (c->info & (1u << 24)) {
-        PUT("; %s stopped the processor in %s at pc 0x%08lx, lr 0x%08lx, cfsr 0x%08lx", fault_name((c->info >> 16) & 0xffu),
-            name[0] ? name : "an interrupt", (unsigned long)c->fault_pc, (unsigned long)c->fault_lr, (unsigned long)c->fault_cfsr);
+        /* us-v4.3.1-17: every register in groups cut at "; ", so each fits a log line */
+        PUT("; %s stopped the processor in %s", fault_name((c->info >> 16) & 0xffu), name[0] ? name : "an interrupt");
+        PUT("; pc 0x%08lx lr 0x%08lx", (unsigned long)c->fault_pc, (unsigned long)c->fault_lr);
+        PUT("; cfsr 0x%08lx hfsr 0x%08lx bfar 0x%08lx mmfar 0x%08lx", (unsigned long)c->fault_cfsr, (unsigned long)c->fault_hfsr,
+            (unsigned long)c->fault_bfar, (unsigned long)c->fault_mmfar);
+        PUT("; r0 0x%08lx r1 0x%08lx r2 0x%08lx r3 0x%08lx r12 0x%08lx", (unsigned long)c->r0, (unsigned long)c->r1,
+            (unsigned long)c->r2, (unsigned long)c->r3, (unsigned long)c->r12);
     } else if (name[0]) {
         PUT("; wdgTask kept from running for %lu s while %s (priority %lu) was ready above it", (unsigned long)((c->info >> 8) & 0xffu),
             name, (unsigned long)(c->info & 0xffu));

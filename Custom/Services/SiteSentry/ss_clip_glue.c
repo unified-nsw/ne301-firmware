@@ -49,9 +49,7 @@ typedef struct {
 } clip_del_t;
 
 typedef struct {
-    bool started;
     volatile bool running;
-    osMutexId_t mutex;
     osThreadId_t task;
 
     ss_clips_cfg_t cfg;
@@ -84,6 +82,11 @@ typedef struct {
 } clip_ctx_t;
 
 static clip_ctx_t g_clip IN_PSRAM;
+/* us-v4.3.1-17: g_clip is in PSRAM, which is never zeroed (NOLOAD): after a warm restart it holds
+ * the last start's bytes. Whether clips run and their lock live in SRAM (.bss, zeroed at every
+ * start), so a web request before ss_clip_start, or after a restart, never takes a stale lock. */
+static bool s_clip_started;
+static osMutexId_t s_clip_mx;
 static ss_mp4_frame_t g_frames[CLIP_TAB] IN_PSRAM;
 static ss_clip_t g_put IN_PSRAM;     /* the clip being uploaded (a copy, the task's own) */
 static ss_clip_t g_tmp IN_PSRAM;     /* a clip record being read or written (the task's own) */
@@ -92,12 +95,12 @@ static uint8_t clip_task_stack[CLIP_TASK_STACK] __attribute__((aligned(32))) IN_
 
 static bool lock(void)
 {
-    return g_clip.mutex && osMutexAcquire(g_clip.mutex, osWaitForever) == osOK;
+    return s_clip_mx && osMutexAcquire(s_clip_mx, osWaitForever) == osOK;
 }
 
 static void unlock(void)
 {
-    osMutexRelease(g_clip.mutex);
+    osMutexRelease(s_clip_mx);
 }
 
 static int64_t clock_now(void)
@@ -267,7 +270,7 @@ static aicam_result_t hub_frame(const video_hub_frame_t *f, void *user)
 {
     (void)user;
     if (!f || !f->data || f->size == 0) return AICAM_OK;
-    if (osMutexAcquire(g_clip.mutex, 20) != osOK) return AICAM_OK;
+    if (osMutexAcquire(s_clip_mx, 20) != osOK) return AICAM_OK;
     if (g_clip.rec.state == SS_REC_STANDBY || g_clip.rec.state == SS_REC_RECORDING) {
         uint64_t now = rtc_get_uptime_ms();
         ss_rec_push(&g_clip.rec, f->data, f->size, (uint32_t)now, f->is_keyframe ? true : false);
@@ -275,7 +278,7 @@ static aicam_result_t hub_frame(const video_hub_frame_t *f, void *user)
         ss_super_beat(SS_SUP_VIDEO_CLIPS);   /* us-v4.3.1-13: the encoder is delivering */
         if (f->width && f->height) { g_clip.width = (uint16_t)f->width; g_clip.height = (uint16_t)f->height; }
     }
-    osMutexRelease(g_clip.mutex);
+    osMutexRelease(s_clip_mx);
     return AICAM_OK;
 }
 
@@ -755,14 +758,14 @@ static void clip_task(void *arg)
 
 void ss_clip_start(void)
 {
-    if (g_clip.started) return;
+    if (s_clip_started) return;
     memset(&g_clip, 0, sizeof(g_clip));
     ss_clips_defaults(&g_clip.cfg);
     ss_clips_init(&g_clip.list);
     g_clip.sub = VIDEO_HUB_INVALID_SUBSCRIBER_ID;
     g_clip.rec_idx = -1;
-    g_clip.mutex = osMutexNew(NULL);
-    if (!g_clip.mutex) { LOG_SVC_ERROR("SiteSentry clips: init failed"); return; }
+    if (!s_clip_mx) s_clip_mx = osMutexNew(NULL);   /* kept over a stop and start */
+    if (!s_clip_mx) { LOG_SVC_ERROR("SiteSentry clips: init failed"); return; }
     g_clip.running = true;
     osThreadAttr_t attr = {
         .name = "ss_clip",
@@ -776,23 +779,23 @@ void ss_clip_start(void)
         LOG_SVC_ERROR("SiteSentry clips: task not started");
         return;
     }
-    g_clip.started = true;
+    s_clip_started = true;
 }
 
 void ss_clip_stop(void)
 {
-    if (!g_clip.started) return;
+    if (!s_clip_started) return;
     g_clip.running = false;
     osThreadJoin(g_clip.task);
     osThreadTerminate(g_clip.task);
     g_clip.task = NULL;
     if (lock()) { arena_free_locked(); unlock(); }
-    g_clip.started = false;
+    s_clip_started = false;
 }
 
 void ss_clip_set_config(const ss_clips_cfg_t *cfg)
 {
-    if (!cfg || !g_clip.started || !lock()) return;
+    if (!cfg || !s_clip_started || !lock()) return;
     bool resize = g_clip.cfg.max_mb != cfg->max_mb;
     g_clip.cfg = *cfg;
     if (g_clip.rec.state == SS_REC_STANDBY || g_clip.rec.state == SS_REC_IDLE) {
@@ -804,12 +807,13 @@ void ss_clip_set_config(const ss_clips_cfg_t *cfg)
 
 void ss_clip_set_standby(bool wanted)
 {
+    if (!s_clip_started) return;   /* 9017: g_clip only once started */
     g_clip.standby_wanted = wanted;
 }
 
 bool ss_clip_trigger(void)
 {
-    if (!g_clip.started || !g_clip.cfg.enabled || !lock()) return false;
+    if (!s_clip_started || !g_clip.cfg.enabled || !lock()) return false;
     bool ok = false;
     if (g_clip.arena) {
         uint64_t now = rtc_get_uptime_ms();
@@ -830,7 +834,7 @@ bool ss_clip_trigger(void)
 
 void ss_clip_name(const char *image_id)
 {
-    if (!g_clip.started || !image_id || !lock()) return;
+    if (!s_clip_started || !image_id || !lock()) return;
     if ((g_clip.rec.state == SS_REC_RECORDING || g_clip.rec.state == SS_REC_DONE) && !g_clip.rec_named) {
         g_clip.rec_named = true;
         g_clip.rec_idx = ss_clips_add_recording(&g_clip.list, image_id, g_clip.rec_ts);
@@ -842,7 +846,7 @@ void ss_clip_name(const char *image_id)
 void ss_clip_build_upload(cJSON *root, ss_clip_sent_t *sent)
 {
     if (sent) memset(sent, 0, sizeof(*sent));
-    if (!g_clip.started || !root || !lock()) return;
+    if (!s_clip_started || !root || !lock()) return;
     ss_clips_add_to_upload(&g_clip.list, root, sent);
     if (g_clip.rec_pending_id[0] && !cJSON_GetObjectItemCaseSensitive(root, "clips_waiting")) {
         /* the burst's clip, before it has a slot */
@@ -869,7 +873,7 @@ static ss_clip_offer_t g_offers[2] IN_PSRAM;
 
 void ss_clip_upload_done(const char *body, size_t len, const ss_clip_sent_t *sent)
 {
-    if (!g_clip.started) return;
+    if (!s_clip_started) return;
     int n = 0;
     if (body && len && strstr(body, "\"clip_upload\"")) n = ss_clips_parse_offers(body, len, g_offers, 2);
     if (!lock()) return;
@@ -899,7 +903,7 @@ void ss_clip_upload_done(const char *body, size_t len, const ss_clip_sent_t *sen
 
 void ss_clip_status_json(cJSON *obj)
 {
-    if (!obj || !lock()) return;
+    if (!obj || !s_clip_started || !lock()) return;   /* 9017: never before ss_clip_start */
     cJSON_AddBoolToObject(obj, "enabled", g_clip.cfg.enabled);
     cJSON_AddNumberToObject(obj, "duration_s", g_clip.cfg.duration_s);
     cJSON_AddNumberToObject(obj, "pre_s", g_clip.cfg.pre_s);

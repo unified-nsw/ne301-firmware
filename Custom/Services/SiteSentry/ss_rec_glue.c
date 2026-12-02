@@ -82,10 +82,7 @@ typedef struct {
 } rec_result_t;
 
 typedef struct {
-    bool started;
     volatile bool running;
-    osMutexId_t qmx;                 /* the queue: held for a moment (the encoder's callback takes it) */
-    osMutexId_t ixmx;                /* the index, the card's state, requests and results */
     osThreadId_t wtask, utask;
 
     ss_recmode_cfg_t cfg;
@@ -156,23 +153,32 @@ typedef struct {
 #define REC_FMT_LOCK_MS 10000u       /* the format waits this long for the card's lock */
 
 static rec_ctx_t g_rec IN_PSRAM;
+/* us-v4.3.1-17: the PSRAM section is NOLOAD and never zeroed, so after a warm restart (the
+ * watchdog, a fault, an update) g_rec still holds the last start's bytes, or another build's.
+ * 9016 kept "started" and the two locks in g_rec: ss_rec_start saw the old "started", skipped
+ * its init, and the web page took a lock through an old pointer (the 2 Dec hard fault in
+ * osMutexAcquire). Whether the recorder runs and its locks live in SRAM (.bss, zeroed at every
+ * start); g_rec is only read once ss_rec_start has cleared it. */
+static bool s_rec_started;
+static osMutexId_t s_qmx;               /* the queue: held for a moment (the encoder's callback takes it) */
+static osMutexId_t s_ixmx;              /* the index, the card's state, requests and results */
 static uint8_t g_scratch[REC_SCRATCH] __attribute__((aligned(32))) IN_PSRAM;
 static uint8_t g_uscratch[4096] __attribute__((aligned(32))) IN_PSRAM;
 static uint8_t rec_wstack[REC_TASK_STACK] __attribute__((aligned(32))) IN_PSRAM;
 static uint8_t rec_ustack[REC_TASK_STACK] __attribute__((aligned(32))) IN_PSRAM;
 static rec_req_t g_job IN_PSRAM;     /* the request being sent (the upload task's own copy) */
 
-static bool qlock(uint32_t ms) { return g_rec.qmx && osMutexAcquire(g_rec.qmx, ms) == osOK; }
-static void qunlock(void) { osMutexRelease(g_rec.qmx); }
-static bool ilock(void) { return g_rec.ixmx && osMutexAcquire(g_rec.ixmx, osWaitForever) == osOK; }
+static bool qlock(uint32_t ms) { return s_qmx && osMutexAcquire(s_qmx, ms) == osOK; }
+static void qunlock(void) { osMutexRelease(s_qmx); }
+static bool ilock(void) { return s_ixmx && osMutexAcquire(s_ixmx, osWaitForever) == osOK; }
 /* 9015: the web page, the uploads and the SiteSentry task wait at most this long for the
  * recorder (a damaged card's index replay holds the index lock for minutes) */
 #define REC_LOCK_OTHERS_MS 2000u
-static bool ilock_for(uint32_t ms) { return g_rec.ixmx && osMutexAcquire(g_rec.ixmx, ms) == osOK; }
+static bool ilock_for(uint32_t ms) { return s_ixmx && osMutexAcquire(s_ixmx, ms) == osOK; }
 static volatile bool g_cfg_pending;      /* 9015: a setting the recorder takes at its next pass */
 static ss_recmode_cfg_t g_cfg_next;
 static void apply_config_locked(const ss_recmode_cfg_t *cfg);
-static void iunlock(void) { osMutexRelease(g_rec.ixmx); }
+static void iunlock(void) { osMutexRelease(s_ixmx); }
 
 static uint32_t clock_now(void)
 {
@@ -656,7 +662,7 @@ static void run_format(uint64_t now)
 const char *ss_rec_format_request(const char *command_id, bool *dup)
 {
     if (dup) *dup = false;
-    if (!g_rec.started) return "busy: the card is in use, try again";
+    if (!s_rec_started) return "busy: the card is in use, try again";
     ss_fmt_check_t k = { .card_in = sd_is_detected() != 0, .recovery = ss_super_recovery(),
                          .rec_upload = g_rec.up_active, .ready = g_rec.running };
     if (!ilock_for(REC_LOCK_OTHERS_MS)) return "busy: the card is in use, try again";
@@ -668,7 +674,7 @@ const char *ss_rec_format_request(const char *command_id, bool *dup)
 
 bool ss_rec_format_collect(char *id, size_t idn, bool *ok, char *reason, size_t rn)
 {
-    if (!g_rec.started || g_rec.fmt.state != SS_FMT_DONE || !ilock_for(REC_LOCK_OTHERS_MS)) return false;
+    if (!s_rec_started || g_rec.fmt.state != SS_FMT_DONE || !ilock_for(REC_LOCK_OTHERS_MS)) return false;
     bool got = ss_fmt_collect(&g_rec.fmt, id, idn, ok, reason, rn);
     iunlock();
     return got;
@@ -776,7 +782,7 @@ static void fail_request(int slot, const char *reason, const char *detail)
 
 const char *ss_rec_upload_request(const char *command_id, const cJSON *raw)
 {
-    if (!g_rec.started || !command_id || !raw) return "recording is not running on this camera";
+    if (!s_rec_started || !command_id || !raw) return "recording is not running on this camera";
     if (!ilock_for(REC_LOCK_OTHERS_MS)) return "busy";   /* 9015: bounded (the webhook task) */
     int slot = -1;
     for (int i = 0; i < REC_UPLOADS; i++) {
@@ -1004,7 +1010,7 @@ static void upload_task(void *arg)
 
 void ss_rec_start(void)
 {
-    if (g_rec.started) return;
+    if (s_rec_started) return;
     memset(&g_rec, 0, sizeof(g_rec));
     ss_recmode_defaults(&g_rec.cfg);
     g_rec.sub = VIDEO_HUB_INVALID_SUBSCRIBER_ID;
@@ -1014,9 +1020,9 @@ void ss_rec_start(void)
     ss_recindex_init(&g_rec.ix, NULL, 0, grow);
     uint8_t rst = 0;
     if (storage_nvs_read(NVS_USER, REC_NVS_RESET, &rst, sizeof(rst)) == (int)sizeof(rst) && rst == 1) g_rec.reset_pending = true;
-    g_rec.qmx = osMutexNew(NULL);
-    g_rec.ixmx = osMutexNew(NULL);
-    if (!g_rec.qmx || !g_rec.ixmx) { LOG_SVC_ERROR("SiteSentry recording: init failed"); return; }
+    if (!s_qmx) s_qmx = osMutexNew(NULL);    /* kept over a stop and start */
+    if (!s_ixmx) s_ixmx = osMutexNew(NULL);
+    if (!s_qmx || !s_ixmx) { LOG_SVC_ERROR("SiteSentry recording: init failed"); return; }
     g_rec.running = true;
     osThreadAttr_t wa = { .name = "ss_rec", .stack_size = REC_TASK_STACK, .stack_mem = rec_wstack,
                           .priority = osPriorityLow2 };   /* above uploads, below detection and the encoder */
@@ -1029,24 +1035,24 @@ void ss_rec_start(void)
         LOG_SVC_ERROR("SiteSentry recording: tasks not started");
         return;
     }
-    g_rec.started = true;
+    s_rec_started = true;
 }
 
 void ss_rec_stop(void)
 {
-    if (!g_rec.started) return;
+    if (!s_rec_started) return;
     g_rec.running = false;
     osThreadJoin(g_rec.wtask);
     osThreadTerminate(g_rec.wtask);
     osThreadJoin(g_rec.utask);
     osThreadTerminate(g_rec.utask);
     if (qlock(osWaitForever)) { free_memory(); qunlock(); }
-    g_rec.started = false;
+    s_rec_started = false;
 }
 
 void ss_rec_set_config(const ss_recmode_cfg_t *cfg)
 {
-    if (!cfg || !g_rec.started) return;
+    if (!cfg || !s_rec_started) return;
     /* 9015: called with the SiteSentry lock held: never waits long; the writer takes it later */
     if (!qlock(REC_LOCK_OTHERS_MS)) {
         g_cfg_next = *cfg;
@@ -1074,7 +1080,7 @@ static void apply_config_locked(const ss_recmode_cfg_t *cfg)
 
 void ss_rec_set_inputs(const ss_rec_inputs_t *in)
 {
-    if (!in || !g_rec.started) return;
+    if (!in || !s_rec_started) return;
     if (qlock(REC_LOCK_OTHERS_MS)) {   /* 9015: bounded (the SiteSentry task) */
         g_rec.in = *in;
         g_rec.have_in = true;
@@ -1084,7 +1090,7 @@ void ss_rec_set_inputs(const ss_rec_inputs_t *in)
 
 void ss_rec_detection(uint8_t classes, uint8_t peak_pct)
 {
-    if (!g_rec.started || !classes || !qlock(50)) return;
+    if (!s_rec_started || !classes || !qlock(50)) return;
     bool was = g_rec.q.state == SS_RECQ_RECORDING;
     ss_recq_detect(&g_rec.q, (uint32_t)rtc_get_uptime_ms(), classes, peak_pct);
     bool now = g_rec.q.state == SS_RECQ_RECORDING;
@@ -1094,25 +1100,25 @@ void ss_rec_detection(uint8_t classes, uint8_t peak_pct)
 
 uint8_t ss_rec_state_code(void)
 {
-    return g_rec.started ? (uint8_t)g_rec.q.state : 0;
+    return s_rec_started ? (uint8_t)g_rec.q.state : 0;
 }
 
 bool ss_rec_watching(void)
 {
-    return g_rec.started && g_rec.q.state != SS_RECQ_OFF;
+    return s_rec_started && g_rec.q.state != SS_RECQ_OFF;
 }
 
 ss_sd_status_t ss_rec_sd_status(bool *card_in)
 {
     if (card_in) *card_in = sd_is_media_open() ? true : false;
     if (!sd_is_media_open()) return sd_is_detected() ? SS_SD_ERROR : SS_SD_MISSING;
-    return g_rec.mounted ? g_rec.sd : SS_SD_UNKNOWN;
+    return s_rec_started && g_rec.mounted ? g_rec.sd : SS_SD_UNKNOWN;   /* 9017: g_rec only once started */
 }
 
 void ss_rec_build_upload(cJSON *root, ss_rec_sent_t *sent)
 {
     if (sent) memset(sent, 0, sizeof(*sent));
-    if (!g_rec.started || !root || !ilock_for(REC_LOCK_OTHERS_MS)) return;   /* 9015: bounded (uploads) */
+    if (!s_rec_started || !root || !ilock_for(REC_LOCK_OTHERS_MS)) return;   /* 9015: bounded (uploads) */
     if (g_rec.ix_ready && g_rec.mounted && g_rec.sd != SS_SD_MISSING) ss_recindex_add_to_upload(&g_rec.ix, root, sent);
     if (g_rec.reset_pending) {   /* us-v4.3.1-16: the card was formatted: every recording is gone */
         cJSON_AddTrueToObject(root, "recordings_reset");
@@ -1147,7 +1153,7 @@ void ss_rec_build_upload(cJSON *root, ss_rec_sent_t *sent)
 
 void ss_rec_upload_done(const ss_rec_sent_t *sent)
 {
-    if (!g_rec.started || !sent || !ilock_for(REC_LOCK_OTHERS_MS)) return;   /* 9015: bounded; sent again next time */
+    if (!s_rec_started || !sent || !ilock_for(REC_LOCK_OTHERS_MS)) return;   /* 9015: bounded; sent again next time */
     static uint8_t jr[2 * SS_REC_REPORT_MAX * SS_RECJ_BYTES] IN_PSRAM;
     uint32_t n = ss_recindex_confirm(&g_rec.ix, sent, jr, 2 * SS_REC_REPORT_MAX);
     if (n && g_rec.ix_ready && g_rec.mounted && card_ok()) (void)ss_recj_append(&g_ops, jr, n);
@@ -1168,12 +1174,12 @@ bool ss_rec_has_status(void)
 {
     /* 9014: a card the camera does not use (dead, left alone, held in recovery) is always reported */
     /* us-v4.3.1-16: always (record_mode and sd on every upload), so the portal sees why a card is not used */
-    return g_rec.started;
+    return s_rec_started;
 }
 
 void ss_rec_status_json(cJSON *st)
 {
-    if (!st || !g_rec.started) return;
+    if (!st || !s_rec_started) return;
     cJSON_AddStringToObject(st, "record_mode", ss_recmode_name(g_rec.cfg.mode));
     ss_rec_inputs_t in;
     bool recording = false;

@@ -181,7 +181,7 @@ bool ss_wdg_feed_ok(uint32_t now_ms, bool supervised, uint32_t last_pass_ms);
 /* ---------- the hang report (kept in NVS across the restart) ---------- */
 
 #define SS_HANG_MAGIC   0x474e4148u   /* "HANG" */
-#define SS_HANG_STACKS  8
+#define SS_HANG_STACKS  9   /* us-v4.3.1-17: web_server added */
 
 typedef enum {
     SS_RESTART_NONE = 0,
@@ -192,6 +192,7 @@ typedef enum {
     SS_RESTART_LOCKUP,           /* "lockup": the CPU locked up */
     SS_RESTART_TEST,             /* "test": the serial console's sitesentry_stall */
     SS_RESTART_NO_ATTEMPT,       /* "checkin_not_attempted" (9015) */
+    SS_RESTART_FAULT,            /* "fault" (us-v4.3.1-17): a fault handler restarted the camera at once */
 } ss_restart_t;
 
 const char *ss_restart_name(ss_restart_t r);
@@ -219,7 +220,7 @@ typedef struct {
     uint32_t holder_s;           /* the SiteSentry task's last pass, seconds before */
     uint32_t crc;
 } ss_hang_t;
-#define SS_HANG_VERSION 2
+#define SS_HANG_VERSION 3   /* us-v4.3.1-17: 9 stacks */
 
 /** Fixed-size encoding with a CRC (what is written to NVS). */
 #define SS_HANG_BYTES sizeof(ss_hang_t)
@@ -230,7 +231,7 @@ void ss_hang_detail(const ss_hang_t *h, char *out, size_t n);
 
 /**
  * The reset cause from the RCC reset flags when no report was kept: the IWDG, a brown-out or a
- * CPU lock-up (a hard fault shows as the IWDG: the handler waits forever). Power-on, the reset
+ * CPU lock-up (from us-v4.3.1-17 a fault restarts at once: ss_restart_with_crumb). Power-on, the reset
  * pin, software resets and leaving low power are not unexpected: SS_RESTART_NONE.
  */
 ss_restart_t ss_restart_from_flags(bool iwdg, bool wwdg, bool brownout, bool lockup);
@@ -273,21 +274,27 @@ bool ss_slot_sitesentry_ok(const ss_sup_slot_t *s, uint32_t now_ms);
 
 /**
  * Written once a second by a ThreadX timer (the highest priority, so it runs while tasks starve)
- * and by the fault handlers; read at the next start. 12 words, so it fits TAMP BKP20R to BKP31R.
+ * and by the fault handlers; read at the next start. Words 0 to 11 are TAMP BKP20R to BKP31R
+ * (9015); us-v4.3.1-17 adds words 12 to 19 in BKP12R to BKP19R: the fault's BFAR, MMFAR, HFSR
+ * and the stacked r0 to r3 and r12 (the mutex pointer of the 2 Dec fault was in r0).
  */
 #define SS_CRUMB_MAGIC   0x53534231u   /* "SSB1" */
-#define SS_CRUMB_WORDS   12
+#define SS_CRUMB_WORDS   20
 typedef struct {
     uint32_t magic;
     uint32_t up_s;               /* uptime at the last tick */
     uint32_t wdg_s;              /* wdgTask last ran its loop (uptime s, 0 never) */
     uint32_t sup_s;              /* the supervisor's last pass (uptime s, 0 never) */
-    char hog[16];                /* the ready task above wdgTask while wdgTask was late ("" none) */
+    char hog[16];                /* the ready task above wdgTask while wdgTask was late ("" none);
+                                    with a fault: the task that was running */
     uint32_t info;               /* bits 0-7 the hog's ThreadX priority, 8-15 seconds wdgTask was late
                                     (capped 255), 16-23 fault kind (0 none), bit 24 fault */
     uint32_t fault_cfsr;
     uint32_t fault_pc;
     uint32_t fault_lr;
+    /* us-v4.3.1-17 */
+    uint32_t fault_bfar, fault_mmfar, fault_hfsr;
+    uint32_t r0, r1, r2, r3, r12;
 } ss_crumb_t;
 
 #define SS_FAULT_HARD     1
@@ -304,6 +311,23 @@ void ss_crumb_from_words(ss_crumb_t *c, const uint32_t w[SS_CRUMB_WORDS]);
  *  wdgTask kept from running for 17 s by sl_net (priority 9)" or "... a hard fault stopped the
  *  processor in ss_rec at pc 0x..., lr 0x..., cfsr 0x...". */
 void ss_crumb_detail(const ss_crumb_t *c, char *out, size_t n);
+/** us-v4.3.1-17: the breadcrumb shows a fault (it restarted the camera at once). */
+bool ss_crumb_is_fault(const ss_crumb_t *c);
+/** us-v4.3.1-17: the breadcrumb shows a fault in the task named (e.g. "web_server"). */
+bool ss_crumb_fault_in(const ss_crumb_t *c, const char *task);
+/** us-v4.3.1-17: why this start happened, given the reset flags' answer and the breadcrumb: a
+ *  fault breadcrumb makes a software reset, the watchdog or a lock-up "fault" (a brown-out or a
+ *  power-on stays what it was). */
+ss_restart_t ss_restart_with_crumb(ss_restart_t from_flags, const ss_crumb_t *c);
+/** us-v4.3.1-17: cuts text at "; " into lines of at most max characters (the log keeps 256 bytes
+ *  of a line). Calls put for each line; returns the number of lines. */
+int ss_split_lines(const char *text, size_t max, void (*put)(const char *line, size_t len, void *ctx), void *ctx);
+
+/* us-v4.3.1-17: decide() takes its turn once per start (ss_decide_turn) */
+#define SS_DECIDE_MINE   0   /* this caller decides (it moved 0 to 1) */
+#define SS_DECIDE_WAIT   1   /* another caller is deciding */
+#define SS_DECIDE_DONE   2   /* already decided: nothing to wait for */
+int ss_decide_turn(volatile int *state);
 /** 9014: last_restart for a rollback: { "reason": "rolled_back", "from_version", "to_version",
  *  "cause", "at_uptime_s": null, "detail" }. */
 cJSON *ss_rollback_json(const char *from_version, const char *to_version, ss_restart_t cause);

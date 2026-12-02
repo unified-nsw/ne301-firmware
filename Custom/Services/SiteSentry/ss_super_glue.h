@@ -46,6 +46,13 @@ void ss_super_slot_step(void);
 void ss_super_slot_before_sleep(void);
 /** 9014: this start followed a watchdog, lock-up or supervisor restart (for the start-up guard). */
 bool ss_super_start_was_fault(void);
+/** us-v4.3.1-17: the last start ended with a fault in the web_server task: the SiteSentry web
+ *  endpoints answer 503 for this whole start (the restart also counts toward recovery). */
+bool ss_super_web_blocked(void);
+/** us-v4.3.1-17: the least free stack (bytes) a ThreadX thread has had since it started. */
+uint32_t ss_super_stack_free(void *thread);
+/** us-v4.3.1-17: the same for the web server's task (0 if not found). */
+uint32_t ss_super_web_stack_free(void);
 
 /** Webhook task: adds sitesentry.last_restart once after a start; *sent notes it was added. */
 void ss_super_add_to_status(cJSON *st, bool *sent);

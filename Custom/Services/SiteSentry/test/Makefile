@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 slot cardfault wakestall osdorder sdfmt
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 super9016 slot cardfault wakestall osdorder sdfmt psram psram9016 psramsites
 all: test
-test: arming proto osd osdsites checkin clip clipmp4 live wake venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 slot cardfault wakestall osdorder sdfmt tls chains rtmps wakee2e
+test: arming proto osd osdsites checkin clip clipmp4 live wake venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 super9016 slot cardfault wakestall osdorder sdfmt psram psram9016 psramsites tls chains rtmps wakee2e
 
 $(B):
 	@mkdir -p $(B)
@@ -232,6 +232,31 @@ $(B)/super9014_test: super_test.c $(SS)/ss_super.c $(SS)/ss_super.h | $(B)
 super9014: $(B)/super9014_test
 	@if $(B)/super9014_test > $(B)/super9014.log; then echo "FAIL: 9014's rules passed the hung-from-start checks"; exit 1; \
 	else grep -c "^  FAIL" $(B)/super9014.log | xargs -I{} echo "9014's rules fail {} hung-from-start checks, as they must (the 2 Dec 9014 bench reproduced)"; fi
+
+# us-v4.3.1-17: decide() with 9016's turn-taking must fail (the 2 Dec 3000 ms warnings reproduced)
+$(B)/super9016_test: super_test.c $(SS)/ss_super.c $(SS)/ss_super.h | $(B)
+	@$(CC) $(CFLAGS) -DSUPER_AS_9016 -I$(SS) -I$(CJSON_DIR) super_test.c $(SS)/ss_super.c $(CJSON_DIR)/cJSON.c -lm -o $@
+
+super9016: $(B)/super9016_test
+	@if $(B)/super9016_test > $(B)/super9016.log; then echo "FAIL: 9016's decide() passed the once-per-start checks"; exit 1; \
+	else grep -c "^  FAIL" $(B)/super9016.log | xargs -I{} echo "9016's decide() fails {} once-per-start checks, as it must (the 2 Dec warnings reproduced)"; fi
+
+# us-v4.3.1-17: the web page and stale PSRAM (the 2 Dec web_server hard fault)
+$(B)/psram_test: psram_test.c | $(B)
+	@$(CC) $(CFLAGS) psram_test.c -o $@
+
+$(B)/psram9016_test: psram_test.c | $(B)
+	@$(CC) $(CFLAGS) -DPSRAM_AS_9016 psram_test.c -o $@
+
+psram: $(B)/psram_test
+	@$(B)/psram_test
+
+psram9016: $(B)/psram9016_test
+	@if $(B)/psram9016_test > $(B)/psram9016.log; then echo "FAIL: 9016's rules passed the PSRAM start-up checks"; exit 1; \
+	else grep -c "^  FAIL" $(B)/psram9016.log | xargs -I{} echo "9016's rules fail {} PSRAM start-up checks, as they must (the 2 Dec fault's path reproduced)"; fi
+
+psramsites:
+	@sh psram_sites.sh $(ROOT)
 
 # ---------- live video on demand (live_stream, us-v4.3.1-6) ----------
 $(B)/live_test: live_test.c $(PROTO_DEPS) | $(B)

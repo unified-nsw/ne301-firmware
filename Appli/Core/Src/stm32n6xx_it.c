@@ -57,49 +57,8 @@
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-/* Fault-frame dump shared by HardFault/MemManage handlers.
- *
- * Both parameters arrive from the naked handler wrapper: at naked entry LR
- * still holds the real EXC_RETURN and SP still points at the top of the
- * hardware-stacked fault frame. Every C-level way of getting them after the
- * fact is broken -- `__asm("lr")` in the handler reads a clobbered code
- * address, scanning the handler stack finds the scanner's own locals first
- * (isr-mode test: deterministic false 0xfffffffd), and once the C bodies run,
- * their prologues have pushed frames BELOW the hardware frame so __get_MSP()
- * no longer lands on it either (isr-mode test: printed its own locals).
- *
- * Frame location: thread-mode fault (EXC_RETURN bit2 set) stacked onto PSP,
- * which nothing else touches -> frame at [PSP]. Handler-mode fault stacked
- * onto MSP at SP-at-entry -> frame at [entry_sp]. Dump that frame plus the
- * other stack's frame as [alt] so a bad frame still leaves the real one. */
-static void fault_dump_frames(uint32_t exc_return, uint32_t entry_sp)
-{
-  uint32_t psp = __get_PSP();
-  uint32_t *sps[2];
-  int i;
-
-  sps[0] = (uint32_t *)((exc_return & 0x4u) ? psp : entry_sp);
-  sps[1] = (uint32_t *)((exc_return & 0x4u) ? entry_sp : psp);
-  printf("  EXC_RETURN=0x%08lx (MSP=0x%08lx PSP=0x%08lx)\r\n",
-         exc_return, __get_MSP(), psp);
-
-  for (i = 0; i < 2; i++) {
-    volatile uint32_t *sp = (volatile uint32_t *)sps[i];
-    const char *tag = i ? "  [alt]" : "";
-    int j;
-    printf("%s SP=0x%08lx PC=0x%08lx LR=0x%08lx\r\n", tag, (uint32_t)sp, sp[6], sp[5]);
-    printf("%s R0=0x%08lx R1=0x%08lx R2=0x%08lx R3=0x%08lx\r\n",
-           tag, sp[0], sp[1], sp[2], sp[3]);
-    /* Walk the stack for OCTOSPI-region (0x90xxxxxx) return addresses so
-     * addr2line can resolve frames above the stacked PC/LR. */
-    printf("%s BT:", tag);
-    for (j = 8; j < (i ? 64 : 256); j++) {
-      uint32_t v = sp[j];
-      if ((v >> 24) == 0x90u) printf(" 0x%08lx", (unsigned long)(v & ~1u));
-    }
-    printf("\r\n");
-  }
-}
+/* us-v4.3.1-17: the fault-frame dump to the console is gone: the handlers keep the frame's
+ * registers in the breadcrumb (ss_crumb_fault) and restart at once. */
 /* USER CODE END 0 */
 
 /* External variables --------------------------------------------------------*/
@@ -168,29 +127,34 @@ extern DMA_HandleTypeDef handle_HPDMA1_Channel8;
   * @brief This function handles Non maskable interrupt.
   */
 /* SiteSentry fork (us-v4.3.1-15): each fault handler first leaves a breadcrumb in the RTC backup
- * registers (what stopped the processor, where), reported after the watchdog restart */
+ * registers (what stopped the processor, where, and the registers), reported at the next start.
+ * us-v4.3.1-17: then it restarts the camera at once. 9015 and 9016 spun until the IWDG (16 s),
+ * printing a frame dump that could itself wait on the console; the breadcrumb says it all. */
 extern void ss_crumb_fault(uint32_t kind, uint32_t exc_return, uint32_t entry_sp);
 
-void NMI_Handler(void)
+__attribute__((noreturn)) static void fault_restart(uint32_t kind, uint32_t exc_return, uint32_t entry_sp)
 {
-  /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
-  ss_crumb_fault(4u, 0xFFFFFFF9u, __get_MSP());
-  printf("NMI_Handler\r\n");
-  /* USER CODE END NonMaskableInt_IRQn 0 */
-  /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
-   while (1)
-  {
-  }
-  /* USER CODE END NonMaskableInt_IRQn 1 */
+  ss_crumb_fault(kind, exc_return, entry_sp);
+  __DSB();
+  NVIC_SystemReset();
+  for (;;) { }
 }
 
-__attribute__((noreturn)) static void hardfault_body(uint32_t exc_return, uint32_t entry_sp)
+__attribute__((noreturn, used)) static void nmi_body(uint32_t exc_return, uint32_t entry_sp)
 {
-  ss_crumb_fault(1u, exc_return, entry_sp);
-  fault_dump_frames(exc_return, entry_sp);
-  printf("HardFault CFSR=0x%08lx BFAR=0x%08lx MMFAR=0x%08lx HFSR=0x%08lx\r\n",
-         SCB->CFSR, SCB->BFAR, SCB->MMFAR, SCB->HFSR);
-  for (;;) { }
+  fault_restart(4u, exc_return, entry_sp);
+}
+
+__attribute__((naked)) void NMI_Handler(void)
+{
+  __asm volatile ("mov r0, lr\n"
+                  "mov r1, sp\n"
+                  "b nmi_body");
+}
+
+__attribute__((noreturn, used)) static void hardfault_body(uint32_t exc_return, uint32_t entry_sp)
+{
+  fault_restart(1u, exc_return, entry_sp);
 }
 
 /**
@@ -199,39 +163,18 @@ __attribute__((noreturn)) static void hardfault_body(uint32_t exc_return, uint32
 __attribute__((naked)) void HardFault_Handler(void)
 {
   /* EXC_RETURN (LR) and fault-frame-top (SP) still live at naked entry --
-   * pass them on before the C prologue can clobber them (fault_dump_frames). */
+   * pass them on before the C prologue can clobber them. */
   __asm volatile ("mov r0, lr\n"
                   "mov r1, sp\n"
                   "b hardfault_body");
 }
 
-__attribute__((noreturn)) static void memmanage_body(uint32_t exc_return, uint32_t entry_sp)
+__attribute__((noreturn, used)) static void memmanage_body(uint32_t exc_return, uint32_t entry_sp)
 {
-  volatile uint32_t cfsr  = SCB->CFSR;
-  volatile uint32_t mmfar = SCB->MMFAR;
-  uint32_t mmfsr = cfsr & 0xFFU;   /* low byte of CFSR = MMFSR */
-  ss_crumb_fault(2u, (mmfsr & ((1U << 4) | (1U << 3))) ? 0u : exc_return, (mmfsr & ((1U << 4) | (1U << 3))) ? 0u : entry_sp);
+  uint32_t mmfsr = SCB->CFSR & 0xFFU;   /* low byte of CFSR = MMFSR */
+  /* a stacking fault (MSTKERR/MUNSTKERR): the stacked frame was never stored */
   int stacking_ok = ((mmfsr & ((1U << 4) | (1U << 3))) == 0U);
-
-  if (stacking_ok)
-    fault_dump_frames(exc_return, entry_sp);
-
-  printf("MemManage CFSR=0x%08lx MMFAR=0x%08lx\r\n", cfsr, mmfar);
-
-  /* MSP stack-guard (region 1, [&_sstack, &_sstack+0x100)): a faulting access
-   * whose address lands in this band is the sentinel catching MSP overflow
-   * into the newlib heap. Needs MMARVALID (MMFSR bit7) for a meaningful MMFAR. */
-  extern uint32_t _sstack;
-  if ((mmfsr & (1U << 7)) &&
-      mmfar >= (uint32_t)&_sstack && mmfar < (uint32_t)&_sstack + 0x100U)
-    printf("  *** MSP STACK GUARD TRIP (overflow into heap) ***\r\n");
-
-  /* Stacked frame is valid unless a stacking fault (MSTKERR/MUNSTKERR) means it
-   * was never stored. PRIV_RO keeps reads of the guard band non-faulting. */
-  if (!stacking_ok)
-    printf("  (stacking fault: stacked frame unreliable)\r\n");
-
-  for (;;) { }
+  fault_restart(2u, stacking_ok ? exc_return : 0u, stacking_ok ? entry_sp : 0u);
 }
 
 /**
@@ -239,58 +182,39 @@ __attribute__((noreturn)) static void memmanage_body(uint32_t exc_return, uint32
   */
 __attribute__((naked)) void MemManage_Handler(void)
 {
-  /* EXC_RETURN (LR) and fault-frame-top (SP) still live at naked entry --
-   * pass them on before the C prologue can clobber them (fault_dump_frames). */
   __asm volatile ("mov r0, lr\n"
                   "mov r1, sp\n"
                   "b memmanage_body");
 }
 
+__attribute__((noreturn, used)) static void busfault_body(uint32_t exc_return, uint32_t entry_sp)
+{
+  fault_restart(3u, exc_return, entry_sp);
+}
+
 /**
   * @brief This function handles Prefetch fault, memory access fault.
   */
-void BusFault_Handler(void)
+__attribute__((naked)) void BusFault_Handler(void)
 {
-  /* USER CODE BEGIN BusFault_IRQn 0 */
-  ss_crumb_fault(3u, 0xFFFFFFF9u, __get_MSP());
-  printf("BusFault_Handler\r\n");
-  /* USER CODE END BusFault_IRQn 0 */
-  while (1)
-  {
-    /* USER CODE BEGIN W1_BusFault_IRQn 0 */
-    /* USER CODE END W1_BusFault_IRQn 0 */
-  }
+  __asm volatile ("mov r0, lr\n"
+                  "mov r1, sp\n"
+                  "b busfault_body");
 }
 
-// /**
-//   * @brief This function handles Undefined instruction or illegal state.
-//   */
-// void UsageFault_Handler(void)
-// {
-//   /* USER CODE BEGIN UsageFault_IRQn 0 */
-//   printf("UsageFault_Handler\r\n");
-//   /* USER CODE END UsageFault_IRQn 0 */
-//   while (1)
-//   {
-//     /* USER CODE BEGIN W1_UsageFault_IRQn 0 */
-//     /* USER CODE END W1_UsageFault_IRQn 0 */
-//   }
-// }
+__attribute__((noreturn, used)) static void securefault_body(uint32_t exc_return, uint32_t entry_sp)
+{
+  fault_restart(5u, exc_return, entry_sp);
+}
 
 /**
   * @brief This function handles Secure fault.
   */
-void SecureFault_Handler(void)
+__attribute__((naked)) void SecureFault_Handler(void)
 {
-  /* USER CODE BEGIN SecureFault_IRQn 0 */
-  ss_crumb_fault(5u, 0xFFFFFFF9u, __get_MSP());
-  printf("SecureFault_Handler\r\n");
-  /* USER CODE END SecureFault_IRQn 0 */
-  while (1)
-  {
-    /* USER CODE BEGIN W1_SecureFault_IRQn 0 */
-    /* USER CODE END W1_SecureFault_IRQn 0 */
-  }
+  __asm volatile ("mov r0, lr\n"
+                  "mov r1, sp\n"
+                  "b securefault_body");
 }
 
 /**

@@ -490,7 +490,18 @@ static aicam_result_t video_camera_capture_frame_zero_copy(video_camera_node_dat
             device_ioctl(data->camera_dev, CAM_CMD_UNLOCK_PIPE1_BUFFER, 
                         camera_buffer_with_frame_id.buffer, 0);
         } else {
-            LOG_CORE_WARN("Failed to lock camera buffer for AI drawing: %d", result);
+            /* SiteSentry fork (us-v4.3.1-17): -6 (busy) means another reader still holds this
+             * frame (owner_count above 1), so the boxes are left off this one frame. Harmless,
+             * but it filled the log about once a second: now one line a minute with the count. */
+            static uint32_t busy_n, busy_ms;
+            busy_n++;
+            uint32_t t = osKernelGetTickCount();
+            if (busy_ms == 0 || t - busy_ms >= 60000u) {
+                LOG_CORE_WARN("AI boxes left off %lu frames since the last such line (camera buffer busy, %d)",
+                              (unsigned long)busy_n, result);
+                busy_n = 0;
+                busy_ms = t ? t : 1u;
+            }
         }
     }
     

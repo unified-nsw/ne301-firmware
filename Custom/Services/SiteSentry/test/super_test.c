@@ -608,6 +608,102 @@ static void test_crumb(void)
     EXPECT(strstr(d, "interrupts or the scheduler stopped") != NULL);
 }
 
+/* ---------- us-v4.3.1-17: decide() once per start, the 20 word breadcrumb, fault restarts ---------- */
+
+#ifdef SUPER_AS_9016
+/* 9014 to 9016: an exchange that writes 1 even over "done" (2) */
+static int turn_9016(volatile int *state)
+{
+    int was = __atomic_exchange_n((int *)state, 1, __ATOMIC_ACQ_REL);
+    return was == 0 ? SS_DECIDE_MINE : SS_DECIDE_WAIT;   /* 9015/9016 waited for any non-zero */
+}
+#define TURN turn_9016
+#else
+#define TURN ss_decide_turn
+#endif
+
+static void test_decide_turn(void)
+{
+    printf("== The restart count is read once per start, and later callers never wait (us-v4.3.1-17) ==\n");
+    volatile int st = 0;
+    IT("the first caller decides");
+    EXPECT(TURN(&st) == SS_DECIDE_MINE && st == 1);
+    IT("a caller while it decides waits");
+    EXPECT(TURN(&st) == SS_DECIDE_WAIT && st == 1);
+    __atomic_store_n((int *)&st, 2, __ATOMIC_RELEASE);
+    IT("after it is done, every later caller returns at once (9016 waited 3 s each: 310 warnings on 2 Dec)");
+    int waits = 0;
+    for (int i = 0; i < 100; i++) if (TURN(&st) != SS_DECIDE_DONE) waits++;
+    EXPECT(waits == 0);
+    IT("done stays done (9016 wrote 1 over it)");
+    EXPECT(st == 2);
+}
+
+struct lines { int n; size_t longest; char all[600]; };
+static void put_line(const char *line, size_t len, void *ctx)
+{
+    struct lines *l = (struct lines *)ctx;
+    l->n++;
+    if (len > l->longest) l->longest = len;
+    size_t at = strlen(l->all);
+    snprintf(l->all + at, sizeof(l->all) - at, "%.*s|", (int)len, line);
+}
+
+static void test_crumb_17(void)
+{
+    printf("== The fault breadcrumb carries every register, in short lines (us-v4.3.1-17) ==\n");
+    ss_crumb_t c, back;
+    uint32_t w[SS_CRUMB_WORDS];
+    char d[400];
+    memset(&c, 0, sizeof(c));
+    c.magic = SS_CRUMB_MAGIC; c.up_s = 14; c.wdg_s = 14; c.sup_s = 13;
+    strncpy(c.hog, "web_server", sizeof(c.hog));
+    c.info = (1u << 24) | ((uint32_t)SS_FAULT_HARD << 16);
+    c.fault_pc = 0x90191506u; c.fault_lr = 0x9008a1c3u; c.fault_cfsr = 0x00008200u;
+    c.fault_bfar = 0xa5a5a5a5u; c.fault_mmfar = 0xa5a5a5a5u; c.fault_hfsr = 0x40000000u;
+    c.r0 = 0xa5a5a5a5u; c.r1 = 2000u; c.r2 = 3u; c.r3 = 0xa5a5a5a5u; c.r12 = 0x12u;
+    IT("20 words, in and out unchanged");
+    ss_crumb_to_words(&c, w);
+    ss_crumb_from_words(&back, w);
+    EXPECT(SS_CRUMB_WORDS == 20 && memcmp(&c, &back, sizeof(c)) == 0);
+    IT("the detail names pc, lr, cfsr, hfsr, bfar, mmfar and r0 to r3, r12");
+    ss_crumb_detail(&back, d, sizeof(d));
+    printf("  detail: %s\n", d);
+    EXPECT(strstr(d, "in web_server") && strstr(d, "pc 0x90191506") && strstr(d, "lr 0x9008a1c3") && strstr(d, "cfsr 0x00008200") &&
+           strstr(d, "hfsr 0x40000000") && strstr(d, "bfar 0xa5a5a5a5") && strstr(d, "mmfar 0xa5a5a5a5") && strstr(d, "r0 0xa5a5a5a5") &&
+           strstr(d, "r1 0x000007d0") && strstr(d, "r3 0xa5a5a5a5") && strstr(d, "r12 0x00000012"));
+    EXPECT(!strstr(d, "\xe2\x80\x94") && !strstr(d, "\xe2\x80\x93"));
+    IT("logged in lines of at most 100 characters, cut at \"; \", nothing lost (9016 lost the lr)");
+    struct lines l;
+    memset(&l, 0, sizeof(l));
+    int n = ss_split_lines(d, 100, put_line, &l);
+    printf("  lines: %s\n", l.all);
+    EXPECT(n >= 4 && l.longest <= 100 && strstr(l.all, "lr 0x9008a1c3") && strstr(l.all, "r12 0x00000012"));
+    /* the log keeps 256 bytes of a line: the prefix is under 90 */
+    EXPECT(l.longest + 90 < 256);
+    IT("a fault in web_server is told apart from one elsewhere");
+    EXPECT(ss_crumb_is_fault(&c) && ss_crumb_fault_in(&c, "web_server") && !ss_crumb_fault_in(&c, "sitesentry"));
+    IT("a fault restart (now a software reset) is \"fault\", not none");
+    EXPECT(ss_restart_with_crumb(SS_RESTART_NONE, &c) == SS_RESTART_FAULT);
+    EXPECT(ss_restart_with_crumb(SS_RESTART_WATCHDOG, &c) == SS_RESTART_FAULT);
+    EXPECT(ss_restart_with_crumb(SS_RESTART_BROWNOUT, &c) == SS_RESTART_BROWNOUT);
+    EXPECT(strcmp(ss_restart_name(SS_RESTART_FAULT), "fault") == 0);
+    IT("a timer breadcrumb (no fault) leaves the reason alone");
+    ss_crumb_t t = c;
+    t.info = 0;
+    EXPECT(ss_restart_with_crumb(SS_RESTART_NONE, &t) == SS_RESTART_NONE && !ss_crumb_fault_in(&t, "web_server"));
+    IT("fault restarts count toward recovery: two in a row is recovery");
+    uint8_t k = ss_loop_count_after_start(0, SS_RESTART_FAULT);
+    k = ss_loop_count_after_start(k, SS_RESTART_FAULT);
+    EXPECT(k == 2 && ss_loop_recovery(k));
+    IT("last_restart for a fault says so");
+    cJSON *j = ss_last_restart_json(SS_RESTART_FAULT, NULL);
+    cJSON *r = j ? cJSON_GetObjectItem(j, "reason") : NULL;
+    cJSON *dt = j ? cJSON_GetObjectItem(j, "detail") : NULL;
+    EXPECT(r && cJSON_IsString(r) && strcmp(r->valuestring, "fault") == 0 && dt && strstr(dt->valuestring, "restarted at once"));
+    cJSON_Delete(j);
+}
+
 int main(void)
 {
     test_stalls();
@@ -620,6 +716,8 @@ int main(void)
     test_hang_from_start();
     test_attempt_rule();
     test_crumb();
+    test_decide_turn();
+    test_crumb_17();
     if (failures) { printf("%d of %d hang recovery checks FAILED\n", failures, checks); return 1; }
     printf("All %d hang recovery checks passed\n", checks);
     return 0;
