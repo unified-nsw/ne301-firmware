@@ -68,6 +68,13 @@ void ss_capture_named(aicam_capture_trigger_t trigger, const char *image_id);
 /** True while a detect burst's photos are being taken and uploaded (a clip upload waits). */
 aicam_bool_t ss_burst_active(void);
 
+/** us-v4.3.1-13, hang recovery (no lock): uploads answered 2xx since the start. */
+uint32_t ss_service_contacts(void);
+/** us-v4.3.1-13: regular check-ins are running (no lock). */
+bool ss_service_checkins_on(void);
+/** us-v4.3.1-13: the last check-in's result and how long ago (false when none yet; no lock). */
+bool ss_service_checkin_info(bool *ok, uint32_t *ago_s);
+
 /** Asks the SiteSentry task for a check-in within a second or so (a clip is ready or uploaded). */
 void ss_service_checkin_soon(void);
 

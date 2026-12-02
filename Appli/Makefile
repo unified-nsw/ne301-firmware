@@ -231,6 +231,13 @@ C_SOURCES += ../Custom/Services/SiteSentry/ss_venc.c
 C_SOURCES += ../Custom/Services/SiteSentry/ss_image.c
 C_SOURCES += ../Custom/Services/SiteSentry/ss_image_isp.c
 C_SOURCES += ../Custom/Services/SiteSentry/ss_image_glue.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_recmode.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_recmp4.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_recindex.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_recfs.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_rec_glue.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_super.c
+C_SOURCES += ../Custom/Services/SiteSentry/ss_super_glue.c
 C_SOURCES += ../Custom/Services/Upload/upload_coordinator.c
 C_SOURCES += ../Custom/Services/System/system_service.c
 # video_stream_hub moved to Core/Video
@@ -661,6 +668,11 @@ C_DEFS += -DTX_ENABLE_STACK_CHECKING
 
 # FileX
 C_DEFS += -DFX_ENABLE_EXFAT=1
+# SiteSentry fork (us-v4.3.1-13): FileX's fault tolerance (a log of every FAT, bitmap and directory
+# change on the card, finished or undone when it is next opened), turned on in sd_file.c; without
+# it a power cut while recording could leave a card FileX could not read (docs/SITESENTRY.md)
+C_DEFS += -DFX_ENABLE_FAULT_TOLERANT
+C_DEFS += -DFX_FAULT_TOLERANT
 
 # USBX
 C_DEFS += -DUX_INCLUDE_USER_DEFINE_FILE

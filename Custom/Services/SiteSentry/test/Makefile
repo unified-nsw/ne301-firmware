@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc image awb imagesites
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super osdorder
 all: test
-test: arming proto osd osdsites checkin clip clipmp4 live wake venc image awb imagesites tls chains rtmps wakee2e
+test: arming proto osd osdsites checkin clip clipmp4 live wake venc image awb imagesites rec recfs recmp4 recsites super osdorder tls chains rtmps wakee2e
 
 $(B):
 	@mkdir -p $(B)
@@ -99,8 +99,8 @@ rtmps: $(B)/rtmps_test
 	@sh rtmps_e2e.sh $(B)/rtmps_test $(B)/rtmps
 
 # ---------- patch 2: reply commands and acks ----------
-PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(SS)/ss_live.c $(SS)/ss_wake.c $(SS)/ss_tls_why.c $(SS)/ss_venc.c $(SS)/ss_image.c $(CJSON_DIR)/cJSON.c
-PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_tls_why.h $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h $(SS)/ss_live.h $(SS)/ss_wake.h $(SS)/ss_venc.h $(SS)/ss_image.h
+PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(SS)/ss_live.c $(SS)/ss_wake.c $(SS)/ss_tls_why.c $(SS)/ss_venc.c $(SS)/ss_image.c $(SS)/ss_recmode.c $(SS)/ss_mp4.c $(CJSON_DIR)/cJSON.c
+PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_tls_why.h $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h $(SS)/ss_live.h $(SS)/ss_wake.h $(SS)/ss_venc.h $(SS)/ss_image.h $(SS)/ss_recmode.h $(SS)/ss_recindex.h $(SS)/ss_mp4.h
 
 $(B)/proto_test: proto_test.c $(PROTO_DEPS) | $(B)
 	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) proto_test.c $(PROTO_SRCS) -lm -o $@
@@ -123,7 +123,7 @@ checkin: $(B)/checkin_test
 	@$(B)/checkin_test
 
 # ---------- alarm clips: recorder, clip list, set_clips, MP4 muxer ----------
-CLIP_SRCS := $(SS)/ss_clip.c $(SS)/ss_mp4.c $(PROTO_SRCS)
+CLIP_SRCS := $(SS)/ss_clip.c $(PROTO_SRCS)
 CLIP_DEPS := $(CLIP_SRCS) $(SS)/ss_clip.h $(SS)/ss_mp4.h $(PROTO_DEPS)
 
 $(B)/clip_test: clip_test.c $(CLIP_DEPS) | $(B)
@@ -135,6 +135,62 @@ clip: $(B)/clip_test
 # clips from a real H.264 stream, checked with ffprobe and decoded with ffmpeg (skipped without them)
 clipmp4: $(B)/clip_test
 	@sh clip_mp4.sh $(B)/clip_test $(B)/clip
+
+# ---------- Recording mode (set_record_mode, upload_recording, us-v4.3.1-13) ----------
+# rec: the pure rules (the commands, the recorder's state machine, the MP4 and side file, the index).
+REC_SRCS  := $(SS)/ss_recmp4.c $(SS)/ss_recindex.c $(PROTO_SRCS)
+REC_DEPS  := $(REC_SRCS) $(SS)/ss_recmp4.h $(SS)/ss_recindex.h $(PROTO_DEPS)
+
+$(B)/rec_test: rec_test.c $(REC_DEPS) | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) rec_test.c $(REC_SRCS) -lm -o $@
+
+rec: $(B)/rec_test
+	@$(B)/rec_test
+
+# recfs: the files on the card, against FileX itself (the camera's copy in Middlewares/ST/filex) on a
+# RAM disk formatted FAT32 and exFAT, with power cuts at every few sector writes. FileX is built for
+# the computer with the camera's 32-bit types (fx_host/fx_host_types.h) and no ThreadX
+# (FX_STANDALONE_ENABLE); exFAT and the fault tolerance on, as Appli/Makefile has them (RECFS_NO_FT=1
+# leaves the fault tolerance off at run time, to show why it is on). Warnings off for FileX, as for mbedTLS.
+FILEX     := $(ROOT)/Middlewares/ST/filex
+FX_FLAGS  := -DFX_STANDALONE_ENABLE -DFX_ENABLE_EXFAT=1 -DFX_ENABLE_FAULT_TOLERANT -DFX_FAULT_TOLERANT -include fx_host/fx_host_types.h -I$(FILEX)/common/inc -I$(FILEX)/ports/generic/inc
+FX_SRCS   := $(wildcard $(FILEX)/common/src/fx_*.c) $(wildcard $(FILEX)/common/src/fxe_*.c)
+FX_OBJS   := $(patsubst $(FILEX)/common/src/%.c,$(B)/filex/%.o,$(FX_SRCS))
+
+$(B)/filex/%.o: $(FILEX)/common/src/%.c fx_host/fx_host_types.h | $(B)
+	@mkdir -p $(B)/filex
+	@$(CC) -std=gnu11 -O1 -w $(FX_FLAGS) -c $< -o $@
+
+RECFS_SRCS := $(SS)/ss_recfs.c $(REC_SRCS)
+$(B)/recfs_test: recfs_test.c recfs_fx.c recfs_fx.h $(SS)/ss_recfs.h $(RECFS_SRCS) $(REC_DEPS) $(FX_OBJS)
+	@$(CC) $(CFLAGS) $(FX_FLAGS) -I$(SS) -I$(CJSON_DIR) recfs_test.c recfs_fx.c $(RECFS_SRCS) $(FX_OBJS) -lm -o $@
+
+recfs: $(B)/recfs_test
+	@$(B)/recfs_test
+
+# recmp4: recordings made from a real H.264 stream by the camera's recorder and writer on a FileX exFAT
+# disk, the upload made from the card file as the camera sends it, and one cut short and recovered;
+# checked with ffprobe, decoded with ffmpeg and compared frame for frame (skipped without them)
+recmp4: $(B)/recfs_test
+	@sh rec_mp4.sh $(B)/recfs_test $(B)/recmp4
+
+# the camera side calls the writer only from its own task, never from the encoder's callback
+recsites:
+	@sh rec_sites.sh $(ROOT)
+
+# ---------- the label on top of the AI boxes (us-v4.3.1-13) ----------
+$(B)/osd_order_test: osd_order_test.c $(PROTO_DEPS) | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) osd_order_test.c $(PROTO_SRCS) -lm -o $@
+
+osdorder: $(B)/osd_order_test
+	@$(B)/osd_order_test
+
+# ---------- hang recovery (us-v4.3.1-13): stall detection, back-off, the report ----------
+$(B)/super_test: super_test.c $(SS)/ss_super.c $(SS)/ss_super.h | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) super_test.c $(SS)/ss_super.c $(CJSON_DIR)/cJSON.c -lm -o $@
+
+super: $(B)/super_test
+	@$(B)/super_test
 
 # ---------- live video on demand (live_stream, us-v4.3.1-6) ----------
 $(B)/live_test: live_test.c $(PROTO_DEPS) | $(B)
@@ -175,6 +231,10 @@ IQ_CUT    = sed -n '/^static const ISP_IQParamTypeDef ISP_IQParamCacheInit_IMX33
 $(B)/iq_camera.inc: $(CAM_IQ_H) | $(B)
 	@$(call IQ_CUT,$<,ISP_IQParamCacheInit_IMX335,$@)
 	@grep -q 'referenceColorTemp' $@ || { echo "the camera's IMX335 tuning was not found in $<"; rm -f $@; exit 1; }
+# us-v4.3.1-13: the OS04C10 tuning, the one the bench camera really runs (docs/SITESENTRY.md, 9013)
+$(B)/iq_os04c10.inc: $(CAM_IQ_H) | $(B)
+	@sed -n '/^static const ISP_IQParamTypeDef ISP_IQParamCacheInit_OS04C10 = {/,/^};/p' $< > $@
+	@grep -q 'referenceColorTemp' $@ || { echo "the camera's OS04C10 tuning was not found in $<"; rm -f $@; exit 1; }
 $(B)/iq_st_judge.inc: $(ISP)/isp_param_conf/imx335_JudgeII_isp_param_conf.h | $(B)
 	@$(call IQ_CUT,$<,IQ_ST_JUDGE,$@)
 $(B)/iq_st_minilbox.inc: $(ISP)/isp_param_conf/imx335_MiniLBox_isp_param_conf.h | $(B)
@@ -205,11 +265,23 @@ $(B)/isp_st/evaluate_up.c: $(ISP_SVCS) | $(B)
 	@grep -q 'Revert gain' $@ || { echo "ISP_SVC_Stats_EvaluateUp was not found in $<"; rm -f $@; exit 1; }
 $(B)/isp_st/evaluate_up.o: $(B)/isp_st/evaluate_up.c
 	@$(CC) -std=gnu11 -O1 -w $(ISP_INC) -c $< -o $@
+# ST's own conversion of a gain to the ISP's shift and multiplier registers and back (what
+# ISP_SVC_ISP_SetGain writes and ISP_SVC_ISP_GetGain reads), cut out of isp_services.c as it is
+$(B)/isp_st/gain_reg.c: $(ISP_SVCS) | $(B)
+	@mkdir -p $(B)/isp_st
+	@{ echo '#include "isp_services.h"'; \
+	   sed -n '/^static void To_Shift_Multiplier(uint32_t Factor, uint8_t \*pShift, uint8_t \*pMultiplier)$$/,/^}/p' $<; \
+	   sed -n '/^static uint32_t From_Shift_Multiplier(uint8_t Shift, uint8_t Multiplier)$$/,/^}/p' $<; \
+	   echo 'uint32_t st_gain_through_registers(uint32_t f) { uint8_t s, m; To_Shift_Multiplier(f, &s, &m); return From_Shift_Multiplier(s, m); }'; } > $@
+	@grep -q 'pMultiplier = ' $@ && grep -q 'ISP_GAIN_PRECISION_FACTOR) / 128' $@ || { echo "ST's gain register conversion was not found in $<"; rm -f $@; exit 1; }
+$(B)/isp_st/gain_reg.o: $(B)/isp_st/gain_reg.c
+	@$(CC) -std=gnu11 -O1 -w $(ISP_INC) -c $< -o $@
 
 $(B)/awb_test: awb_test.c $(SS)/ss_image_isp.c $(SS)/ss_image_isp.h $(PROTO_DEPS) $(B)/iq_camera.inc $(B)/iq_st_judge.inc \
-		$(B)/isp_st/isp_awb_algo.o $(B)/isp_st/isp_algo.o $(B)/isp_st/evaluate_up.o isp_shim/isp_conf.h | $(B)
+		$(B)/iq_os04c10.inc $(B)/isp_st/isp_awb_algo.o $(B)/isp_st/isp_algo.o $(B)/isp_st/evaluate_up.o \
+		$(B)/isp_st/gain_reg.o isp_shim/isp_conf.h | $(B)
 	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) $(ISP_INC) awb_test.c $(SS)/ss_image_isp.c $(PROTO_SRCS) \
-		$(B)/isp_st/isp_awb_algo.o $(B)/isp_st/isp_algo.o $(B)/isp_st/evaluate_up.o -lm -o $@
+		$(B)/isp_st/isp_awb_algo.o $(B)/isp_st/isp_algo.o $(B)/isp_st/evaluate_up.o $(B)/isp_st/gain_reg.o -lm -o $@
 
 awb: $(B)/awb_test
 	@echo "== Automatic white balance on the camera's tuning (us-v4.3.1-12) =="

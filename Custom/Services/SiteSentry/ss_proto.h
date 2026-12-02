@@ -31,6 +31,8 @@
 #include "ss_wake.h"
 #include "ss_venc.h"
 #include "ss_image.h"
+#include "ss_recmode.h"
+#include "ss_recindex.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -62,6 +64,8 @@ typedef enum {
     SS_CMD_SET_WAKE,             /* us-v4.3.1-8: instant wake, the wake server's settings (ss_wake.h) */
     SS_CMD_SET_VIDEO,            /* us-v4.3.1-10: live video quality, standard or hd (ss_venc.h) */
     SS_CMD_SET_IMAGE,            /* us-v4.3.1-11: white balance, anti-flicker, indoor or outdoor (ss_image.h) */
+    SS_CMD_SET_RECORD_MODE,      /* us-v4.3.1-13: clips, recording or off (ss_recmode.h) */
+    SS_CMD_UPLOAD_RECORDING,     /* us-v4.3.1-13: send one recording from the SD card (ss_recmode.h) */
 } ss_cmd_type_t;
 
 /* ---------- patch 5: the site's arming schedule on the camera ---------- */
@@ -204,6 +208,8 @@ typedef struct {
         ss_wake_cfg_t wake;                 /* holds the wake key: wiped after use */
         ss_video_quality_t video;           /* set_video */
         ss_image_cmd_t image;               /* set_image */
+        ss_recmode_cfg_t record_mode;       /* set_record_mode */
+        ss_recup_ref_t upload_recording;    /* upload_recording: the recording; the URL is read from the reply */
     } u;
 } ss_command_t;
 
@@ -256,6 +262,8 @@ typedef struct {
     char ids[SS_PENDING_MAX][SS_ID_LEN];
     uint8_t count;
     ss_clip_sent_t clips;        /* alarm clips reported in the same upload */
+    ss_rec_sent_t rec;           /* us-v4.3.1-13: recordings reported in the same upload */
+    bool last_restart;           /* us-v4.3.1-13: sitesentry.last_restart was in it */
 } ss_sent_t;
 
 void ss_ledger_init(ss_ledger_t *l);

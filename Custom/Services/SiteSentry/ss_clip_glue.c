@@ -12,6 +12,7 @@
 #include "ss_clip.h"
 #include "ss_mp4.h"
 #include "ss_service.h"
+#include "ss_super_glue.h"
 #include "Video/video_stream_hub.h"
 #include "ai_service.h"
 #include "http_client.h"
@@ -271,6 +272,7 @@ static aicam_result_t hub_frame(const video_hub_frame_t *f, void *user)
         uint64_t now = rtc_get_uptime_ms();
         ss_rec_push(&g_clip.rec, f->data, f->size, (uint32_t)now, f->is_keyframe ? true : false);
         g_clip.last_frame_ms = now;
+        ss_super_beat(SS_SUP_VIDEO_CLIPS);   /* us-v4.3.1-13: the encoder is delivering */
         if (f->width && f->height) { g_clip.width = (uint16_t)f->width; g_clip.height = (uint16_t)f->height; }
     }
     osMutexRelease(g_clip.mutex);
@@ -320,10 +322,14 @@ static void subscribe(bool want)
     if (want && g_clip.sub == VIDEO_HUB_INVALID_SUBSCRIBER_ID) {
         if (!video_hub_is_initialized() || !ai_pipeline_is_initialized()) return;
         g_clip.sub = video_hub_subscribe(VIDEO_HUB_SUBSCRIBER_RECORD, hub_frame, NULL, NULL);
-        if (g_clip.sub != VIDEO_HUB_INVALID_SUBSCRIBER_ID) LOG_SVC_INFO("SiteSentry clips: following the live stream");
+        if (g_clip.sub != VIDEO_HUB_INVALID_SUBSCRIBER_ID) {
+            LOG_SVC_INFO("SiteSentry clips: following the live stream");
+            ss_super_busy(SS_SUP_VIDEO_CLIPS, true);   /* us-v4.3.1-13: frames are now expected */
+        }
     } else if (!want && g_clip.sub != VIDEO_HUB_INVALID_SUBSCRIBER_ID) {
         video_hub_unsubscribe(g_clip.sub);
         g_clip.sub = VIDEO_HUB_INVALID_SUBSCRIBER_ID;
+        ss_super_busy(SS_SUP_VIDEO_CLIPS, false);
         LOG_SVC_INFO("SiteSentry clips: stopped following the live stream");
     }
 }

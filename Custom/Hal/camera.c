@@ -563,9 +563,9 @@ static void camera_copy_default_isp_iq(CMW_Sensor_Name_t sensor_id, ISP_IQParamT
     }
 }
 
-/* SiteSentry fork (us-v4.3.1-12): the sensor's built-in tuning as it is, without the set_image
- * setting, for choosing a preset's profile from every profile the tuning has (with wb auto,
- * camera_fill_isp_iq_scene leaves the unmeasured ones out of the white balance list). */
+/* SiteSentry fork (us-v4.3.1-12, -13): the sensor's built-in tuning as it is, without the set_image
+ * setting, for choosing a preset's profiles from every profile the tuning has (with wb auto,
+ * camera_fill_isp_iq_scene changes the white balance list: ss_image_iq_awb_auto). */
 void camera_fill_isp_iq_builtin(ISP_IQParamTypeDef *out_iq)
 {
     if (!out_iq) {
@@ -751,9 +751,9 @@ int camera_apply_isp_iq_runtime(ISP_HandleTypeDef *hIsp, ISP_IQParamTypeDef *iq)
         /* a white balance preset: note its colour temperature as ISP_SetWBRefMode does, for
            GET /api/v1/isp/awb */
         {
-            int p = ss_image_iq_manual_profile(iq);
-            if (p >= 0) {
-                (void)ISP_SVC_Misc_SetWBRefMode(hIsp, iq->AWBAlgo.referenceColorTemp[p]);
+            uint32_t k = ss_image_iq_note_temp(iq);
+            if (k) {
+                (void)ISP_SVC_Misc_SetWBRefMode(hIsp, k);
             }
         }
     } else if (!cached->AWBAlgo.enable) {
@@ -1435,6 +1435,9 @@ static int camera_stop(void *priv)
     return AICAM_OK;
 }
 
+/* SiteSentry fork (us-v4.3.1-13): the ISP lock (see cameraProcess) */
+static osMutexId_t g_isp_mtx;
+
 static void cameraProcess(void *argument)
 {
     camera_t *camera = (camera_t *)argument;
@@ -1483,12 +1486,17 @@ static void cameraProcess(void *argument)
                 }
             }
 #else
-            //osMutexAcquire(camera->mtx_id, osWaitForever);
+            /* SiteSentry fork (us-v4.3.1-13): the ISP's algorithms run under the ISP lock, so the
+               hot-swap (CAM_CMD_APPLY_ISP_IQ) cannot rewrite the tuning cache and ISP blocks while
+               the automatic white balance and exposure are part way through a frame. Stock relied
+               on mtx_id, but this thread never took it (commented out above, as here). Only this
+               lock is taken here, never mtx_id, so the order is always mtx_id then the ISP lock. */
+            if (g_isp_mtx) osMutexAcquire(g_isp_mtx, osWaitForever);
             CMW_CAMERA_Run();
-            //osMutexRelease(camera->mtx_id);
             /* SiteSentry fork (us-v4.3.1-11): frames a second, the image log line, and the preset's
                note for GET /api/v1/isp/awb after a start; in this thread, as the ISP's algorithms */
             ss_image_glue_frame(CMW_CAMERA_GetISPHandle(), (uint32_t)camera->current_frame_id);
+            if (g_isp_mtx) osMutexRelease(g_isp_mtx);
 #endif
         }
         // if (g_camera.current_frame_id % 30 == 0) {
@@ -1972,7 +1980,10 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                     ret = AICAM_ERROR_NOT_FOUND;
                     break;
                 }
+                /* SiteSentry fork (us-v4.3.1-13): with the ISP's algorithms held (see cameraProcess) */
+                if (g_isp_mtx) osMutexAcquire(g_isp_mtx, osWaitForever);
                 ret = camera_apply_isp_iq_runtime(hIsp, (ISP_IQParamTypeDef *)ubuf);
+                if (g_isp_mtx) osMutexRelease(g_isp_mtx);
                 if (ret == AICAM_OK) {
                     memcpy(&camera->isp_iq_param, ubuf, sizeof(ISP_IQParamTypeDef));
                 }
@@ -2073,6 +2084,7 @@ static int camera_init(void *priv)
 
 
     camera->mtx_id = osMutexNew(NULL);
+    if (!g_isp_mtx) g_isp_mtx = osMutexNew(NULL);   /* SiteSentry fork (us-v4.3.1-13) */
     camera->current_frame_id = 0;
     camera->startup_skip_frames = CAMERA_DEFAULT_STARTUP_SKIP_FRAMES;
     camera->sem_init = osSemaphoreNew(1, 0, NULL);

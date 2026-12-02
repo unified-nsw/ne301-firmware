@@ -9,6 +9,7 @@
  * service's lock, so the two can never wait for each other.
  */
 #include "ss_wake_glue.h"
+#include "ss_super_glue.h"
 #include "ss_wake.h"
 #include "ss_wake_mqtt.h"
 #include "ss_service.h"
@@ -106,8 +107,10 @@ static void wake_task(void *arg)
     ss_wake_state_t shown = SS_WAKE_OFF;
     char shown_reason[SS_WAKE_REASON_LEN] = "";
 
+    ss_super_busy(SS_SUP_WAKE, true);   /* us-v4.3.1-13: hang recovery watches this loop */
     while (g_wg.running) {
         (void)osSemaphoreAcquire(g_wg.poke, WAKE_POLL_MS);
+        ss_super_beat(SS_SUP_WAKE);
         if (!g_wg.running) break;
         bool have_key = false;
         if (lock()) { have_key = g_wg.have_key || !g_wg.cfg.enabled; unlock(); }
@@ -187,6 +190,7 @@ void ss_wake_glue_stop(void)
         osThreadTerminate(g_wg.task);
         g_wg.task = NULL;
     }
+    ss_super_busy(SS_SUP_WAKE, false);
 }
 
 ss_wake_state_t ss_wake_glue_state(void)

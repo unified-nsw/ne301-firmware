@@ -27,6 +27,9 @@
 #include "ss_osd_glue.h"
 #include "ss_checkin.h"
 #include "ss_clip_glue.h"
+#include "ss_recmode.h"
+#include "ss_rec_glue.h"           /* us-v4.3.1-13: Recording mode */
+#include "ss_super_glue.h"         /* us-v4.3.1-13: hang recovery */
 #include "ss_live_glue.h"
 #include "ss_wake.h"
 #include "ss_wake_glue.h"
@@ -77,7 +80,9 @@
 
 #define SS_POWER_REFRESH_MS           10000
 
-typedef enum { PROBE_NONE = 0, PROBE_LOOK, PROBE_BURST } probe_state_t;
+/* PROBE_WATCH (us-v4.3.1-13): a look during the cooldown in Recording mode, only to say whether a
+ * recording goes on; its photo is never kept or uploaded */
+typedef enum { PROBE_NONE = 0, PROBE_LOOK, PROBE_BURST, PROBE_WATCH } probe_state_t;
 
 typedef struct {
     aicam_bool_t initialized;
@@ -109,6 +114,8 @@ typedef struct {
     ss_power_t power;
     uint64_t power_read_at;
     uint64_t last_contact_ms;       /* uptime of the last upload answered 2xx */
+    volatile uint32_t contacts;     /* us-v4.3.1-13: uploads answered 2xx since the start (hang recovery) */
+    volatile aicam_bool_t checkin_webhook;   /* us-v4.3.1-13: the webhook was set up at the last pass */
 
     /* check-ins and live snapshots (Lucas, 2026-11-30) */
     ss_checkin_cfg_t checkin;
@@ -143,6 +150,10 @@ typedef struct {
     /* live video quality (us-v4.3.1-10) */
     ss_video_quality_t video;
     cJSON *video_json;                   /* set_video as kept: {"quality": "..."} */
+
+    /* Recording mode (us-v4.3.1-13): clips, recording or off; the clips switch follows it */
+    ss_recmode_cfg_t rec;
+    cJSON *rec_json;
 } ss_ctx_t;
 
 static ss_ctx_t g_ss;
@@ -206,6 +217,7 @@ static void state_load_locked(void)
     ss_health_set_power_override(g_ss.power_override);
     osd_sync_locked();
     ss_clip_set_config(&g_ss.clips);
+    ss_rec_set_config(&g_ss.rec);
     enc_set_video_quality(g_ss.video);
 }
 
@@ -216,6 +228,7 @@ static void state_read_locked(void)
     ss_checkin_defaults(&g_ss.checkin);
     ss_osd_defaults(&g_ss.osd);
     ss_clips_defaults(&g_ss.clips);
+    ss_recmode_defaults(&g_ss.rec);
     g_ss.power_override = SS_POWER_OVERRIDE_AUTO;
     g_ss.video = SS_VIDEO_STANDARD;
 
@@ -272,6 +285,17 @@ static void state_read_locked(void)
         if (ss_parse_clips(clips, &g_ss.clips, why, sizeof(why))) g_ss.clips_json = clips;
         else { ss_clips_defaults(&g_ss.clips); cJSON_Delete(clips); }
     }
+    /* us-v4.3.1-13: the record mode; a camera from before has none, and is in clips mode when
+     * clips are on. The clips switch follows the mode. */
+    cJSON *rm = cJSON_DetachItemFromObjectCaseSensitive(root, "record");
+    bool have_rec = false;
+    if (rm) {
+        char why[SS_REASON_LEN];
+        if (ss_parse_record_mode(rm, &g_ss.rec, why, sizeof(why))) { g_ss.rec_json = rm; have_rec = true; }
+        else { ss_recmode_defaults(&g_ss.rec); cJSON_Delete(rm); }
+    }
+    g_ss.rec.mode = ss_recmode_initial(have_rec, g_ss.rec.mode, g_ss.clips.enabled);
+    if (have_rec) g_ss.clips.enabled = g_ss.rec.mode == SS_RECMODE_CLIPS;
     cJSON *vid = cJSON_DetachItemFromObjectCaseSensitive(root, "video");
     if (vid) {
         char why[SS_REASON_LEN];
@@ -316,6 +340,7 @@ static aicam_result_t state_save_locked(void)
     if (g_ss.clips_json) cJSON_AddItemToObject(root, "clips", cJSON_Duplicate(g_ss.clips_json, 1));
     if (g_ss.wake_json) cJSON_AddItemToObject(root, "wake", cJSON_Duplicate(g_ss.wake_json, 1));
     if (g_ss.video_json) cJSON_AddItemToObject(root, "video", cJSON_Duplicate(g_ss.video_json, 1));
+    if (g_ss.rec_json) cJSON_AddItemToObject(root, "record", cJSON_Duplicate(g_ss.rec_json, 1));
     cJSON_AddNumberToObject(root, "guard_starts", g_ss.guard_starts);
     char *text = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -564,6 +589,21 @@ static void set_clips_locked(const ss_clips_cfg_t *cfg)
                  cfg->duration_s, cfg->pre_s, cfg->max_mb);
 }
 
+/* us-v4.3.1-13: the record mode, from set_record_mode or set_clips (mutex held) */
+static void set_rec_locked(const ss_recmode_cfg_t *cfg)
+{
+    g_ss.rec = *cfg;
+    if (g_ss.rec_json) cJSON_Delete(g_ss.rec_json);
+    g_ss.rec_json = cJSON_CreateObject();
+    if (g_ss.rec_json) {
+        cJSON_AddStringToObject(g_ss.rec_json, "mode", ss_recmode_name(cfg->mode));
+        cJSON_AddNumberToObject(g_ss.rec_json, "pre_s", cfg->pre_s);
+        cJSON_AddNumberToObject(g_ss.rec_json, "post_s", cfg->post_s);
+        cJSON_AddNumberToObject(g_ss.rec_json, "max_s", cfg->max_s);
+    }
+    ss_rec_set_config(cfg);
+}
+
 static void do_set_clips(const ss_command_t *c)
 {
     if (c->u.clips.enabled && !ss_power_allows_detect(ss_health_power_source())) {
@@ -577,6 +617,37 @@ static void do_set_clips(const ss_command_t *c)
     if (!lock()) return;
     state_load_locked();
     set_clips_locked(&c->u.clips);
+    /* us-v4.3.1-13: clips on means clips mode (recording off); off leaves recording alone */
+    ss_recmode_cfg_t rc = g_ss.rec;
+    ss_recmode_on_set_clips(&rc.mode, c->u.clips.enabled);
+    set_rec_locked(&rc);
+    record_locked(c->id, AICAM_TRUE, NULL);
+    unlock();
+}
+
+/* us-v4.3.1-13: Recording mode. Refused on battery, in Low power mode or without a writable card
+ * (ss_recmode_refusal); switching to recording turns clips off and back (the clip settings are kept). */
+static void do_set_record_mode(const ss_command_t *c)
+{
+    const ss_recmode_cfg_t *cfg = &c->u.record_mode;
+    bool card_in = false;
+    ss_sd_status_t sd = ss_rec_sd_status(&card_in);
+    const char *why = ss_recmode_refusal(cfg->mode, ss_health_power_source(), stays_awake() ? true : false, sd, card_in);
+    if (why) {
+        record(c->id, AICAM_FALSE, why);
+        return;
+    }
+    if (!lock()) return;
+    state_load_locked();
+    ss_clips_cfg_t clips = g_ss.clips;
+    ss_recmode_t mode = g_ss.rec.mode;
+    bool clips_on = clips.enabled;
+    ss_recmode_switch(&mode, &clips_on, cfg->mode);
+    if (clips_on != clips.enabled) {
+        clips.enabled = clips_on;
+        set_clips_locked(&clips);
+    }
+    set_rec_locked(cfg);
     record_locked(c->id, AICAM_TRUE, NULL);
     unlock();
 }
@@ -627,7 +698,8 @@ static void do_set_image(const ss_command_t *c)
 
     /* the preset's profile, from the sensor's tuning (the same in both scenes). us-v4.3.1-12: the
      * built-in one as it is, as the preset will be applied to it: with wb auto kept,
-     * camera_fill_isp_iq_scene leaves the unmeasured profiles out of the list. */
+     * camera_fill_isp_iq_scene changes the list. us-v4.3.1-13: a preset between two profiles
+     * mixes them (ss_image_wb_preset), named for example "TL84+D65". */
     char label[32] = "";
     const char *prof = NULL;
     uint32_t prof_k = 0;
@@ -635,15 +707,15 @@ static void do_set_image(const ss_command_t *c)
         ISP_IQParamTypeDef *iq = (ISP_IQParamTypeDef *)buffer_calloc(1, sizeof(ISP_IQParamTypeDef));
         if (!iq) { record(c->id, AICAM_FALSE, SS_IMAGE_WHY_READ); return; }
         camera_fill_isp_iq_builtin(iq);
-        int p = ss_image_iq_pick_profile(iq, cfg.wb);
-        if (p >= 0) {
-            memcpy(label, iq->AWBAlgo.label[p], sizeof(label) - 1);
-            label[sizeof(label) - 1] = '\0';
+        ss_image_wb_fix_t fix;
+        bool found = ss_image_wb_preset(&iq->AWBAlgo, cfg.wb, NULL, NULL, &fix);
+        if (found) {
+            ss_image_wb_fix_label(&iq->AWBAlgo, &fix, label, sizeof(label));
             prof = label;
-            prof_k = iq->AWBAlgo.referenceColorTemp[p];
+            prof_k = fix.temp;
         }
         buffer_free(iq);
-        if (p < 0 && cmd->has_wb) {
+        if (!found && cmd->has_wb) {
             record(c->id, AICAM_FALSE, SS_IMAGE_WHY_NO_PROFILE);
             return;
         }
@@ -812,6 +884,10 @@ typedef struct {
     uint64_t next_live_ms;
     aicam_bool_t warned_power;
     ss_wake_coalesce_t wake;            /* instant wake: wakes coalesced into check-ins */
+    uint64_t next_watch_ms;             /* us-v4.3.1-13: Recording mode's looks during the cooldown */
+    ss_powerwatch_t power_watch;        /* us-v4.3.1-13, decision 229: mains cut or back */
+    ss_soon_t power_soon;
+    uint64_t next_power_watch_ms;
 } loop_t;
 
 /* solar (9005): the low battery pause of alarm clips, looked at with the power source */
@@ -871,7 +947,26 @@ static void detect_step(loop_t *L, uint64_t now, const ss_detect_cfg_t *d, int a
         return;
     }
     L->warned_power = AICAM_FALSE;
-    if (now < L->next_probe_ms) return;
+    if (now < L->next_probe_ms) {
+        /* us-v4.3.1-13: during the cooldown after an alarm, Recording mode keeps looking every
+         * interval (photo and AI, never kept or uploaded) so a recording goes on while someone is
+         * still in view; the alarm's own timing is unchanged */
+        if (g_ss.rec.mode == SS_RECMODE_RECORDING && ss_rec_watching() && now >= L->next_watch_ms &&
+            (armed != 0 || d->record_while_disarmed)) {
+            L->next_watch_ms = now + d->interval_ms;
+            system_capture_request_t wr = {
+                .enable_ai = AICAM_TRUE,
+                .chunk_size = 0,
+                .store_to_sd = AICAM_FALSE,
+                .fast_fail_mqtt = AICAM_TRUE,
+                .trigger_type = AICAM_CAPTURE_TRIGGER_DETECT,
+            };
+            g_ss.probe = PROBE_WATCH;
+            (void)system_service_capture_request(&wr, NULL);
+            g_ss.probe = PROBE_NONE;
+        }
+        return;
+    }
     if (armed == 0 && !d->record_while_disarmed) {
         /* disarmed: no photo, no AI, no upload. Looked at again every interval, so arming is
          * picked up within a second or so. */
@@ -950,6 +1045,7 @@ static void checkin_step(loop_t *L, uint64_t now, aicam_bool_t wanted, const ss_
     bool due = ss_checkin_due(&L->checkin, &in, now, &interval_s);
     g_ss.checkin_interval_s = interval_s;
     g_ss.checkin_wanted = (in.wanted && !in.guard_tripped && in.stays_awake) ? AICAM_TRUE : AICAM_FALSE;
+    g_ss.checkin_webhook = in.webhook_enabled ? AICAM_TRUE : AICAM_FALSE;
     if (!due) return;
     g_ss.checkin_now = AICAM_FALSE;
     /* any check-in fetches what the portal had queued: it answers every wake heard up to now */
@@ -1058,6 +1154,10 @@ static void ss_task(void *arg)
     L.started_ms = rtc_get_uptime_ms();
 
     while (g_ss.running) {
+        /* us-v4.3.1-13: hang recovery watches this loop (each pass is progress); the console's
+         * "sitesentry_stall sitesentry" bench test holds it here */
+        ss_super_beat(SS_SUP_SITESENTRY);
+        while (ss_super_test_hold()) osDelay(1000);
         ss_command_t *c = NULL;
         if (osMessageQueueGet(g_ss.queue, &c, NULL, 200) == osOK) {
             if (!c) break;   /* stop signal */
@@ -1074,10 +1174,12 @@ static void ss_task(void *arg)
         ss_checkin_cfg_t ck;
         aicam_bool_t checkins = AICAM_FALSE;
         aicam_bool_t clips = AICAM_FALSE;
+        ss_recmode_t rec_mode = SS_RECMODE_OFF;
         if (lock()) {
             d = g_ss.detect;
             ck = g_ss.checkin;
             clips = g_ss.clips.enabled;
+            rec_mode = g_ss.rec.mode;
             /* DECISION: check-ins start only when the portal has turned something on, so a camera
              * that is not yet set up in the portal is not sending a request every 10 seconds.
              * Not tied to arming: an Arm press reaches a disarmed camera by a check-in. */
@@ -1100,6 +1202,32 @@ static void ss_task(void *arg)
         ss_clip_set_standby(clips && !live && d.enabled && !g_ss.guard_tripped && stays_awake() &&
                             ss_power_allows_detect(power_now(now)) && !g_ss.clips_low_battery &&
                             (g_ss.armed_cache != 0 || d.record_while_disarmed));
+        /* us-v4.3.1-13: Recording mode, the same rule as the clips' rolling buffer, plus the card
+         * (the recorder adds the card's state itself) */
+        ss_rec_inputs_t ri;
+        memset(&ri, 0, sizeof(ri));
+        ri.mode = rec_mode;
+        ri.detect_on = d.enabled;
+        ri.safe_mode = g_ss.guard_tripped ? true : false;
+        ri.stays_awake = stays_awake() ? true : false;
+        ri.power = power_now(now);
+        ri.low_battery = g_ss.clips_low_battery ? true : false;
+        ri.live = live ? true : false;
+        ri.armed = g_ss.armed_cache;
+        ri.record_while_disarmed = d.record_while_disarmed;
+        ss_rec_set_inputs(&ri);
+        /* us-v4.3.1-13, decision 229: a check-in at once when mains power goes or comes back (the
+         * hardware's reading, every 2 s, two readings in a row; at most one every 30 s) */
+        if (now >= L.next_power_watch_ms) {
+            L.next_power_watch_ms = now + 2000u;
+            ss_power_t det = ss_health_power_detected();
+            if (ss_powerwatch_step(&L.power_watch, det)) {
+                LOG_SVC_WARN("SiteSentry: power now %s, checking in at once", ss_power_name(det) ? ss_power_name(det) : "unknown");
+                g_ss.power_read_at = 0;   /* detect mode, clips and recording follow at once */
+                ss_soon_request(&L.power_soon);
+            }
+        }
+        if (ss_soon_due(&L.power_soon, now, SS_POWER_CHECKIN_GAP_MS)) g_ss.checkin_now = AICAM_TRUE;
         /* instant wake: a wake waiting for its check-in goes before the detect loop's next look,
          * so the check-in starts within a second */
         aicam_bool_t wake_waiting = (g_ss.wake_seq != L.wake.seen_seq || L.wake.pending) ? AICAM_TRUE : AICAM_FALSE;
@@ -1117,9 +1245,22 @@ ss_capture_action_t ss_capture_gate(aicam_capture_trigger_t trigger, const nn_re
     if (trigger == AICAM_CAPTURE_TRIGGER_LIVE) return SS_CAPTURE_DIRECT;
     if (trigger != AICAM_CAPTURE_TRIGGER_DETECT) return SS_CAPTURE_UPLOAD;
     probe_state_t p = g_ss.probe;
-    if (p != PROBE_LOOK) return SS_CAPTURE_UPLOAD;   /* the rest of a burst, or anything unexpected: keep it */
-    if (!nn || !nn->is_valid || nn->type != PP_TYPE_OD || !nn->od.detects) return SS_CAPTURE_DROP;
+    bool nn_ok = nn && nn->is_valid && nn->type == PP_TYPE_OD && nn->od.detects;
     float threshold = (float)ai_get_confidence_threshold() / 100.0f;
+    /* us-v4.3.1-13: Recording mode hears every look (the alarm's, the burst's, the watch looks) */
+    if (nn_ok && g_ss.rec.mode == SS_RECMODE_RECORDING) {
+        uint8_t classes = 0;
+        float peak = 0.0f;
+        for (int i = 0; i < nn->od.nb_detect; i++) {
+            const od_detect_t *det = &nn->od.detects[i];
+            uint8_t cl = det->conf >= threshold ? ss_rec_class_of(det->class_name) : 0;
+            if (cl) { classes |= cl; if (det->conf > peak) peak = det->conf; }
+        }
+        if (classes) ss_rec_detection(classes, (uint8_t)(peak * 100.0f + 0.5f));
+    }
+    if (p == PROBE_WATCH) return SS_CAPTURE_DROP;     /* only for the recording: never kept */
+    if (p != PROBE_LOOK) return SS_CAPTURE_UPLOAD;   /* the rest of a burst, or anything unexpected: keep it */
+    if (!nn_ok) return SS_CAPTURE_DROP;
     for (int i = 0; i < nn->od.nb_detect; i++) {
         const od_detect_t *det = &nn->od.detects[i];
         if (det->conf >= threshold && ss_is_target_label(det->class_name)) {
@@ -1143,6 +1284,26 @@ void ss_capture_named(aicam_capture_trigger_t trigger, const char *image_id)
 aicam_bool_t ss_burst_active(void)
 {
     return g_ss.burst_active;
+}
+
+uint32_t ss_service_contacts(void)
+{
+    return g_ss.contacts;
+}
+
+bool ss_service_checkins_on(void)
+{
+    /* as the SiteSentry task last saw it (no lock: the supervisor must never wait) */
+    return (g_ss.checkin_wanted && g_ss.checkin_webhook) ? true : false;
+}
+
+bool ss_service_checkin_info(bool *ok, uint32_t *ago_s)
+{
+    uint64_t last = g_ss.checkin_last_ms;
+    if (!last) return false;
+    if (ok) *ok = g_ss.checkin_last_ok ? true : false;
+    if (ago_s) *ago_s = (uint32_t)((rtc_get_uptime_ms() - last) / 1000u);
+    return true;
 }
 
 void ss_service_checkin_soon(void)
@@ -1195,6 +1356,13 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
     if (!root) return;
     /* alarm clips: clips_waiting, clip_done, clips_lost (their own lock) */
     ss_clip_build_upload(root, sent ? &sent->clips : NULL);
+    /* us-v4.3.1-13: recordings_new, recordings_gone, recording_done, recording_failed (their own
+     * lock), and the recorder's state, built before this lock is taken */
+    ss_rec_build_upload(root, sent ? &sent->rec : NULL);
+    cJSON *rec_st = (ss_rec_has_status() || ss_super_has_status()) ? cJSON_CreateObject() : NULL;
+    if (rec_st) ss_rec_status_json(rec_st);
+    /* us-v4.3.1-13: why the camera restarted, once after an unexpected restart */
+    if (rec_st) ss_super_add_to_status(rec_st, sent ? &sent->last_restart : NULL);
     ss_power_t power = ss_health_power_source();   /* for clips_state; asks the hardware, so not under the lock */
     /* us-v4.3.1-10: the encoder's numbers, while it runs (waits up to 200 ms for a frame; not under the lock) */
     ss_venc_report_t video;
@@ -1209,7 +1377,7 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
     /* what the camera is doing, so staff can see it (the portal may ignore it) */
     if (g_ss.have_schedule || g_ss.detect.enabled || g_ss.checkin.enabled || g_ss.guard_tripped ||
         ss_live_glue_state() != SS_LIVE_OFF || ss_wake_glue_state() != SS_WAKE_OFF ||
-        video.running || g_ss.video != SS_VIDEO_STANDARD || image.running || image_set) {
+        video.running || g_ss.video != SS_VIDEO_STANDARD || image.running || image_set || rec_st) {
         cJSON *st = cJSON_CreateObject();
         if (st) {
             int armed = g_ss.armed_cache;
@@ -1237,10 +1405,16 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
             ss_venc_report_json(st, &video);
             /* us-v4.3.1-11: white balance, anti-flicker, the exposure and the sensor's frame rate */
             ss_image_report_json(st, &image);
+            /* us-v4.3.1-13: record_mode, recording, sd, recording_upload */
+            while (rec_st && rec_st->child) {
+                cJSON *it = cJSON_DetachItemViaPointer(rec_st, rec_st->child);
+                cJSON_AddItemToObject(st, it->string, it);
+            }
             cJSON_AddItemToObject(root, "sitesentry", st);
         }
     }
     unlock();
+    cJSON_Delete(rec_st);
 }
 
 static aicam_bool_t is_queued_locked(const char *id)
@@ -1285,6 +1459,9 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
 {
     if (!ok) return;   /* nothing reached the portal: keep every ack for the next upload */
     g_ss.last_contact_ms = rtc_get_uptime_ms();
+    g_ss.contacts++;
+    /* us-v4.3.1-13: the restart report reached the portal: cleared */
+    ss_super_status_done(sent ? sent->last_restart : false);
 
     if (sent && sent->count > 0 && lock()) {
         state_load_locked();
@@ -1294,6 +1471,8 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
     }
     /* alarm clips: upload addresses in the reply, and the clips this upload reported as done */
     ss_clip_upload_done(body, len, sent ? &sent->clips : NULL);
+    /* us-v4.3.1-13: the recordings this upload listed, and its upload results */
+    ss_rec_upload_done(sent ? &sent->rec : NULL);
     if (!body || len == 0) return;
 
     ss_command_t *cmds = (ss_command_t *)buffer_calloc(SS_REPLY_MAX_COMMANDS, sizeof(ss_command_t));
@@ -1344,6 +1523,14 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
         case SS_CMD_SET_WAKE: do_set_wake(c); break;
         case SS_CMD_SET_VIDEO: do_set_video(c); break;
         case SS_CMD_SET_IMAGE: do_set_image(c); break;
+        case SS_CMD_SET_RECORD_MODE: do_set_record_mode(c); break;
+        case SS_CMD_UPLOAD_RECORDING: {
+            /* the address is read again from the reply (the command list keeps only the recording) */
+            if (!raw_root) raw_root = cJSON_ParseWithLength(body, len);
+            const char *why = ss_rec_upload_request(c->id, raw_command(raw_root, c->id));
+            record(c->id, why == NULL, why);
+            break;
+        }
         case SS_CMD_CAPTURE:
         case SS_CMD_REBOOT:
             if (!hand_to_task(c)) LOG_SVC_WARN("SiteSentry: command %s not queued, will be retried", c->id);
@@ -1372,6 +1559,7 @@ aicam_result_t ss_service_init(void *config)
     ss_checkin_defaults(&g_ss.checkin);
     ss_osd_defaults(&g_ss.osd);
     ss_clips_defaults(&g_ss.clips);
+    ss_recmode_defaults(&g_ss.rec);
     g_ss.mutex = osMutexNew(NULL);
     g_ss.queue = osMessageQueueNew(SS_QUEUE_COUNT, sizeof(ss_command_t *), &ss_queue_attr);
     ss_wake_glue_init();   /* before the state file can be read: it hands the wake settings over */
@@ -1404,6 +1592,10 @@ aicam_result_t ss_service_start(void)
     g_ss.state = SERVICE_STATE_RUNNING;
     /* alarm clips: their own task, so a slow upload never holds up detection or check-ins */
     ss_clip_start();
+    /* us-v4.3.1-13: Recording mode, its own writer and upload tasks */
+    ss_rec_start();
+    /* us-v4.3.1-13: hang recovery, the only feeder of the hardware watchdog from here on */
+    ss_super_start();
     /* live video on demand: its own task, so connecting never holds up uploads or detection */
     ss_live_glue_start();
     /* instant wake: its own task (connecting can take seconds); the MQTT client has another */
@@ -1411,8 +1603,10 @@ aicam_result_t ss_service_start(void)
     if (lock()) {
         state_load_locked();
         ss_clips_cfg_t cfg = g_ss.clips;
+        ss_recmode_cfg_t rc = g_ss.rec;
         unlock();
         ss_clip_set_config(&cfg);
+        ss_rec_set_config(&rc);
     }
     LOG_SVC_INFO("SiteSentry service started");
     return AICAM_OK;
@@ -1423,6 +1617,7 @@ aicam_result_t ss_service_stop(void)
     if (!g_ss.running) return AICAM_OK;
     ss_wake_glue_stop();
     ss_live_glue_stop();
+    ss_rec_stop();
     ss_clip_stop();
     g_ss.running = AICAM_FALSE;
     ss_command_t *stop = NULL;
@@ -1449,6 +1644,7 @@ aicam_result_t ss_service_deinit(void)
     if (g_ss.clips_json) { cJSON_Delete(g_ss.clips_json); g_ss.clips_json = NULL; }
     if (g_ss.wake_json) { cJSON_Delete(g_ss.wake_json); g_ss.wake_json = NULL; }
     if (g_ss.video_json) { cJSON_Delete(g_ss.video_json); g_ss.video_json = NULL; }
+    if (g_ss.rec_json) { cJSON_Delete(g_ss.rec_json); g_ss.rec_json = NULL; }
     g_ss.initialized = AICAM_FALSE;
     g_ss.state = SERVICE_STATE_UNINITIALIZED;
     return AICAM_OK;
@@ -1523,6 +1719,9 @@ cJSON *ss_settings_json(void)
         cJSON_AddBoolToObject(cl, "low_battery", g_ss.clips_low_battery);
         if (power == SS_POWER_OVERRIDE_SOLAR && g_ss.battery_pct >= 0) cJSON_AddNumberToObject(cl, "battery_pct", g_ss.battery_pct);
     }
+    /* us-v4.3.1-13: Recording mode, read only (mode, state, the card) */
+    cJSON *rcd = cJSON_AddObjectToObject(root, "record");
+    if (rcd) ss_rec_status_json(rcd);
     /* us-v4.3.1-8: instant wake, read only (state, reason, server; never the key) */
     cJSON *wk = cJSON_AddObjectToObject(root, "wake");
     if (wk) ss_wake_glue_settings(wk);
@@ -1583,6 +1782,10 @@ aicam_result_t ss_settings_set_clips(aicam_bool_t enabled)
     ss_clips_cfg_t cfg = g_ss.clips;   /* keeps the duration, lead-in and size the portal set */
     cfg.enabled = enabled ? true : false;
     set_clips_locked(&cfg);
+    /* us-v4.3.1-13: clips on here means clips mode; off leaves recording alone */
+    ss_recmode_cfg_t rc = g_ss.rec;
+    ss_recmode_on_set_clips(&rc.mode, cfg.enabled);
+    set_rec_locked(&rc);
     aicam_result_t r = state_save_locked();
     unlock();
     g_ss.checkin_now = AICAM_TRUE;   /* so the portal sees the change within a second or two */
