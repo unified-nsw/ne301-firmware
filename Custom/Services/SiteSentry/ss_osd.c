@@ -575,3 +575,23 @@ void ss_osd_mark_done(ss_osd_marks_t *t, int slot)
 {
     if (t && slot >= 0 && slot < SS_OSD_MARKS) t->m[slot].state = SS_OSD_MARK_DONE;
 }
+
+/* ---------- us-v4.3.1-13: the label on top of the AI boxes ---------- */
+
+size_t ss_osd_rows_bytes(int width, int bar_y, int height)
+{
+    if (width <= 0 || bar_y < 0 || bar_y >= height) return 0;
+    return (size_t)width * (size_t)(height - bar_y) * 2u;
+}
+
+void ss_osd_rows_save(const uint16_t *fb, int stride, int width, int bar_y, int height, uint16_t *out)
+{
+    if (!fb || !out || width <= 0 || bar_y < 0 || bar_y >= height) return;
+    for (int y = bar_y; y < height; y++) memcpy(out + (size_t)(y - bar_y) * width, fb + (size_t)y * stride, (size_t)width * 2u);
+}
+
+void ss_osd_rows_restore(uint16_t *fb, int stride, int width, int bar_y, int height, const uint16_t *in)
+{
+    if (!fb || !in || width <= 0 || bar_y < 0 || bar_y >= height) return;
+    for (int y = bar_y; y < height; y++) memcpy(fb + (size_t)y * stride, in + (size_t)(y - bar_y) * width, (size_t)width * 2u);
+}

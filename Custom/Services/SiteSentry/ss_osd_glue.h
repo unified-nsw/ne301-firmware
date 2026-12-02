@@ -56,6 +56,16 @@ void ss_osd_glue_set(const ss_osd_cfg_t *cfg, const ss_tz_t *tz);
 /** The text the next photo would carry, for the camera's web page. */
 void ss_osd_glue_preview(ss_osd_text_t *out);
 
+/**
+ * us-v4.3.1-13: the label on top of the AI boxes. Called by the camera node's AI drawing, just
+ * before and after the boxes (same thread as ss_osd_draw_live): keeps the label's rows (bar_y to
+ * the bottom) and puts them back, so the boxes stop at the label and the label (drawn after, or
+ * already drawn by a photo) is exactly as drawn. begin returns false (and end does nothing) while
+ * the live view has no label.
+ */
+bool ss_osd_live_boxes_begin(uint8_t *fb, uint32_t width, uint32_t height, uint32_t bpp, bool is_rgb565);
+void ss_osd_live_boxes_end(uint8_t *fb, uint32_t width, uint32_t height);
+
 #ifdef __cplusplus
 }
 #endif

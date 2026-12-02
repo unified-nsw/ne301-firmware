@@ -360,3 +360,45 @@ void ss_osd_draw_live(uint8_t *fb, uint32_t width, uint32_t height, uint32_t bpp
         LOG_SVC_INFO("SiteSentry OSD: live view label took %lu us", (unsigned long)us);
     }
 }
+
+/* ---------- us-v4.3.1-13: the label on top of the AI boxes (see ss_osd.h) ---------- */
+
+static uint16_t *s_rows;
+static size_t s_rows_size;
+static bool s_rows_saved;
+static int s_rows_y;
+
+bool ss_osd_live_boxes_begin(uint8_t *fb, uint32_t width, uint32_t height, uint32_t bpp, bool is_rgb565)
+{
+    s_rows_saved = false;
+    if (!fb || !is_rgb565 || bpp != 2) return false;
+    /* the live label as the camera node last built it (this runs in the same thread) */
+    if (!s_live.on || !s_live.strip.valid || s_live.strip.width != (int)width || s_live.strip.height != (int)height) return false;
+    int y = s_live.strip.L.bar_y;
+    size_t need = ss_osd_rows_bytes((int)width, y, (int)height);
+    if (need == 0) return false;
+    if (need > s_rows_size) {
+        if (s_rows) buffer_free(s_rows);
+        s_rows = (uint16_t *)buffer_calloc(1, need);
+        s_rows_size = s_rows ? need : 0;
+        if (!s_rows) return false;
+    }
+    /* what the camera (or a photo's label) left in the rows, read past the cache */
+    SCB_CleanInvalidateDCache_by_Addr((void *)(fb + (size_t)y * width * 2u), (int32_t)need);
+    ss_osd_rows_save((const uint16_t *)(void *)fb, (int)width, (int)width, y, (int)height, s_rows);
+    s_rows_y = y;
+    s_rows_saved = true;
+    return true;
+}
+
+void ss_osd_live_boxes_end(uint8_t *fb, uint32_t width, uint32_t height)
+{
+    if (!s_rows_saved || !fb) return;
+    s_rows_saved = false;
+    size_t n = ss_osd_rows_bytes((int)width, s_rows_y, (int)height);
+    /* the DMA2D drew the boxes in memory: drop any stale cached copy, write the rows back, and
+     * clean them so the encoder (DMA) reads them */
+    SCB_InvalidateDCache_by_Addr((void *)(fb + (size_t)s_rows_y * width * 2u), (int32_t)n);
+    ss_osd_rows_restore((uint16_t *)(void *)fb, (int)width, (int)width, s_rows_y, (int)height, s_rows);
+    SCB_CleanDCache_by_Addr((void *)(fb + (size_t)s_rows_y * width * 2u), (int32_t)n);
+}

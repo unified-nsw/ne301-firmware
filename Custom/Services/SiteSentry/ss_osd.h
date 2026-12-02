@@ -185,6 +185,21 @@ bool ss_osd_strip_prepare(ss_osd_strip_t *s, int width, int height, const ss_osd
 /** Puts the prepared label on a frame of the strip's size (rows of stride pixels). */
 void ss_osd_strip_apply(const ss_osd_strip_t *s, uint16_t *fb, int stride);
 
+/* ---------- us-v4.3.1-13: the label on top of the AI boxes ---------- */
+
+/**
+ * Lucas, 2 Dec: the label sits on top of everything. The live stream's AI boxes (CamThink's
+ * ai_draw_results, drawn by the DMA2D) are drawn on the frame before the label; a frame a photo
+ * labelled first is not labelled again (it is blended, so twice would darken it), so the boxes
+ * could cover that label. The camera keeps the label's rows (bar_y to the bottom, the whole width)
+ * as they were before the boxes and puts them back after, then labels: the boxes stop at the top
+ * of the label's rows and the label's pixels are exactly what the label drew, whichever path
+ * labelled the frame. Rows only, one copy each way, and only on frames that have boxes.
+ */
+size_t ss_osd_rows_bytes(int width, int bar_y, int height);
+void ss_osd_rows_save(const uint16_t *fb, int stride, int width, int bar_y, int height, uint16_t *out);
+void ss_osd_rows_restore(uint16_t *fb, int stride, int width, int bar_y, int height, const uint16_t *in);
+
 /* ---------- frames already labelled (9003) ---------- */
 
 /**

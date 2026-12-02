@@ -5,6 +5,7 @@
  */
 
 #include "ai_service.h"
+#include "ss_osd_glue.h"   /* SiteSentry fork (us-v4.3.1-13): the label on top of the boxes */
 #include "aicam_types.h"
 #include "debug.h"
 #include "buffer_mgr.h"
@@ -699,7 +700,11 @@ static aicam_result_t ai_service_draw_callback(uint8_t *frame_buffer,
         
         // Draw AI results on the frame buffer
         if (ai_draw_is_initialized()) {
+            /* SiteSentry fork (us-v4.3.1-13): the photo label stays on top of the boxes: its rows
+               are kept before the boxes and put back after (live stream frames are RGB565, 2 bytes) */
+            ss_osd_live_boxes_begin(frame_buffer, width, height, 2, true);
             aicam_result_t draw_ret = ai_draw_results(frame_buffer, width, height, &nn_result);
+            ss_osd_live_boxes_end(frame_buffer, width, height);
             if (draw_ret == AICAM_OK) {
                 return AICAM_OK;
             } else {
