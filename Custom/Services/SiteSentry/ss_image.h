@@ -6,21 +6,22 @@
  *        automatic white balance cannot start, and the ISP's numbers for the portal
  *        (sitesentry.image) and the log.
  *
- * Bench, 2026-12-01 (build 9010, IMX335, office under white LED panels, isp_mode Indoor): a strong
+ * Bench, 2026-12-01 (build 9010, OS04C10, office under white LED panels, isp_mode Indoor): a strong
  * warm yellow-orange cast in the live video and photos, the stream at 16 to 17 frames a second,
  * dark corners, and Outdoor looking blurrier. What the code shows (docs/SITESENTRY.md, "Image
  * colour and exposure (9011)"):
  *
- *  - The cast: CamThink's IMX335 tuning (Appli/Core/Inc/isp_param_conf.h) lists four white balance
- *    profiles (A 2856 K, TL84 4000 K, D50 5000 K, D65 6500 K) but gives reference colours for only
- *    the first three. ST's automatic white balance (isp_awb_algo.c, ISP_AWB_Init) refuses a profile
- *    with a colour temperature and no reference colour, so it never starts: no white balance gains
- *    and no colour matrix are ever applied, and the picture keeps the sensor's own colours (strong
- *    in red and green, weak in blue: yellow-orange). The host test runs ST's own code on the
- *    camera's own table to show it (test/image_test.c).
- *  - The frame rate: the IMX335 runs at a fixed 30 frames a second and its longest exposure is
- *    33,266 us, inside one frame. ST's exposure control has no slower frame rate to fall back to,
- *    so exposure cannot be what holds the stream at 16 or 17 (sensor_fps below tells them apart).
+ *  - The cast (corrected in us-v4.3.1-13): the bench camera and this build use the OS04C10
+ *    (Appli/Makefile: USE_OS04C10_SENSOR). CamThink's OS04C10 tuning (Appli/Core/Inc/
+ *    isp_param_conf.h, ISP_IQParamCacheInit_OS04C10) ships with the automatic white balance off and
+ *    fixed daylight (D65) gains, so indoors under 4000 K panels the picture is warm; and its profiles
+ *    are listed coolest first (D65, TL84, A), which ST's ISP_AWB_Init refuses even when turned on.
+ *    us-v4.3.1-11 and -12 analysed and fixed CamThink's IMX335 table, which this build does not use;
+ *    us-v4.3.1-13 fixes the OS04C10 one (ss_image_iq_awb_auto, test/awb_test.c).
+ *  - The frame rate: the OS04C10 runs at a fixed 30 frames a second (VTS 3150 lines; its
+ *    SetFramerate does nothing) and its longest exposure is 33,266 us (OS04C10_EXPOSURE_MAX), inside
+ *    one frame. ST's exposure control has no slower frame rate to fall back to, so exposure cannot be
+ *    what holds the stream at 16 or 17 (sensor_fps below tells them apart).
  *
  * This module is pure (the C library and cJSON only) so it is tested on the build computer.
  * ss_image_isp.c applies a setting to the ISP's tuning structure; ss_image_glue.c is the camera
@@ -158,9 +159,17 @@ int ss_image_pick_profile(const uint32_t temps[SS_IMAGE_PROFILES], const uint32_
 bool ss_image_awb_check(const uint32_t temps[SS_IMAGE_PROFILES], const uint8_t rgb[SS_IMAGE_PROFILES][3],
                         const char labels[SS_IMAGE_PROFILES][32], char *why, size_t why_len);
 
+/**
+ * us-v4.3.1-13: a white balance gain (100000000 = x1.0) as the ISP's gain stage holds it. ST's
+ * ISP_SVC_ISP_SetGain writes a shift and a multiplier of 1/128 (To_Shift_Multiplier) and
+ * ISP_SVC_ISP_GetGain reads that back, so 2.20 reads back as 2.1875 and 1.81 as 1.8046875. The
+ * report compares the gains it reads with this, never with the tuning's numbers as they are.
+ */
+uint32_t ss_image_gain_in_isp(uint32_t gain);
+
 /* ---------- what the camera reports ---------- */
 
-/* the IMX335 at 30 frames a second: one frame is 33,333 us */
+/* the sensor at 30 frames a second (the OS04C10's fixed rate; the IMX335's too): one frame is 33,333 us */
 #define SS_IMAGE_SENSOR_FPS  30u
 
 /** True when an exposure of exposure_us cannot fit one frame at fps (exposure_us * fps > 1 s). */
@@ -183,10 +192,11 @@ typedef struct {
     bool ccm_on;                  /* the colour matrix is on */
     uint32_t flicker_hz;          /* the anti-flicker the exposure control is using now */
     uint32_t exposure_us;         /* the sensor's exposure now */
-    uint32_t exposure_max_us;     /* the sensor's longest (33,266 us for the IMX335 at 30 fps) */
+    uint32_t exposure_max_us;     /* the sensor's longest (33,266 us for the OS04C10 at 30 fps, as the IMX335) */
     uint32_t gain_mdb;            /* the sensor's analogue and digital gain, in thousandths of a dB */
     int32_t lux;                  /* ST's estimate of the scene's light, -1 when it has none */
     uint16_t sensor_fps;          /* frames the sensor delivered in the last full second */
+    char sensor[12];              /* us-v4.3.1-13: the sensor the camera found, "OS04C10"; "" unknown */
 } ss_image_report_t;
 
 /** Adds "image": {...} to the sitesentry block (docs/PORTAL-CHANGES.md 17). */

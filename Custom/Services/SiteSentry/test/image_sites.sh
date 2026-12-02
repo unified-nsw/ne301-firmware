@@ -1,6 +1,6 @@
 #!/bin/sh
-# SiteSentry fork (us-v4.3.1-12): the white balance profile list is changed (unmeasured profiles
-# left out for wb auto) only on the built-in indoor and outdoor tunings, never on the installer's
+# SiteSentry fork (us-v4.3.1-12, -13): the white balance profile list is changed (unmeasured profiles
+# left out, the rest in colour temperature order, the algorithm on, for wb auto) only on the built-in indoor and outdoor tunings, never on the installer's
 # custom tuning. The change is made only inside ss_image_overlay_iq and ss_image_glue_overlay, which
 # only camera_fill_isp_iq_scene calls, and the custom tuning never goes through that.
 # Not part of the firmware.
@@ -8,7 +8,7 @@
 ROOT=${1:-../../../..}
 fail() { echo "  FAIL  $1"; exit 1; }
 echo "== Where the white balance list is changed (built-in tunings only) =="
-drop=$(grep -rn "ss_image_iq_awb_drop_unreferenced(" "$ROOT/Custom" --include=*.c | grep -v "/test/" | grep -v "ss_image_isp.c:.*^int ")
+drop=$(grep -rn "ss_image_iq_awb_drop_unreferenced(\|ss_image_iq_awb_auto(" "$ROOT/Custom" --include=*.c | grep -v "/test/" | grep -v "ss_image_isp.c:.*^int ")
 echo "$drop" | sed 's#^.*/Custom/#  Custom/#; s#:[^:]*$##'
 echo "$drop" | grep -v "SiteSentry/ss_image_isp.c\|SiteSentry/ss_image_glue.c" | grep -q . && fail "the list is changed outside ss_image_isp.c and ss_image_glue.c"
 ov=$(grep -rn "ss_image_overlay_iq(\|ss_image_glue_overlay(" "$ROOT/Custom" --include=*.c | grep -v "/test/" | grep -v "SiteSentry/ss_image_isp.c\|SiteSentry/ss_image_glue.c")

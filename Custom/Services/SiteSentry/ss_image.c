@@ -94,7 +94,7 @@ bool ss_parse_image(const cJSON *obj, ss_image_cmd_t *out, char *reason, size_t 
     if (!cJSON_IsObject(obj)) return fail_with(reason, rlen, SS_IMAGE_WHY_NOT_OBJECT);
 
     /* DECISION: max_exposure ("smooth": cap the exposure so the stream keeps 25 to 30 frames a
-     * second) is not built. The IMX335 runs at a fixed 30 frames a second and the exposure control
+     * second) is not built. The OS04C10 runs at a fixed 30 frames a second and the exposure control
      * already stops at 33,266 us, inside one frame, so a cap cannot raise the frame rate; it would
      * only make the picture darker. Refused, with any value, so the portal never thinks it took. */
     if (cJSON_GetObjectItemCaseSensitive(obj, "max_exposure")) {
@@ -247,6 +247,15 @@ bool ss_image_awb_check(const uint32_t temps[SS_IMAGE_PROFILES], const uint8_t r
     return true;
 }
 
+uint32_t ss_image_gain_in_isp(uint32_t gain)
+{
+    /* isp_services.c, To_Shift_Multiplier then From_Shift_Multiplier */
+    uint64_t v = ((uint64_t)gain * 128u) / 100000000u;
+    uint32_t shift = 0;
+    while (v >= 256u) { v /= 2u; shift++; }
+    return (uint32_t)((((uint64_t)1u << shift) * (uint8_t)v * 100000000u) / 128u);
+}
+
 /* ---------- the report ---------- */
 
 bool ss_image_exposure_limits_fps(uint32_t exposure_us, uint32_t fps)
@@ -261,6 +270,7 @@ void ss_image_report_json(cJSON *st, const ss_image_report_t *r)
     cJSON *o = cJSON_CreateObject();
     if (!o) return;
     cJSON_AddStringToObject(o, "isp_mode", ss_isp_mode_name(r->isp_mode));
+    if (r->sensor[0]) cJSON_AddStringToObject(o, "sensor", r->sensor);
     cJSON_AddStringToObject(o, "wb", ss_wb_name(r->cfg.wb));
     cJSON_AddStringToObject(o, "anti_flicker", ss_flicker_name(r->cfg.flicker));
     cJSON_AddBoolToObject(o, "running", r->running);

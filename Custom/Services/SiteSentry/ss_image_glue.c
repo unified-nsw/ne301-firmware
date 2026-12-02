@@ -1,6 +1,6 @@
 /**
  * @file ss_image_glue.c
- * @brief SiteSentry fork (us-v4.3.1-11, -12): image colour and exposure on the camera. See ss_image_glue.h.
+ * @brief SiteSentry fork (us-v4.3.1-11, -12, -13): image colour and exposure on the camera. See ss_image_glue.h.
  */
 #include "ss_image_glue.h"
 #include "ss_image_isp.h"
@@ -105,13 +105,28 @@ void ss_image_glue_overlay(ISP_IQParamTypeDef *iq)
     ss_image_cfg_t cfg;
     ss_image_glue_get(&cfg);
     if (cfg.wb == SS_WB_AUTO) {
-        /* us-v4.3.1-12: the unmeasured profiles out of the automatic white balance's list (the
-         * overlay below does the same; done here first to log it, once a boot) */
-        static bool s_drop_logged = false;
-        char dropped[48];
-        if (ss_image_iq_awb_drop_unreferenced(iq, dropped, sizeof(dropped)) > 0 && !s_drop_logged) {
-            s_drop_logged = true;
-            LOG_SVC_INFO("SiteSentry: automatic white balance leaves out %s: it has no reference colour", dropped);
+        /* us-v4.3.1-13: the list the automatic white balance gets, said once a boot (the overlay
+         * below does the same again, which changes nothing) */
+        static bool s_auto_logged = false;
+        char why[64];
+        int n = ss_image_iq_awb_auto(iq, why, sizeof(why));
+        if (!s_auto_logged) {
+            s_auto_logged = true;
+            if (n > 0) {
+                char list[96];
+                size_t used = 0;
+                list[0] = '\0';
+                for (int i = 0; i < n && used + 1 < sizeof(list); i++) {
+                    snprintf(list + used, sizeof(list) - used, "%s%.15s %u K", i ? ", " : "", iq->AWBAlgo.label[i],
+                             (unsigned)iq->AWBAlgo.referenceColorTemp[i]);
+                    used = strlen(list);
+                }
+                LOG_SVC_INFO("SiteSentry: automatic white balance on, profiles %s (those with a reference colour)",
+                             list);
+            } else {
+                LOG_SVC_WARN("SiteSentry: automatic white balance cannot start on this tuning (%s), so the "
+                             "tuning's own white balance stays. A set_image wb preset fixes the colours", why);
+            }
         }
     }
     (void)ss_image_overlay_iq(iq, &cfg);
@@ -122,9 +137,8 @@ void ss_image_glue_overlay(ISP_IQParamTypeDef *iq)
  * so make the note match (the camera's thread, as the ISP's own algorithms) */
 static void note_wb_ref(ISP_HandleTypeDef *h)
 {
-    ISP_IQParamTypeDef *iq = ISP_SVC_IQParam_Get(h);
-    int p = ss_image_iq_manual_profile(iq);
-    if (p >= 0) (void)ISP_SVC_Misc_SetWBRefMode(h, iq->AWBAlgo.referenceColorTemp[p]);
+    uint32_t k = ss_image_iq_note_temp(ISP_SVC_IQParam_Get(h));
+    if (k) (void)ISP_SVC_Misc_SetWBRefMode(h, k);
 }
 
 void ss_image_glue_frame(ISP_HandleTypeDef *hIsp, uint32_t frame_id)
@@ -187,60 +201,33 @@ void ss_image_glue_report(ss_image_report_t *r)
     r->isp_mode = (device_service_image_get_config(&ic) == AICAM_OK) ? ic.isp_mode : 0xFFFFFFFFu;
     ss_image_glue_get(&r->cfg);
 
-    uint32_t now = (uint32_t)osKernelGetTickCount();
-    r->running = s_have_frames && (now - s_last_frame_ms) < SS_IMAGE_RUNNING_MS;
+    uint32_t tick = (uint32_t)osKernelGetTickCount();
+    r->running = s_have_frames && (tick - s_last_frame_ms) < SS_IMAGE_RUNNING_MS;
     if (!r->running) return;
     ISP_HandleTypeDef *h = CMW_CAMERA_GetISPHandle();
     if (!h) { r->running = false; return; }
 
     /* the same reads as ST's GET /api/v1/isp/awb and /api/v1/isp/aec (api_isp_module.c) */
-    ISP_IQParamTypeDef *iq = ISP_SVC_IQParam_Get(h);
-    r->awb_enabled = iq->AWBAlgo.enable != 0;
-    r->awb_ok = ss_image_iq_awb_check(iq, r->awb_problem, sizeof(r->awb_problem));
-    /* us-v4.3.1-12: and ST's algorithm agrees (its error is in the ISP's status every frame) */
-    if (r->awb_ok && r->awb_enabled && ISP_GetStatus(h) == ISP_ERR_AWB) {
-        r->awb_ok = false;
-        snprintf(r->awb_problem, sizeof(r->awb_problem), "the ISP refused its tuning");
-    }
-    r->flicker_hz = (uint32_t)iq->AECAlgo.antiFlickerFreq;
-
-    ISP_ISPGainTypeDef g;
-    memset(&g, 0, sizeof(g));
-    if (ISP_SVC_ISP_GetGain(h, &g) == ISP_OK && g.enable) {
-        r->gain_on = true;
-        r->gain_r = g.ispGainR;
-        r->gain_g = g.ispGainG;
-        r->gain_b = g.ispGainB;
-    }
+    ss_image_isp_now_t now;
+    memset(&now, 0, sizeof(now));
+    if (ISP_SVC_ISP_GetGain(h, &now.gain) != ISP_OK) now.gain.enable = 0;
     ISP_ColorConvTypeDef cc;
     memset(&cc, 0, sizeof(cc));
-    r->ccm_on = (ISP_SVC_ISP_GetColorConv(h, &cc) == ISP_OK && cc.enable);
+    now.ccm_on = (ISP_SVC_ISP_GetColorConv(h, &cc) == ISP_OK && cc.enable);
+    now.awb_error = ISP_GetStatus(h) == ISP_ERR_AWB;
+    now.awb_temp = Meta.colorTemp;
+    uint8_t automatic = 0;
+    uint32_t temp = 0;
+    if (ISP_GetWBRefMode(h, &automatic, &temp) == ISP_OK && !automatic) now.ref_temp = temp;
+    ss_image_report_wb(r, ISP_SVC_IQParam_Get(h), &now);
 
-    if (!r->awb_enabled) {
-        /* manual: the profile whose gains are in the ISP now (a preset, or ST's page) */
-        for (int i = 0; r->gain_on && i < SS_IMAGE_PROFILES && iq->AWBAlgo.referenceColorTemp[i] != 0; i++) {
-            if (r->gain_r == iq->AWBAlgo.ispGainR[i] && r->gain_g == iq->AWBAlgo.ispGainG[i] &&
-                r->gain_b == iq->AWBAlgo.ispGainB[i]) {
-                r->profile = i;
-                break;
-            }
-        }
-        if (r->profile >= 0) {
-            r->color_temp = iq->AWBAlgo.referenceColorTemp[r->profile];
-        } else {
-            uint8_t automatic = 0;
-            uint32_t temp = 0;
-            if (ISP_GetWBRefMode(h, &automatic, &temp) == ISP_OK && !automatic) r->color_temp = temp;
-        }
-    } else if (r->awb_ok) {
-        r->color_temp = Meta.colorTemp;
-        for (int i = 0; r->color_temp && i < SS_IMAGE_PROFILES && iq->AWBAlgo.referenceColorTemp[i] != 0; i++) {
-            if (iq->AWBAlgo.referenceColorTemp[i] == r->color_temp) { r->profile = i; break; }
-        }
-    }
-    if (r->profile >= 0) {
-        memcpy(r->profile_label, iq->AWBAlgo.label[r->profile], sizeof(r->profile_label) - 1);
-        r->profile_label[sizeof(r->profile_label) - 1] = '\0';
+    /* us-v4.3.1-13: the sensor, so the report says which tuning it is (9011 and 9012 were written
+     * for the IMX335; the bench camera is an OS04C10) */
+    CMW_Sensor_Name_t sensor = CMW_UNKNOWN_Sensor;
+    if (CMW_CAMERA_GetSensorName(&sensor) == CMW_ERROR_NONE) {
+        const char *name = sensor == CMW_OS04C10_Sensor ? "OS04C10" : sensor == CMW_IMX335_Sensor ? "IMX335" :
+                           sensor == CMW_VD66GY_Sensor ? "VD66GY" : "";
+        snprintf(r->sensor, sizeof(r->sensor), "%s", name);
     }
 
     ISP_SensorExposureTypeDef e = { 0 };
