@@ -29,6 +29,8 @@ void ss_image_glue_overlay(ISP_IQParamTypeDef *iq);
  * 60 seconds, and after a camera start records the preset in force for ST's GET /api/v1/isp/awb.
  */
 void ss_image_glue_frame(ISP_HandleTypeDef *hIsp, uint32_t frame_id);
+/** us-v4.3.1-14: the once-a-minute image log line, from the camera's thread after the ISP lock is let go. */
+void ss_image_glue_frame_log(void);
 
 /** The setting kept (the defaults when none). */
 void ss_image_glue_get(ss_image_cfg_t *cfg);

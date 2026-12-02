@@ -3,6 +3,7 @@
  * @brief SiteSentry fork (us-v4.3.1-11, -12, -13): image colour and exposure on the camera. See ss_image_glue.h.
  */
 #include "ss_image_glue.h"
+#include "ss_super_glue.h"   /* us-v4.3.1-14: the recovery state */
 #include "ss_image_isp.h"
 #include "isp_services.h"
 #include "isp_api.h"
@@ -104,6 +105,13 @@ void ss_image_glue_overlay(ISP_IQParamTypeDef *iq)
     if (!iq) return;
     ss_image_cfg_t cfg;
     ss_image_glue_get(&cfg);
+    /* us-v4.3.1-14: in the recovery state (restarted in a loop) a stored white balance preset is not
+     * used until the camera has run cleanly: the tuning's automatic white balance instead. The
+     * setting itself is kept and comes back when recovery ends. */
+    if (ss_super_recovery() && cfg.wb != SS_WB_AUTO) {
+        cfg.wb = SS_WB_AUTO;
+        cfg.wb_set = false;
+    }
     if (cfg.wb == SS_WB_AUTO) {
         /* us-v4.3.1-13: the list the automatic white balance gets, said once a boot (the overlay
          * below does the same again, which changes nothing) */
@@ -160,6 +168,8 @@ void ss_image_glue_frame(ISP_HandleTypeDef *hIsp, uint32_t frame_id)
         s_win_frame = frame_id;
     }
     s_last_frame_ms = now;
+    /* us-v4.3.1-14: the minute's log line is written by ss_image_glue_frame_log, after the camera's
+     * thread has let the ISP lock go */
 
     /* us-v4.3.1-12: ST's automatic white balance refusing to start (ISP_ERR_AWB from ISP_AWB_Init,
      * every frame) was silent: CMW_CAMERA_Run's result is not read. Say so once, in plain words,
@@ -181,7 +191,12 @@ void ss_image_glue_frame(ISP_HandleTypeDef *hIsp, uint32_t frame_id)
         }
     }
 
-    if (now - s_log_ms >= SS_IMAGE_LOG_EVERY_MS) {
+}
+
+void ss_image_glue_frame_log(void)
+{
+    uint32_t now = (uint32_t)osKernelGetTickCount();
+    if (s_have_frames && now - s_log_ms >= SS_IMAGE_LOG_EVERY_MS) {
         s_log_ms = now;
         ss_image_report_t r;
         ss_image_glue_report(&r);

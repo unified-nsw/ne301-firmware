@@ -222,6 +222,8 @@ void camera_fill_isp_iq_scene(cam_iq_scene_t scene, ISP_IQParamTypeDef *out_iq);
  *        no set_image setting), all zero when the sensor is unknown.
  */
 void camera_fill_isp_iq_builtin(ISP_IQParamTypeDef *out_iq);
+/* SiteSentry fork (us-v4.3.1-14): times a start, stop, hot-swap or frame could not get the ISP lock in time */
+uint32_t camera_isp_lock_missed(void);
 
 /**
  * @brief Overlay grayscale (BT.601 luma) ISP settings on an IQ profile.

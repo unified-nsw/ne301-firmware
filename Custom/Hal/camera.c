@@ -1356,6 +1356,36 @@ static int pipe2_stop(camera_t *camera)
                           &camera->pipe2_param, &camera->pipe2_dq, &camera->state.pipe2_state);
 }
 
+/* SiteSentry fork (us-v4.3.1-13, -14): the ISP lock. Held by the camera's thread around the ISP's
+ * algorithms (which also write the sensor's exposure over I2C), and, from 9014, by the pipeline
+ * and sensor start and stop (a capture restarts them) and the hot-swap, so none of these overlap.
+ * Every wait for it is bounded (9014): the camera's thread skips a frame's algorithms rather than
+ * wait (CAMERA_ISP_LOCK_FRAME_MS), and a start, stop or hot-swap waits at most
+ * CAMERA_ISP_LOCK_WAIT_MS (a start or stop then goes ahead, counted; a hot-swap says busy). Order:
+ * the camera mutex, then the ISP lock; never the other way. */
+static osMutexId_t g_isp_mtx;
+static volatile uint32_t g_isp_lock_missed;
+#define CAMERA_ISP_LOCK_FRAME_MS  200u
+#define CAMERA_ISP_LOCK_WAIT_MS   2000u
+
+static bool camera_isp_lock(uint32_t ms)
+{
+    if (!g_isp_mtx) return true;   /* not made yet: nothing to serialise against */
+    if (osMutexAcquire(g_isp_mtx, ms) == osOK) return true;
+    g_isp_lock_missed++;
+    return false;
+}
+
+static void camera_isp_unlock(bool held)
+{
+    if (held && g_isp_mtx) osMutexRelease(g_isp_mtx);
+}
+
+uint32_t camera_isp_lock_missed(void)
+{
+    return g_isp_lock_missed;
+}
+
 static int camera_start(void *priv)
 {
     LOG_DRV_DEBUG("camera_start \r\n");
@@ -1375,6 +1405,7 @@ static int camera_start(void *priv)
         osMutexRelease(camera->mtx_id);
         return AICAM_OK;
     }
+    bool isp_held = camera_isp_lock(CAMERA_ISP_LOCK_WAIT_MS);   /* SiteSentry fork (us-v4.3.1-14) */
 
 #ifndef ISP_MW_TUNING_TOOL_SUPPORT
     // Set ISP initialization parameters before starting camera
@@ -1385,6 +1416,7 @@ static int camera_start(void *priv)
         ret = pipe1_start(camera);
         if(ret != AICAM_OK){
             camera->mtx_isr = 0;
+            camera_isp_unlock(isp_held);
             osMutexRelease(camera->mtx_id);
             return ret;
         }
@@ -1394,6 +1426,7 @@ static int camera_start(void *priv)
         ret = pipe2_start(camera);
         if(ret != AICAM_OK){
             camera->mtx_isr = 0;
+            camera_isp_unlock(isp_held);
             osMutexRelease(camera->mtx_id);
             return ret;
         }
@@ -1401,6 +1434,7 @@ static int camera_start(void *priv)
 
     camera->state.camera_state = CAMERA_START;
     camera->mtx_isr = 0;
+    camera_isp_unlock(isp_held);
     osMutexRelease(camera->mtx_id);
     return AICAM_OK;
 }
@@ -1420,6 +1454,7 @@ static int camera_stop(void *priv)
         osMutexRelease(camera->mtx_id);
         return AICAM_OK;
     }
+    bool isp_held = camera_isp_lock(CAMERA_ISP_LOCK_WAIT_MS);   /* SiteSentry fork (us-v4.3.1-14) */
 
     if((camera->device_ctrl_pipe & CAMERA_CTRL_PIPE1_BIT) != 0){
         pipe1_stop(camera);
@@ -1431,12 +1466,11 @@ static int camera_stop(void *priv)
 
     camera->state.camera_state = CAMERA_STOP;
     camera->mtx_isr = 0;
+    camera_isp_unlock(isp_held);
     osMutexRelease(camera->mtx_id);
     return AICAM_OK;
 }
 
-/* SiteSentry fork (us-v4.3.1-13): the ISP lock (see cameraProcess) */
-static osMutexId_t g_isp_mtx;
 
 static void cameraProcess(void *argument)
 {
@@ -1491,12 +1525,16 @@ static void cameraProcess(void *argument)
                the automatic white balance and exposure are part way through a frame. Stock relied
                on mtx_id, but this thread never took it (commented out above, as here). Only this
                lock is taken here, never mtx_id, so the order is always mtx_id then the ISP lock. */
-            if (g_isp_mtx) osMutexAcquire(g_isp_mtx, osWaitForever);
-            CMW_CAMERA_Run();
-            /* SiteSentry fork (us-v4.3.1-11): frames a second, the image log line, and the preset's
-               note for GET /api/v1/isp/awb after a start; in this thread, as the ISP's algorithms */
-            ss_image_glue_frame(CMW_CAMERA_GetISPHandle(), (uint32_t)camera->current_frame_id);
-            if (g_isp_mtx) osMutexRelease(g_isp_mtx);
+            /* us-v4.3.1-14: never waits long: a frame whose algorithms cannot run now is skipped
+               (a start, stop or hot-swap holds the lock), the next frame runs them */
+            if (camera_isp_lock(CAMERA_ISP_LOCK_FRAME_MS)) {
+                CMW_CAMERA_Run();
+                /* SiteSentry fork (us-v4.3.1-11): frames a second and the preset's note for GET
+                   /api/v1/isp/awb after a start; in this thread, as the ISP's algorithms */
+                ss_image_glue_frame(CMW_CAMERA_GetISPHandle(), (uint32_t)camera->current_frame_id);
+                camera_isp_unlock(true);
+                ss_image_glue_frame_log();   /* us-v4.3.1-14: the log line, with the ISP lock let go */
+            }
 #endif
         }
         // if (g_camera.current_frame_id % 30 == 0) {
@@ -1644,7 +1682,11 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 ret = AICAM_ERROR_BUSY;
                 break;
             }
-            ret = pipe1_start(camera);
+            {   /* SiteSentry fork (us-v4.3.1-14): under the ISP lock, bounded */
+                bool isp_held = camera_isp_lock(CAMERA_ISP_LOCK_WAIT_MS);
+                ret = pipe1_start(camera);
+                camera_isp_unlock(isp_held);
+            }
             break;
 
         case CAM_CMD_SET_PIPE1_STOP:
@@ -1652,7 +1694,11 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 ret = AICAM_ERROR_BUSY;
                 break;
             }
-            ret = pipe1_stop(camera);
+            {   /* SiteSentry fork (us-v4.3.1-14): under the ISP lock, bounded */
+                bool isp_held = camera_isp_lock(CAMERA_ISP_LOCK_WAIT_MS);
+                ret = pipe1_stop(camera);
+                camera_isp_unlock(isp_held);
+            }
             break;
 
         case CAM_CMD_SET_PIPE2_START:
@@ -1660,7 +1706,11 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 ret = AICAM_ERROR_BUSY;
                 break;
             }
-            ret = pipe2_start(camera);
+            {   /* SiteSentry fork (us-v4.3.1-14): under the ISP lock, bounded */
+                bool isp_held = camera_isp_lock(CAMERA_ISP_LOCK_WAIT_MS);
+                ret = pipe2_start(camera);
+                camera_isp_unlock(isp_held);
+            }
             break;
 
         case CAM_CMD_SET_PIPE2_STOP:
@@ -1668,7 +1718,11 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 ret = AICAM_ERROR_BUSY;
                 break;
             }
-            ret = pipe2_stop(camera);
+            {   /* SiteSentry fork (us-v4.3.1-14): under the ISP lock, bounded */
+                bool isp_held = camera_isp_lock(CAMERA_ISP_LOCK_WAIT_MS);
+                ret = pipe2_stop(camera);
+                camera_isp_unlock(isp_held);
+            }
             break;
 
         case CAM_CMD_GET_PIPE1_BUFFER:
@@ -1981,9 +2035,13 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                     break;
                 }
                 /* SiteSentry fork (us-v4.3.1-13): with the ISP's algorithms held (see cameraProcess) */
-                if (g_isp_mtx) osMutexAcquire(g_isp_mtx, osWaitForever);
+                /* us-v4.3.1-14: a bounded wait; busy rather than block the camera */
+                if (!camera_isp_lock(CAMERA_ISP_LOCK_WAIT_MS)) {
+                    ret = AICAM_ERROR_BUSY;
+                    break;
+                }
                 ret = camera_apply_isp_iq_runtime(hIsp, (ISP_IQParamTypeDef *)ubuf);
-                if (g_isp_mtx) osMutexRelease(g_isp_mtx);
+                camera_isp_unlock(true);
                 if (ret == AICAM_OK) {
                     memcpy(&camera->isp_iq_param, ubuf, sizeof(ISP_IQParamTypeDef));
                 }
