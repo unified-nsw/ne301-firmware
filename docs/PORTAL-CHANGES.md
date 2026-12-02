@@ -1708,3 +1708,50 @@ settings shows the card's state and a "Format SD card" button with a confirmatio
 
 Tests (`parse.ts`): each `sd.status` including `formatting` and `busy`; an `sd` with and without
 `size_mb`; each `format.state`; `recordings_reset` true; a `format_sd` ack and each failure reason.
+
+## 28. A fault restart, the full breadcrumb and the web server's stack (us-v4.3.1-17)
+
+Bench, 2 Dec: 9016 and then 9015 had hard faults in the camera's web server while the SiteSentry
+tab was open. Each fault was followed by a watchdog restart 16 s later (`docs/SITESENTRY.md`, "The
+web server fault after 9016 (9017)"). From us-v4.3.1-17 a fault restarts the camera at once, and the
+next upload says so:
+
+```json
+"last_restart": { "reason": "fault", "at_uptime_s": null,
+  "detail": "a fault stopped the processor and the camera restarted at once (the breadcrumb says where); before the restart: up 14 s; ...",
+  "breadcrumb": "before the restart: up 14 s; wdgTask last ran at 14 s, the supervisor last passed at 13 s; a hard fault stopped the processor in web_server; pc 0x90191506 lr 0x9008a1c3; cfsr 0x00008200 hfsr 0x40000000 bfar 0x... mmfar 0x...; r0 0x... r1 0x... r2 0x... r3 0x... r12 0x...",
+  "web_closed": true, "restarts_in_row": 1, "recovery": false }
+```
+
+- **New `last_restart.reason`: `"fault"`.** A fault handler (hard, memory, bus, secure fault or
+  NMI) stopped the processor and restarted the camera at once. Before 9017 the same event showed
+  as `watchdog`. It counts toward recovery like `watchdog`: two in a row and the camera is in
+  recovery (section 23).
+- **`last_restart.breadcrumb` is now complete** after a fault: pc, lr, cfsr, hfsr, bfar, mmfar and
+  the stacked r0 to r3 and r12, in groups separated by "; ". It is sent whole (9016's log lost
+  part of it). Still plain words for staff and Claude: show it, do not parse it.
+- **New `last_restart.web_closed`** (bool, only with `fault`): the fault was in the camera's web
+  server, so the SiteSentry settings on the camera's own page answer 503 until the camera restarts
+  again. The camera itself, check-ins, photos and commands from the portal all work as usual.
+- **New `sitesentry.web_stack_free`** (number, bytes, every upload that carries the `sitesentry`
+  block): the least free stack the camera's web server task has had since this start. Its stack is
+  32768 bytes.
+- **New `sitesentry.bad_lock`** (object, only while it happened in this start): `{ "count": 3,
+  "pointer": "0x...", "caller": "0x..." }`. The camera refused to take a lock through a pointer that
+  is not memory (before 9017 this was a fault and a restart). The pointer and caller are the first
+  one's; Claude decodes the caller against the build.
+
+What the portal should do:
+
+1. **Parse** `fault` as a known reason ("a fault stopped the camera's processor and it restarted at
+   once"), `web_closed`, `web_stack_free` and `bad_lock`, all optional.
+2. **Staff camera page**: show the breadcrumb under the restart line, in small text (as section 26).
+   With `web_closed` true, add "The camera's own SiteSentry settings page is closed until its next
+   restart."
+3. **Alert staff** once when a camera reports `fault`, and when it reports `bad_lock`, with the
+   breadcrumb or the pointer and caller in the alert, so Claude can decode them.
+4. Do not alert on `web_stack_free`; show it on the staff diagnostics page only. A value under 4096
+   is worth telling Claude.
+
+Tests (`parse.ts`): `fault` with and without `web_closed`; a breadcrumb with every register; an
+upload with `web_stack_free`; one with `bad_lock`; an older upload without any of them.

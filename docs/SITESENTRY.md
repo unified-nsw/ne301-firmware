@@ -48,13 +48,14 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 20. [The restart loop and the damaged card (9014)](#the-restart-loop-and-the-damaged-card-9014)
 21. [The service that hung from the start (9015)](#the-service-that-hung-from-the-start-9015)
 22. [Formatting the SD card (9016)](#formatting-the-sd-card-9016)
-23. [What the camera stores](#what-the-camera-stores)
-24. [Building](#building)
-25. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-26. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-27. [Bench test plan](#bench-test-plan)
-28. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-29. [Licence](#licence)
+23. [The web server fault after 9016 (9017)](#the-web-server-fault-after-9016-9017)
+24. [What the camera stores](#what-the-camera-stores)
+25. [Building](#building)
+26. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+27. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+28. [Bench test plan](#bench-test-plan)
+29. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+30. [Licence](#licence)
 
 ## What the fork does
 
@@ -3267,6 +3268,158 @@ from the camera's web page. Then either press "Format SD card" on the SiteSentry
 settings, or let the portal send `format_sd`. It takes under a minute; the tab then says "The SD card
 is working" with its size. If it fails, the tab and the portal give the reason; "the card does not
 answer" or "format failed" means the card should be replaced.
+
+## The web server fault after 9016 (9017)
+
+**Bench, 2 Dec, 15:30 to 15:33 (AEDT).** 9016 was loaded with the SiteSentry tab open in Lucas's
+browser. Each of its starts ended about 14 s in: a hard fault in the `web_server` task at pc
+`0x90191506`, then a watchdog restart. After three starts FSBL went back to 9015, which faulted the
+same way (pc `0x901904ee`, about 11 s in) twice, entered recovery, and has stayed up since.
+
+### What is proven
+
+- **Where.** Both pcs are the same instruction in `osMutexAcquire`,
+  `Middlewares/ST/cmsis_rtos_threadx/cmsis_os2.c:2775`: `ldr r3,[r3,#0]`, the read of
+  `mutex_ptr->tx_mutex_id` in `(mutex_id == NULL) || (mutex_ptr->tx_mutex_id != TX_MUTEX_ID)`.
+  CFSR `0x00008200` is a precise bus fault with a valid fault address. So a web request passed
+  `osMutexAcquire` a non-NULL lock pointer that does not point at memory.
+- **The addresses are valid.** The pcs were decoded with `addr2line` and `objdump` against the
+  exact builds: 9016's ELF gives the released `ne301_App.bin` (sha256 `383d07e3...`). 9015 was
+  rebuilt at `68437d0`. Its `.bin` equals the release byte for byte, except for one 8 character
+  `__TIME__` string; with that string patched, the sha256 is exactly the release's (`46dc08cc...`).
+- **The caller was lost.** 9016 logged the breadcrumb in 180 character pieces. With the log's own
+  prefix, the first piece passed the 256 byte line limit (`debug.c`), and the lr was cut off.
+- **The "restart count was not read within 3000 ms" warnings** (310 since 9015 was loaded) are a
+  separate bug in `decide()` (`ss_super_glue.c`). It took its turn with
+  `__atomic_exchange_n(&g_decided, 1)`, which wrote 1 over "done" (2). So every later call waited
+  3 s, logged the warning, and left 1 behind for the next caller. 9014 waited for ever at the same
+  place.
+
+### The likely cause (the caller is not yet proven)
+
+The settings page (`GET /api/v1/sitesentry/settings`, read by an open tab, which reconnects as soon
+as the web server is up after a restart) takes these locks:
+- the SiteSentry lock;
+- the live video, instant wake and SD card locks;
+- the clips lock (`ss_clip_status_json`);
+- the recorder's two locks (`ss_rec_status_json`).
+
+All of them but the last three are in SRAM `.bss`, which is zeroed at every start, so they are
+either NULL (refused safely) or made by `osMutexNew`. The clips and recorder locks were kept in
+`g_clip` and `g_rec`, which live in PSRAM. The PSRAM section (`.psram_section (NOLOAD)` in
+`Appli/STM32N657L0HXQ_LRUN.ld`) is never zeroed, so until `ss_clip_start` and `ss_rec_start` run,
+those structures hold whatever was there before: the last start's bytes, another build's, or noise.
+
+- `ss_clip_status_json` took the clips lock with no check that clips had started. A request that
+  arrived before `ss_clip_start` used whatever pointer PSRAM held.
+- `ss_rec_start` and `ss_clip_start` began with `if (started) return;`, reading "started" from
+  PSRAM before they cleared it. A start that found it set skipped its init and kept the old lock
+  pointer.
+
+This is the only way we found for the SiteSentry page's requests to reach `osMutexAcquire` with a
+pointer that is not a lock. It fits the timing: the tab's request lands seconds into a start, and
+whether it lands before the SiteSentry service starts depends on timing. The lr that would name the
+exact lock was lost, so this is not proven. 9017 removes this path and records the full registers
+next time.
+
+### Why 9015 is up now: not recovery alone
+
+The 9015 start at 15:32:34 was already in recovery (its log says "instant wake not connected: off
+while the camera recovers") and still faulted about 12 s in. The start at 15:33:03 was in recovery
+too and stayed up. So recovery is not what stopped the fault. The most likely reason is timing: the
+tab's request arrived after the SiteSentry service had started. That fits the cause above but is not
+proven. In 9017 the fault restart itself counts toward recovery, and the start after a fault in
+`web_server` closes the SiteSentry endpoints (below).
+
+### What 9017 changes
+
+- **Stale PSRAM is never trusted.** Whether clips and the recorder have started, and their three
+  locks, now live in SRAM (`s_clip_started`, `s_clip_mx`, `s_rec_started`, `s_qmx`, `s_ixmx`),
+  zeroed at every start. `g_clip` and `g_rec` are only read after their start has cleared them, and
+  every entry point checks the SRAM flag first (`ss_clip_status_json`, `ss_clip_set_standby` and
+  `ss_rec_sd_status` did not check before). A start after a warm restart now always runs its init.
+- **A bad lock pointer is refused, not followed.** `osMutexAcquire` and `osMutexRelease` refuse a
+  pointer that is not 4 byte aligned or not in RAM (AXI SRAM, DTCM, PSRAM). They answer
+  `osErrorParameter` and keep the first one's pointer and caller. The supervisor logs `SiteSentry:
+  N locks refused, pointer not in RAM; first 0x... from 0x...`, and every upload carries
+  `sitesentry.bad_lock` while the count is above 0. Any module's bad lock now shows up this way
+  instead of stopping the camera.
+- **Fault handlers restart at once.** The hard, memory, bus and secure fault handlers and NMI write
+  the breadcrumb, then call `NVIC_SystemReset`. They no longer spin for 16 s until the watchdog.
+  The console frame dump is gone: it printed through the console, which can itself wait.
+- **The full breadcrumb.** Besides pc, lr and cfsr, it now keeps:
+  - `hfsr`, `bfar` and `mmfar`;
+  - the stacked `r0` to `r3` and `r12` (the lock pointer is in r0).
+
+  It fills 20 words: `TAMP BKP20R` to `BKP31R` as before, plus `BKP12R` to `BKP19R`. It is logged
+  in lines of at most 100 characters, cut at "; ", each starting `SiteSentry breadcrumb:`. It is
+  sent whole in `last_restart.breadcrumb` (and appended to `detail`).
+- **A fault restart is reported as a fault and counts toward recovery.** The restart after a fault
+  is a software reset, so the breadcrumb (not the reset flags) says what happened:
+  `last_restart.reason` is the new `"fault"`. Two in a row put the camera in recovery, as two
+  watchdog restarts do.
+- **A fault in the web server closes the SiteSentry web endpoints for one start.** When the last
+  start ended with a fault in `web_server`, `GET` and `POST /api/v1/sitesentry/settings`,
+  `/sitesentry/checkin` and `/sitesentry/sd/format` answer error code 503 (in the usual envelope,
+  HTTP 200) with "The camera restarted after a fault in its web server, so the SiteSentry settings
+  are closed until the camera restarts again. The camera itself is running." The log says so at the
+  start. `last_restart.web_closed` is true. So a tab left open cannot fault the camera again and
+  again.
+- **`decide()` once per start.** The first caller moves 0 to 1 with a compare and exchange (it no
+  longer writes over "done"), and a caller after it is done returns at once (`ss_decide_turn`). The
+  3000 ms warning can now only appear while the first caller is still reading the flash.
+- **The web server's stack.** Its high-water mark (the least free it has had; the stack is 32 KB) is
+  sent on every upload as `sitesentry.web_stack_free` (bytes), and the supervisor's restart report
+  lists it with the other stacks (`web_server`, ninth). Every stack in that report is now measured
+  from the untouched fill pattern. From `-fstack-usage`, the deepest SiteSentry page request is
+  about 1.5 KB of frames before cJSON and the log's formatting. That is far inside 32 KB, so stack
+  depth is not the cause.
+- **"Failed to lock camera buffer for AI drawing: -6".** -6 is `AICAM_ERROR_BUSY`: another reader
+  (a recorder or clip subscriber, or the encoder) still held that camera frame, so the AI boxes were
+  left off that one frame of the live stream. It is harmless and unrelated to the fault. It was
+  logged for every such frame, about once a second. Now it is one line a minute with the count
+  ("AI boxes left off N frames since the last such line").
+- Everything from 9016 is kept (`format_sd`, `sitesentry.sd` on every upload).
+
+### Memory and size
+
+About 2.2 KB more code than 9016; **5,980 bytes are left** in the App (4,187,300 of 4,193,280). No new
+PSRAM; 384 bytes more SRAM (mostly the longer breadcrumb text). The web pages are unchanged (still 1.5.0.9006). See
+`docs/SITESENTRY-BUILD.md`.
+
+### Checked on the build computer
+
+- `super` (127 checks, 24 new):
+  - `decide()` takes its turn once and later callers never wait;
+  - the 20 word breadcrumb in and out;
+  - every register in the detail;
+  - the log lines at most 100 characters with nothing lost;
+  - a fault in `web_server` told apart;
+  - `fault` as the reason after a software reset with a fault breadcrumb, a brown-out still a
+    brown-out;
+  - two fault restarts make recovery;
+  - `last_restart` for a fault.
+- `super9016` (new): the same checks with 9016's `decide()` must fail, and do (2 of them), which
+  reproduces the 2 Dec warnings.
+- `psram` (8 checks, new) and `psram9016` (new): a model of the start-up rules with a fake
+  `osMutexAcquire` that knows which locks this start made. The cases are a request before the service
+  starts, a warm restart, and PSRAM full of another build's bytes. 9017's rules pass; 9016's fail 6
+  checks, using a lock pointer from PSRAM that this start never made (the fault's path).
+- `psramsites` (new): the firmware sources themselves:
+  - no start flag or lock is read from `g_rec` or `g_clip`;
+  - the flags and locks are SRAM statics;
+  - `ss_clip_status_json` checks the flag;
+  - both lock calls refuse a pointer outside RAM;
+  - every fault handler restarts with `NVIC_SystemReset` after the breadcrumb.
+- Every other suite as before, all passing.
+- Not checked without a camera: the real fault (its caller will be in the next breadcrumb, if it
+  happens again), the backup registers `BKP12R` to `BKP19R`, the reset after a fault.
+
+**For Lucas:** load only `ne301_App_signed_v4.3.1.9017_pkg.bin` from the camera's web page (the web
+pages are unchanged; 1.5.0.9006 is already on the camera). Leaving the SiteSentry tab open is fine.
+If the camera restarts by itself, export the log and send it: the `SiteSentry breadcrumb:` lines
+now carry every register, and a line `SiteSentry: N locks refused` names a bad lock that was stopped
+before it could fault.
 
 ## What the camera stores
 

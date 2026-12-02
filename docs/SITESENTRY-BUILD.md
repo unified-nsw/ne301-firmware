@@ -675,3 +675,47 @@ checks (new, `sdfmt`)** and 122 command checks (`format_sd` now known). Web test
 checks pass; one older web test (`h264Player.test.ts`, "rejects payloads without an Annex-B start
 code") fails on 9015 too and is not touched by this build. Commits made inside the image, with
 CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-17 (2026-12-02)
+
+Branch `sitesentry`, built the same way with `make pkg VERSION_BUILD=9017`, behind the build
+sandbox's proxy. No warnings (the App is built with `-Werror`). New in 9017:
+- the clips and recorder start flags and locks are in SRAM (stale PSRAM is never trusted);
+- `osMutexAcquire` and `osMutexRelease` refuse a lock pointer outside RAM;
+- the fault handlers restart at once after the breadcrumb;
+- the breadcrumb keeps every register in 20 words and is logged in short lines;
+- the new restart reason `fault` counts toward recovery;
+- the SiteSentry web endpoints are closed for one start after a fault in the web server;
+- `decide()` runs once per start;
+- `sitesentry.web_stack_free`;
+- the AI drawing "busy" line once a minute.
+
+**The web pages did not change**: the web package is still 1.5.0.9006 and need not be loaded again.
+It was rebuilt from the same sources (its hash differs from 9016's only by build time).
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9017_pkg.bin` (load this) | 4189376 | `b0ebfbfa91202685b8f4790bd1cb5f45ea22b96b631578693ea7249f63ad7005` |
+| `ne301_Web_v1.5.0.9006_pkg.bin` (unchanged pages, rebuilt) | 330833 | `fce4792ce6f78ea11930fc695193cfd387559fff101c0c31909ec0be82706d68` |
+| `ne301_App.bin` | 4187300 | `742988dee80cbd511d83bb1f7715d893fe450168064a2ae7427177f772a356b5` |
+| `ne301_Web.bin` | 329809 | `26e3a202960b1f99aab278f06c5d6904492b50eb6432f8bc37145280b3c6135f` |
+
+The App grew by 2,248 bytes over 9016 and may use 4,193,280 bytes, so **5,980 bytes (about 6 KB)
+are left**. `Script/verify_ota_package.py` passes on both packages. The ELF is kept with the
+packages (`ne301_App_9017.elf`) so a pc or caller in a breadcrumb can be decoded.
+
+To decode 9015's fault, 9015 was rebuilt at `68437d0`, with the release's version strings
+(`3c70b41-dirty`, `sitesentry`, 2026-12-02 02:59:56) and `SOURCE_DATE_EPOCH`. Its `ne301_App.bin`
+differs from the released one only in one `__TIME__` string (`04:36:57` for `02:59:21`, from an object
+that was not rebuilt). With that string patched, its sha256 is the release's
+(`46dc08cc7e54b6b17799f9f4422ad4a623bfc50f82962368b5125065fd717b4d`).
+
+Host-side tests: every suite of 9016 again, all passing. New:
+- 24 more hang recovery checks (127);
+- `super9016`: 9016's `decide()` fails 2 checks, as it must;
+- `psram`: 8 checks;
+- `psram9016`: 9016's start-up rules fail 6 checks, as they must;
+- `psramsites`: source checks.
+
+The web tests were not run again: no web file changed. Commits are made inside the image, with
+CamThink's commit hooks on.
