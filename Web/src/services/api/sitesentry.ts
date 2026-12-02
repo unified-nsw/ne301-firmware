@@ -53,11 +53,26 @@ export interface SiteSentrySettings {
     /** 9005, solar: the battery level the pause follows */
     battery_pct?: number;
   };
+  /** us-v4.3.1-16: the recorder and the SD card (sitesentry.sd, docs/PORTAL-CHANGES.md section 27) */
+  record?: {
+    record_mode?: string;
+    sd?: SdState;
+  };
   power: {
     override: PowerOverride;
     detected: 'mains' | 'battery' | 'unknown';
     effective: 'mains' | 'battery' | 'solar' | 'unknown';
   };
+}
+
+export interface SdState {
+  status: 'ok' | 'missing' | 'error' | 'read_only' | 'full_cycling' | 'formatting' | 'busy' | string;
+  reason?: string;
+  size_mb?: number;
+  free_mb?: number;
+  fs?: string;
+  count?: number;
+  format?: { state: 'running' | 'done' | 'failed'; by: 'portal' | 'web'; since_s?: number; reason?: string };
 }
 
 const sitesentry = {
@@ -67,6 +82,7 @@ const sitesentry = {
   setOsdLiveView: (on: boolean) => request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { osd_live_view: on }),
   setPowerOverride: (power: PowerOverride) => request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { power_override: power }),
   setClipsEnabled: (enabled: boolean) => request.post<SiteSentrySettings>('/api/v1/sitesentry/settings', { clips_enabled: enabled }),
+  formatSd: () => request.post<{ started: boolean }>('/api/v1/sitesentry/sd/format', {}),
   checkInNow: () => request.post<SiteSentrySettings>('/api/v1/sitesentry/checkin', {}),
 };
 

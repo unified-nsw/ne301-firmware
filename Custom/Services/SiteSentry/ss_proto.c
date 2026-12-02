@@ -80,6 +80,7 @@ static ss_cmd_type_t type_of(const char *t)
     if (strcmp(t, "set_image") == 0) return SS_CMD_SET_IMAGE;
     if (strcmp(t, "set_record_mode") == 0) return SS_CMD_SET_RECORD_MODE;
     if (strcmp(t, "upload_recording") == 0) return SS_CMD_UPLOAD_RECORDING;
+    if (strcmp(t, "format_sd") == 0) return SS_CMD_FORMAT_SD;
     return SS_CMD_UNKNOWN;
 }
 
@@ -132,6 +133,7 @@ bool ss_parse_command(const cJSON *obj, ss_command_t *c)
         if (!ss_parse_detect(obj, &c->u.detect, c->reason, sizeof(c->reason))) c->valid = false;
         break;
     case SS_CMD_REPORT_HEALTH:
+    case SS_CMD_FORMAT_SD:       /* us-v4.3.1-16: no fields (any are ignored) */
         break;
     case SS_CMD_SET_CHECKIN_INTERVAL:
         if (!ss_parse_checkin(obj, &c->u.checkin, c->reason, sizeof(c->reason))) c->valid = false;

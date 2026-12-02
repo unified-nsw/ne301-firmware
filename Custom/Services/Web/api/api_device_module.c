@@ -2319,6 +2319,21 @@ static aicam_result_t sitesentry_checkin_handler(http_handler_context_t *ctx) {
     return api_response_success(ctx, str, "Check-in requested");
 }
 
+/**
+ * SiteSentry fork (us-v4.3.1-16): POST /api/v1/sitesentry/sd/format - format the SD card for an
+ * installer on site. The format runs on the recorder's task; this answers at once. The state and
+ * the result are in the settings' "sd" block.
+ */
+static aicam_result_t sitesentry_sd_format_handler(http_handler_context_t *ctx) {
+    if (!ctx) return AICAM_ERROR_INVALID_PARAM;
+    if (!web_api_verify_method(ctx, "POST")) {
+        return api_response_error(ctx, API_ERROR_METHOD_NOT_ALLOWED, "Only POST is allowed");
+    }
+    const char *why = ss_sd_format_from_web();
+    if (why) return api_response_error(ctx, API_ERROR_SERVICE_UNAVAILABLE, why);
+    return api_response_success_static(ctx, "{\"started\":true}", "Formatting the SD card");
+}
+
 /* ==================== Route Registration ==================== */
 
 /**
@@ -2512,6 +2527,13 @@ static const api_route_t device_module_routes[] = {
         .method = "POST",
         .path = API_PATH_PREFIX "/sitesentry/checkin",
         .handler = sitesentry_checkin_handler,
+        .require_auth = AICAM_TRUE,
+        .user_data = NULL
+    },
+    {
+        .method = "POST",
+        .path = API_PATH_PREFIX "/sitesentry/sd/format",
+        .handler = sitesentry_sd_format_handler,
         .require_auth = AICAM_TRUE,
         .user_data = NULL
     }

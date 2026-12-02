@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  POWER_OPTIONS, POWER_HELP, SOLAR_HELP, SIZE_OPTIONS, LIVE_VIEW_HELP, CLIPS_HELP, powerReading, labelNote, checkinStatus, clipsStatus,
+  POWER_OPTIONS, POWER_HELP, SOLAR_HELP, SIZE_OPTIONS, LIVE_VIEW_HELP, CLIPS_HELP, powerReading, labelNote, checkinStatus, clipsStatus, sdStatus, SD_FORMAT_CONFIRM,
 } from '@/pages/captureSettings/sitesentry-text';
 
 const clips = {
@@ -88,5 +88,35 @@ describe('SiteSentry settings wording', () => {
     const all = [POWER_HELP, SOLAR_HELP, powerReading('solar'), clipsStatus({ ...clips, low_battery: true, battery_pct: 20 }), LIVE_VIEW_HELP, CLIPS_HELP, clipsStatus(clips), clipsStatus({ ...clips, enabled: false, waiting: 3 }), ...SIZE_OPTIONS.map((o) => o.label), ...POWER_OPTIONS.map((o) => o.label), labelNote(osd), labelNote({ ...osd, enabled: false }),
       checkinStatus({ webhook: true, running: true, interval_s: 10, pending: false, last_s_ago: 300, last_ok: false })].join(' ');
     expect(all).not.toMatch(/[\u2013\u2014]/);
+  });
+});
+
+describe('SD card line (us-v4.3.1-16)', () => {
+  it('says when nothing is reported yet', () => {
+    expect(sdStatus(undefined)).toBe('The camera has not reported the SD card yet.');
+  });
+  it('shows size and free space when working', () => {
+    expect(sdStatus({ status: 'ok', size_mb: 121600, free_mb: 121597, fs: 'exFAT' }))
+      .toBe('The SD card is working. 118.8 GB, 118.7 GB free (exFAT).');
+  });
+  it('gives the reason a card is not used, without a double full stop', () => {
+    expect(sdStatus({ status: 'error', reason: 'the SD card could not be formatted; replace it' }))
+      .toBe('The SD card is not being used: the SD card could not be formatted; replace it.');
+    expect(sdStatus({ status: 'error', reason: 'The SD card could not be read or written. Try another card.' }))
+      .toBe('The SD card is not being used: The SD card could not be read or written. Try another card.');
+  });
+  it('shows a format running and the last result', () => {
+    expect(sdStatus({ status: 'formatting', format: { state: 'running', by: 'web', since_s: 3 } })).toBe('Formatting the SD card...');
+    expect(sdStatus({ status: 'ok', format: { state: 'done', by: 'web' } })).toBe('The SD card is working. The last format worked.');
+    expect(sdStatus({ status: 'error', reason: 'the SD card could not be formatted; replace it', format: { state: 'failed', by: 'portal', reason: 'format failed 0x90' } }))
+      .toContain('The last format failed: format failed 0x90.');
+  });
+  it('missing and busy', () => {
+    expect(sdStatus({ status: 'missing', reason: 'There is no SD card in the camera.' })).toBe('There is no SD card in the camera.');
+    expect(sdStatus({ status: 'busy' })).toBe('The SD card is busy just now.');
+  });
+  it('the confirmation says everything is deleted, with no long dashes', () => {
+    expect(SD_FORMAT_CONFIRM).toContain('Everything on it is deleted');
+    expect(SD_FORMAT_CONFIRM).not.toMatch(/[\u2013\u2014]/);
   });
 });

@@ -33,6 +33,7 @@ extern "C" {
 #define SD_STATE_MOUNTING        1u          /* set before the open, cleared after */
 #define SD_STATE_LEFT_ALONE      2u          /* do not open this card again until it is taken out */
 #define SD_STATE_STUCK           3u          /* the same, after a stuck operation */
+#define SD_STATE_FORMATTING      4u          /* us-v4.3.1-16: set before a format, cleared after */
 
 typedef enum {
     SD_PROBLEM_NONE = 0,
@@ -41,7 +42,20 @@ typedef enum {
     SD_PROBLEM_STUCK,                        /* an operation took too long and the camera restarted */
     SD_PROBLEM_OPEN_FAILED,                  /* FileX could not open it */
     SD_PROBLEM_RECOVERY,                     /* the camera's recovery state holds it back */
+    SD_PROBLEM_FORMAT_CUT,                   /* us-v4.3.1-16: the camera restarted while formatting it */
+    SD_PROBLEM_FORMAT_FAILED,                /* us-v4.3.1-16: a format failed */
 } sd_problem_t;
+
+/* us-v4.3.1-16: the result of sd_format_guarded() */
+typedef enum {
+    SD_FMT_OK = 0,
+    SD_FMT_NO_CARD,                          /* nothing in the slot */
+    SD_FMT_NO_ANSWER,                        /* the card did not answer (no size) */
+    SD_FMT_FAILED,                           /* FileX's format failed (code) */
+    SD_FMT_OPEN_FAILED,                      /* formatted, but it could not be opened (code) */
+    SD_FMT_BUSY,                             /* another task held the card */
+    SD_FMT_NOT_READY,                        /* the card's task has not started */
+} sd_fmt_rc_t;
 
 /** The plain reason for staff (sitesentry.sd.reason), NULL for none. */
 const char *sd_problem_reason(sd_problem_t p);

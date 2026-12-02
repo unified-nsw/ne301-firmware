@@ -17,6 +17,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include "cJSON.h"
 #include "ss_recmode.h"
 #include "ss_recindex.h"
@@ -55,6 +56,11 @@ void ss_rec_upload_done(const ss_rec_sent_t *sent);
 void ss_rec_status_json(cJSON *st);
 /** True when there is anything to report in the sitesentry block (mode on, or a card with recordings). */
 bool ss_rec_has_status(void);
+/** us-v4.3.1-16: format_sd (command id) or the web page (""): NULL when queued (or *dup: the same
+ *  command is already queued or running), else the reason it is refused. Never waits for the card. */
+const char *ss_rec_format_request(const char *command_id, bool *dup);
+/** us-v4.3.1-16: the SiteSentry task: a format that ended, once (its command id, result, reason). */
+bool ss_rec_format_collect(char *id, size_t idn, bool *ok, char *reason, size_t rn);
 
 #ifdef __cplusplus
 }

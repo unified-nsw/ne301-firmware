@@ -57,6 +57,8 @@ static volatile uint32_t g_sd_dma_err;
 static volatile uint32_t g_sd_hold_since;       /* uptime ms the card's lock was taken, 0 none */
 static volatile sd_problem_t g_sd_problem;
 static volatile bool g_sd_left_alone;           /* not opened until it is taken out (NVS) */
+static volatile uint32_t g_sd_fmt_since;        /* us-v4.3.1-16: uptime ms a format started, 0 none */
+static volatile bool g_sd_opening;              /* us-v4.3.1-16: the card's task is opening it */
 
 static void sd_state_write(uint8_t v)
 {
@@ -99,7 +101,17 @@ uint32_t sd_card_stuck_ms(void)
 
 void sd_leave_alone_next_start(void)
 {
+    if (g_sd_fmt_since) return;   /* us-v4.3.1-16: a format keeps its own mark (FORMATTING) */
     sd_state_write(SD_STATE_STUCK);
+}
+
+int sd_problem_code(void) { return (int)g_sd_problem; }
+
+uint32_t sd_format_running_ms(void)
+{
+    uint32_t since = g_sd_fmt_since;
+    uint32_t now = (uint32_t)rtc_get_uptime_ms();
+    return since ? (now - since ? now - since : 1u) : 0u;
 }
 
 void sd_note_recovery_hold(void)
@@ -1627,6 +1639,7 @@ static void sdProcess(void *argument)
     if(SD_IsDetected() && !sd_hold && !sd_mount_held()){
         sd_card_busy(true);   /* SiteSentry fork (us-v4.3.1-14) */
         sd_state_write(SD_STATE_MOUNTING);
+        g_sd_opening = true;   /* us-v4.3.1-16 */
         sd_status =  fx_media_open(&sd->sdio_disk, FX_SD_VOLUME_NAME, fx_stm32_sd_driver, (VOID *)FX_NULL, (VOID *) fx_sd_media_memory, FX_STM32_SD_DEFAULT_SECTOR_SIZE);
         /* Check the media open sd_status */
         if (sd_status != FX_SUCCESS){
@@ -1649,6 +1662,7 @@ static void sdProcess(void *argument)
             file_ops_switch(sd->file_ops_handle);
         }
         sd_state_write(SD_STATE_OK);
+        g_sd_opening = false;
         sd_card_busy(false);
     }
     sd->is_init = true;
@@ -1669,6 +1683,7 @@ static void sdProcess(void *argument)
                 sd_guard_io_reset(&g_sd_io);
                 g_sd_problem = SD_PROBLEM_NONE;
                 sd_state_write(SD_STATE_MOUNTING);
+                g_sd_opening = true;   /* us-v4.3.1-16 */
                 sd_status = fx_media_open(&sd->sdio_disk, FX_SD_VOLUME_NAME, fx_stm32_sd_driver, (VOID *)FX_NULL, (VOID *) fx_sd_media_memory, sizeof(fx_sd_media_memory));
                 if (sd_status != FX_SUCCESS){
                     LOG_DRV_ERROR("sd_init error 0x%x\r\n",sd_status);
@@ -1691,6 +1706,7 @@ static void sdProcess(void *argument)
                     sd->mode = SD_MODE_NORMAL;
                 }
                 sd_state_write(SD_STATE_OK);
+                g_sd_opening = false;
                 sd_card_busy(false);
 
             }else if(!SD_IsDetected() && sd->media_status == MEDIA_CLOSED){
@@ -1727,16 +1743,45 @@ int sd_file_ops_switch(void)
     return -1;
 }
 
-static int sd_format_card(void);
+static int sd_format_card(uint32_t *code);
 
-/* SiteSentry fork (us-v4.3.1-14): a format is a card operation the supervisor is told about */
+/* SiteSentry fork (us-v4.3.1-14): a format is a card operation the supervisor is told about.
+ * us-v4.3.1-16: sd_format_guarded: the card's lock is taken for the whole format (no other task
+ * uses the card while it is closed and rewritten), waiting at most lock_ms for it; the format is
+ * marked in NVS (SD_STATE_FORMATTING), so a start cut during it leaves the card alone and says why;
+ * a fresh start in the guard first (the "left alone" mark and the failure count cleared). */
+int sd_format_guarded(uint32_t lock_ms, uint32_t *code)
+{
+    if (code) *code = 0;
+    if (!g_sd.is_init || !g_sd.mtx_id || !g_sd.sem_id) return SD_FMT_NOT_READY;
+    if (!SD_IsDetected()) return SD_FMT_NO_CARD;
+    if (g_sd_opening || g_sd.mode == SD_MODE_FORMATING) return SD_FMT_BUSY;
+    if (osMutexAcquire(g_sd.mtx_id, lock_ms) != osOK) return SD_FMT_BUSY;
+    uint32_t now = (uint32_t)rtc_get_uptime_ms();
+    g_sd_hold_since = now ? now : 1;
+    g_sd_fmt_since = now ? now : 1;
+    sd_guard_fresh();
+    sd_state_write(SD_STATE_FORMATTING);
+    sd_card_busy(true);
+    LOG_DRV_WARN("SD card: formatting it (exFAT)\r\n");
+    int rc = sd_format_card(code);
+    sd_card_busy(false);
+    sd_state_write(SD_STATE_OK);
+    if (rc != SD_FMT_OK) {
+        /* not opened again by the card's task until it is taken out or formatted again */
+        g_sd_left_alone = true;
+        g_sd_problem = SD_PROBLEM_FORMAT_FAILED;
+    }
+    g_sd_fmt_since = 0;
+    sd_unlock();
+    osSemaphoreRelease(g_sd.sem_id);
+    return rc;
+}
+
 int sd_format(void)
 {
-    sd_guard_fresh();   /* a format gives the card a fresh start */
-    sd_card_busy(true);
-    int r = sd_format_card();
-    sd_card_busy(false);
-    return r;
+    uint32_t code;
+    return sd_format_guarded(5000u, &code) == SD_FMT_OK ? AICAM_OK : AICAM_ERROR;
 }
 
 /* SiteSentry fork (us-v4.3.1-14): the SiteSentry recovery state has ended: mount a card held back */
@@ -1745,13 +1790,11 @@ void sd_mount_release(void)
     if (g_sd.is_init && g_sd.sem_id) osSemaphoreRelease(g_sd.sem_id);
 }
 
-static int sd_format_card(void)
+static int sd_format_card(uint32_t *code)
 {
-    if (g_sd.is_init != true) {
-        LOG_DRV_ERROR("SD not initialized, cannot format.\n");
-        return AICAM_ERROR;
-    }
-
+    /* us-v4.3.1-16: FORMATING before the close: the close wakes the card's task, which must not
+     * open the card while it is being formatted */
+    g_sd.mode = SD_MODE_FORMATING;
     if (g_sd.media_status == MEDIA_OPENED) {
         fx_media_close(&g_sd.sdio_disk);
         g_sd.media_status = MEDIA_CLOSED;
@@ -1769,9 +1812,18 @@ static int sd_format_card(void)
     LOG_DRV_INFO("Starting SD format...\n");
     HAL_SD_CardInfoTypeDef cardinfo;
     HAL_SD_GetCardInfo(&hsd1, &cardinfo);
+    if (cardinfo.LogBlockNbr == 0) {
+        /* us-v4.3.1-16: a card never opened since start-up (left alone, or the open failed early):
+         * its size is not known yet */
+        (void)fx_stm32_sd_init(0);
+        HAL_SD_GetCardInfo(&hsd1, &cardinfo);
+    }
     ULONG total_sectors = cardinfo.LogBlockNbr;
-
-    g_sd.mode = SD_MODE_FORMATING;
+    if (total_sectors == 0) {
+        g_sd.mode = SD_MODE_UNKNOWN;
+        LOG_DRV_ERROR("SD format: the card does not answer\n");
+        return SD_FMT_NO_ANSWER;
+    }
     unsigned int status = fx_media_exFAT_format(
         &temp_media,
         fx_stm32_sd_driver,
@@ -1793,7 +1845,8 @@ static int sd_format_card(void)
     } else {
         g_sd.mode = SD_MODE_UNKNOWN;
         LOG_DRV_ERROR("exFAT format failed: 0x%02X (%u)\n", status, status);
-        return AICAM_ERROR;
+        if (code) *code = status;
+        return SD_FMT_FAILED;
     }
 
     // Open after formatting
@@ -1818,7 +1871,9 @@ static int sd_format_card(void)
             file_ops_switch(g_sd.file_ops_handle);
         }
         g_sd.media_status = MEDIA_OPENED;
+        g_sd.media_generation++;   /* us-v4.3.1-16: a new file system: the recorder looks again */
         g_sd.mode = SD_MODE_NORMAL;
+        g_sd_hold_since = 0;       /* the format's own lock: the size is read here */
         if (sd_get_disk_info(&info) == 0) {
             LOG_DRV_INFO("Format verification: Total %lu KB, Free %lu KB\n", 
                    info.total_KBytes, info.free_KBytes);
@@ -1826,10 +1881,10 @@ static int sd_format_card(void)
     } else {
         LOG_DRV_ERROR("SD open after format failed: 0x%02X (%u)\n", status, status);
         g_sd.mode = SD_MODE_UNKNOWN;
+        if (code) *code = status;
+        return SD_FMT_OPEN_FAILED;   /* us-v4.3.1-16: the caller releases the card's task */
     }
-    osSemaphoreRelease(g_sd.sem_id);
-
-    return AICAM_OK;
+    return SD_FMT_OK;
 }
 
 int sd_get_disk_info(sd_disk_info_t *info)

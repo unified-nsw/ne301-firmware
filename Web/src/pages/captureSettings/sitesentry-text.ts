@@ -1,5 +1,5 @@
 // SiteSentry fork: wording for the SiteSentry tab (kept apart so it is tested)
-import type { LabelSize, PowerOverride, SiteSentrySettings } from '@/services/api/sitesentry';
+import type { LabelSize, PowerOverride, SdState, SiteSentrySettings } from '@/services/api/sitesentry';
 
 export const POWER_OPTIONS: { value: PowerOverride; label: string }[] = [
   { value: 'auto', label: 'Automatic' },
@@ -85,4 +85,28 @@ export function clipsStatus(c: NonNullable<SiteSentrySettings['clips']>): string
   const waiting = c.waiting > 0 ? ` ${c.waiting} ${c.waiting === 1 ? 'clip is' : 'clips are'} waiting to upload.` : '';
   const last = c.last ? ` ${c.last}.` : '';
   return `${length} ${state}${waiting}${last}`;
+}
+
+export const SD_FORMAT_CONFIRM = 'Format the SD card? Everything on it is deleted: photos and recordings. The camera keeps working while it formats.';
+
+/** The SD card line on the SiteSentry tab (us-v4.3.1-16). */
+export function sdStatus(sd: SdState | undefined): string {
+  if (!sd) return 'The camera has not reported the SD card yet.';
+  const size = typeof sd.size_mb === 'number' && typeof sd.free_mb === 'number'
+    ? ` ${(sd.size_mb / 1024).toFixed(1)} GB, ${(sd.free_mb / 1024).toFixed(1)} GB free${sd.fs ? ` (${sd.fs})` : ''}.`
+    : '';
+  let line: string;
+  switch (sd.status) {
+    case 'ok': line = `The SD card is working.${size}`; break;
+    case 'missing': line = 'There is no SD card in the camera.'; break;
+    case 'formatting': line = 'Formatting the SD card...'; break;
+    case 'busy': line = 'The SD card is busy just now.'; break;
+    case 'full_cycling': line = `The SD card is full: the oldest recordings are being replaced.${size}`; break;
+    default: line = `The SD card is not being used: ${(sd.reason ?? 'it could not be read').replace(/\.$/, '')}.`;
+  }
+  if (sd.status !== 'formatting' && sd.format) {
+    if (sd.format.state === 'done') line += ' The last format worked.';
+    else if (sd.format.state === 'failed') line += ` The last format failed: ${(sd.format.reason ?? 'no reason given').replace(/\.$/, '')}.`;
+  }
+  return line;
 }

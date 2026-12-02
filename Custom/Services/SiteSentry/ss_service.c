@@ -30,6 +30,9 @@
 #include "ss_clip_glue.h"
 #include "ss_recmode.h"
 #include "ss_rec_glue.h"           /* us-v4.3.1-13: Recording mode */
+#include "ss_sdfmt.h"              /* us-v4.3.1-16: format_sd */
+#include "sd_file.h"
+#include "sd_guard.h"
 #include "ss_super_glue.h"          /* us-v4.3.1-13: hang recovery */
 #include "ss_live_glue.h"
 #include "ss_wake.h"
@@ -1215,6 +1218,64 @@ static void guard_at_start(void)
     unlock();
 }
 
+/* us-v4.3.1-16: format_sd. The command id is kept in NVS while the format runs, so a restart
+ * during it still ends the command (failed, with why) instead of formatting again on the resend */
+#define SS_NVS_FMT_ID "ss_fmtid"
+
+/* once per start: a format command id kept from before the restart ends that command (failed) */
+static bool fmt_restart_check(const char *this_id)
+{
+    static volatile bool done;
+    if (__atomic_exchange_n(&done, true, __ATOMIC_ACQ_REL)) return false;
+    char id[SS_ID_LEN];
+    memset(id, 0, sizeof(id));
+    if (storage_nvs_read(NVS_USER, SS_NVS_FMT_ID, id, sizeof(id)) != (int)sizeof(id) || !id[0]) return false;
+    id[sizeof(id) - 1] = '\0';
+    bool same = this_id && strcmp(this_id, id) == 0;
+    if (lock()) {
+        state_load_locked();
+        record_locked(id, AICAM_FALSE, ss_fmt_restart_reason(sd_problem_code() == SD_PROBLEM_FORMAT_CUT));
+        unlock();
+    }
+    memset(id, 0, sizeof(id));
+    (void)storage_nvs_write(NVS_USER, SS_NVS_FMT_ID, id, sizeof(id));
+    return same;
+}
+
+static void format_step(void)
+{
+    char id[SS_ID_LEN];
+    char why[SS_REASON_LEN];
+    bool ok = false;
+    (void)fmt_restart_check(NULL);
+    if (!ss_rec_format_collect(id, sizeof(id), &ok, why, sizeof(why))) return;
+    if (id[0]) {
+        record(id, ok ? AICAM_TRUE : AICAM_FALSE, ok ? NULL : why);
+        memset(id, 0, sizeof(id));
+        (void)storage_nvs_write(NVS_USER, SS_NVS_FMT_ID, id, sizeof(id));
+    }
+}
+
+static void do_format_sd(const ss_command_t *c)
+{
+    if (fmt_restart_check(c->id)) return;   /* the command cut by a restart, sent again: ended above */
+    bool dup = false;
+    const char *why = ss_rec_format_request(c->id, &dup);
+    if (dup) return;   /* this command is already queued or running: its result follows */
+    if (why) { record(c->id, AICAM_FALSE, why); return; }
+    /* taken: recorded by format_step when it ends; the id is kept until then */
+    char id[SS_ID_LEN];
+    memset(id, 0, sizeof(id));
+    snprintf(id, sizeof(id), "%s", c->id);
+    (void)storage_nvs_write(NVS_USER, SS_NVS_FMT_ID, id, sizeof(id));
+}
+
+const char *ss_sd_format_from_web(void)
+{
+    bool dup = false;
+    return ss_rec_format_request("", &dup);
+}
+
 static void execute_queued(ss_command_t *c)
 {
     switch (c->type) {
@@ -1253,6 +1314,8 @@ static void ss_task(void *arg)
         }
 
         uint64_t now = rtc_get_uptime_ms();
+        ss_super_where(SS_SUP_SITESENTRY, "loop: format result");
+        format_step();   /* us-v4.3.1-16 */
         ss_super_where(SS_SUP_SITESENTRY, "loop: start-up guard");
         guard_step(now);
         ss_super_where(SS_SUP_SITESENTRY, "loop: reading the settings");
@@ -1641,6 +1704,7 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
         case SS_CMD_SET_POWER: do_set_power(c); break;
         case SS_CMD_SET_CLIPS: do_set_clips(c); break;
         case SS_CMD_REPORT_HEALTH: do_report_health(c); break;
+        case SS_CMD_FORMAT_SD: do_format_sd(c); break;   /* us-v4.3.1-16 */
         case SS_CMD_LIVE_SNAPSHOTS: do_live(c); break;
         case SS_CMD_LIVE_STREAM: do_live_stream(c); break;
         case SS_CMD_SET_WAKE: do_set_wake(c); break;

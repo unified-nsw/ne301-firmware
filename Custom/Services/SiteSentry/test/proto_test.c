@@ -86,10 +86,12 @@ static void test_limits(void)
     EXPECT(c[6].valid && c[6].u.confidence_pct == 30);   /* 0.295 rounds to 0.30, as Math.round does */
 
     IT("upload_original is refused for now, unknown types are refused, nothing else is acted on");
-    EXPECT(parse("{\"commands\":[{\"id\":\"a\",\"type\":\"upload_original\",\"image_id\":\"x\"},{\"id\":\"b\",\"type\":\"format_sd\"},{\"id\":\"c\"}]}", c) == 3);
+    EXPECT(parse("{\"commands\":[{\"id\":\"a\",\"type\":\"upload_original\",\"image_id\":\"x\"},{\"id\":\"b\",\"type\":\"erase_everything\"},{\"id\":\"c\"}]}", c) == 3);
     EXPECT(c[0].type == SS_CMD_UPLOAD_ORIGINAL && !c[0].valid && strcmp(c[0].reason, "not supported yet") == 0);
     EXPECT(c[1].type == SS_CMD_UNKNOWN && !c[1].valid && strcmp(c[1].reason, "unknown command") == 0);
     EXPECT(c[2].type == SS_CMD_UNKNOWN && !c[2].valid);
+    IT("format_sd is known from us-v4.3.1-16 (it was the example of an unknown type before)");
+    EXPECT(parse("{\"commands\":[{\"id\":\"f\",\"type\":\"format_sd\"}]}", c) == 1 && c[0].valid && c[0].type == SS_CMD_FORMAT_SD);
 }
 
 static int count(const cJSON *root, const char *name)

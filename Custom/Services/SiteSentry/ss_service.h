@@ -146,6 +146,10 @@ aicam_result_t ss_settings_set_clips(aicam_bool_t enabled);
  */
 aicam_result_t ss_settings_checkin_now(void);
 
+/** us-v4.3.1-16: the camera's web page: format the SD card (the same worker as format_sd). NULL
+ *  when started, else the reason it is refused. Returns at once. */
+const char *ss_sd_format_from_web(void);
+
 #ifdef __cplusplus
 }
 #endif

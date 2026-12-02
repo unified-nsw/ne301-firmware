@@ -23,6 +23,8 @@
 #include "webhook_service.h"
 #include "generic_file.h"
 #include "sd_file.h"
+#include "sd_guard.h"
+#include "ss_sdfmt.h"
 #include "storage.h"
 #include "drtc.h"
 #include "debug.h"
@@ -143,7 +145,15 @@ typedef struct {
     char up_cmd[SS_REC_CMD_ID_LEN];
     volatile uint64_t up_sent, up_total;
     volatile bool up_active;
+
+    /* us-v4.3.1-16: format_sd (the index lock) */
+    ss_fmt_t fmt;
+    bool reset_pending;              /* recordings_reset: true until an upload with it is answered */
+    const char *sd_said, *sd_why;    /* the last sitesentry.sd status and reason logged */
 } rec_ctx_t;
+
+#define REC_NVS_RESET   "ss_recrst"  /* us-v4.3.1-16: recordings_reset waiting (one byte) */
+#define REC_FMT_LOCK_MS 10000u       /* the format waits this long for the card's lock */
 
 static rec_ctx_t g_rec IN_PSRAM;
 static uint8_t g_scratch[REC_SCRATCH] __attribute__((aligned(32))) IN_PSRAM;
@@ -606,6 +616,64 @@ static void write_step(uint64_t now)
     if (end) close_file();
 }
 
+/* us-v4.3.1-16: format_sd, run here (the recorder's own task, the one that uses the card), never
+ * in the reply path or the web task. sd_format_guarded waits at most 10 s for the card and tells
+ * the supervisor the card is busy; a format running 10 minutes is restarted by the supervisor and
+ * the card is then left alone (SD_STATE_FORMATTING) */
+static void run_format(uint64_t now)
+{
+    if (!ilock_for(REC_LOCK_OTHERS_MS)) return;
+    bool go = ss_fmt_take(&g_rec.fmt, (uint32_t)now);
+    if (go) {
+        uint8_t one = 1;
+        g_rec.reset_pending = true;   /* everything on the card goes: the portal is told once */
+        (void)storage_nvs_write(NVS_USER, REC_NVS_RESET, &one, sizeof(one));
+    }
+    iunlock();
+    if (!go) return;
+    LOG_SVC_WARN("SiteSentry: formatting the SD card (asked by the %s)", g_rec.fmt.by_web ? "camera's web page" : "portal");
+    ss_service_checkin_soon();
+    writer_abort("the SD card is being formatted");
+    uint32_t code = 0;
+    int rc = sd_format_guarded(REC_FMT_LOCK_MS, &code);
+    if (ilock()) {
+        ss_recindex_clear(&g_rec.ix);
+        g_rec.ix.card_id = 0;
+        g_rec.ix_ready = false;
+        g_rec.mounted = false;
+        g_rec.sd = SS_SD_UNKNOWN;
+        g_rec.total_b = g_rec.free_b = 0;
+        g_rec.fs[0] = '\0';
+        g_rec.next_card_ms = 0;
+        ss_fmt_finish(&g_rec.fmt, rc, code);
+        iunlock();
+    }
+    if (rc == SD_FMT_OK) LOG_SVC_INFO("SiteSentry: the SD card was formatted (exFAT) and opened");
+    else LOG_SVC_WARN("SiteSentry: the SD card was not formatted: %s", g_rec.fmt.reason);
+    ss_service_checkin_soon();
+}
+
+const char *ss_rec_format_request(const char *command_id, bool *dup)
+{
+    if (dup) *dup = false;
+    if (!g_rec.started) return "busy: the card is in use, try again";
+    ss_fmt_check_t k = { .card_in = sd_is_detected() != 0, .recovery = ss_super_recovery(),
+                         .rec_upload = g_rec.up_active, .ready = g_rec.running };
+    if (!ilock_for(REC_LOCK_OTHERS_MS)) return "busy: the card is in use, try again";
+    const char *why = ss_fmt_request(&g_rec.fmt, command_id, &k, (uint32_t)rtc_get_uptime_ms(), dup);
+    iunlock();
+    if (!why && !(dup && *dup)) ss_service_checkin_soon();
+    return why;
+}
+
+bool ss_rec_format_collect(char *id, size_t idn, bool *ok, char *reason, size_t rn)
+{
+    if (!g_rec.started || g_rec.fmt.state != SS_FMT_DONE || !ilock_for(REC_LOCK_OTHERS_MS)) return false;
+    bool got = ss_fmt_collect(&g_rec.fmt, id, idn, ok, reason, rn);
+    iunlock();
+    return got;
+}
+
 static void writer_task(void *arg)
 {
     (void)arg;
@@ -614,6 +682,7 @@ static void writer_task(void *arg)
     while (g_rec.running) {
         osDelay(REC_PASS_MS);
         uint64_t now = rtc_get_uptime_ms();
+        if (g_rec.fmt.state == SS_FMT_QUEUED) run_format(now);   /* us-v4.3.1-16 */
         if (!ss_super_recovery()) card_step(now);   /* 9014: the card is left alone in recovery */
 
         bool rec_mode = g_rec.cfg.mode == SS_RECMODE_RECORDING;
@@ -943,6 +1012,8 @@ void ss_rec_start(void)
     g_rec.boot_tag = (uint16_t)(random32() & 0xffffu);
     if (!g_rec.boot_tag) g_rec.boot_tag = 1;
     ss_recindex_init(&g_rec.ix, NULL, 0, grow);
+    uint8_t rst = 0;
+    if (storage_nvs_read(NVS_USER, REC_NVS_RESET, &rst, sizeof(rst)) == (int)sizeof(rst) && rst == 1) g_rec.reset_pending = true;
     g_rec.qmx = osMutexNew(NULL);
     g_rec.ixmx = osMutexNew(NULL);
     if (!g_rec.qmx || !g_rec.ixmx) { LOG_SVC_ERROR("SiteSentry recording: init failed"); return; }
@@ -1043,6 +1114,10 @@ void ss_rec_build_upload(cJSON *root, ss_rec_sent_t *sent)
     if (sent) memset(sent, 0, sizeof(*sent));
     if (!g_rec.started || !root || !ilock_for(REC_LOCK_OTHERS_MS)) return;   /* 9015: bounded (uploads) */
     if (g_rec.ix_ready && g_rec.mounted && g_rec.sd != SS_SD_MISSING) ss_recindex_add_to_upload(&g_rec.ix, root, sent);
+    if (g_rec.reset_pending) {   /* us-v4.3.1-16: the card was formatted: every recording is gone */
+        cJSON_AddTrueToObject(root, "recordings_reset");
+        if (sent) sent->reset = 1;
+    }
     cJSON *done = NULL, *failed = NULL;
     for (int i = 0; i < REC_RESULTS; i++) {
         const rec_result_t *x = &g_rec.res[i];
@@ -1076,6 +1151,11 @@ void ss_rec_upload_done(const ss_rec_sent_t *sent)
     static uint8_t jr[2 * SS_REC_REPORT_MAX * SS_RECJ_BYTES] IN_PSRAM;
     uint32_t n = ss_recindex_confirm(&g_rec.ix, sent, jr, 2 * SS_REC_REPORT_MAX);
     if (n && g_rec.ix_ready && g_rec.mounted && card_ok()) (void)ss_recj_append(&g_ops, jr, n);
+    if (g_rec.reset_pending && !ss_fmt_reset_after_upload(true, sent->reset != 0, ss_fmt_active(&g_rec.fmt))) {   /* us-v4.3.1-16 */
+        uint8_t zero = 0;
+        g_rec.reset_pending = false;
+        (void)storage_nvs_write(NVS_USER, REC_NVS_RESET, &zero, sizeof(zero));
+    }
     for (uint8_t k = 0; k < sent->result_count; k++) {
         for (int i = 0; i < REC_RESULTS; i++) {
             if (g_rec.res[i].used && g_rec.res[i].serial == sent->results[k]) memset(&g_rec.res[i], 0, sizeof(g_rec.res[i]));
@@ -1087,7 +1167,8 @@ void ss_rec_upload_done(const ss_rec_sent_t *sent)
 bool ss_rec_has_status(void)
 {
     /* 9014: a card the camera does not use (dead, left alone, held in recovery) is always reported */
-    return g_rec.started && (g_rec.cfg.mode != SS_RECMODE_OFF || g_rec.ix_ready || sd_problem_text() != NULL);
+    /* us-v4.3.1-16: always (record_mode and sd on every upload), so the portal sees why a card is not used */
+    return g_rec.started;
 }
 
 void ss_rec_status_json(cJSON *st)
@@ -1124,30 +1205,58 @@ void ss_rec_status_json(cJSON *st)
             cJSON_AddNumberToObject(r, "memory_kb", g_rec.arena_cap / 1024u);
         }
     }
-    const char *problem = sd_problem_text();   /* 9014: the card's guard */
-    if (g_rec.cfg.mode == SS_RECMODE_RECORDING || g_rec.ix_ready || problem) {
-        cJSON *sd = cJSON_AddObjectToObject(st, "sd");
-        if (sd) {
-            ss_sd_status_t s = ss_rec_sd_status(NULL);
+    /* us-v4.3.1-16: sitesentry.sd on every upload: the guard's reason, a format, a busy card */
+    cJSON *sd = cJSON_AddObjectToObject(st, "sd");
+    if (sd) {
+        sd_disk_info_t di;
+        int dr = sd_get_disk_info(&di);
+        ss_sdv_in_t vin = { .formatting = ss_fmt_active(&g_rec.fmt), .card_in = sd_is_detected() != 0,
+                            .open = sd_is_media_open() != 0, .info_rc = dr, .problem = sd_problem_text() };
+        const char *why = NULL;
+        ss_sdv_t v = ss_sd_view(&vin, &why);
+        const char *name = ss_sdv_name(v);
+        ss_sd_status_t s = SS_SD_OK;
+        if (!name) {
+            s = ss_rec_sd_status(NULL);
             if (s == SS_SD_UNKNOWN) s = SS_SD_OK;
-            if (problem && sd_is_detected()) s = SS_SD_ERROR;
-            cJSON_AddStringToObject(sd, "status", ss_sd_status_name(s));
-            const char *why = (problem && s == SS_SD_ERROR) ? problem : ss_sd_status_reason(s, g_rec.full_other);
-            if (why) cJSON_AddStringToObject(sd, "reason", why);
-            if (s != SS_SD_MISSING && g_rec.total_b) {
-                cJSON_AddNumberToObject(sd, "size_mb", (double)(g_rec.total_b >> 20));
-                cJSON_AddNumberToObject(sd, "free_mb", (double)(g_rec.free_b >> 20));
-                if (g_rec.fs[0]) cJSON_AddStringToObject(sd, "fs", g_rec.fs);
+            name = ss_sd_status_name(s);
+            why = ss_sd_status_reason(s, g_rec.full_other);
+        }
+        cJSON_AddStringToObject(sd, "status", name);
+        if (why) cJSON_AddStringToObject(sd, "reason", why);
+        if (name != g_rec.sd_said || why != g_rec.sd_why) {
+            g_rec.sd_said = name;
+            g_rec.sd_why = why;
+            LOG_SVC_INFO("SiteSentry: SD card %s%s%s", name, why ? ": " : "", why ? why : "");
+        }
+        if (v == SS_SDV_RECORDER && s != SS_SD_MISSING) {
+            uint64_t total = g_rec.total_b, free_b = g_rec.free_b;
+            const char *fs = g_rec.fs;
+            if (!total && dr == 0) { total = (uint64_t)di.total_KBytes << 10; free_b = (uint64_t)di.free_KBytes << 10; fs = di.fs_type; }
+            if (total) {
+                cJSON_AddNumberToObject(sd, "size_mb", (double)(total >> 20));
+                cJSON_AddNumberToObject(sd, "free_mb", (double)(free_b >> 20));
+                if (fs[0]) cJSON_AddStringToObject(sd, "fs", fs);
             }
-            ss_recspan_t sp;
-            memset(&sp, 0, sizeof(sp));
-            if (g_rec.ix_ready && s != SS_SD_MISSING) ss_recindex_span(&g_rec.ix, &sp);
-            char iso[24];
-            if (sp.oldest) { ss_rec_iso(sp.oldest, iso, sizeof(iso)); cJSON_AddStringToObject(sd, "oldest", iso); }
-            else cJSON_AddNullToObject(sd, "oldest");
-            if (sp.newest) { ss_rec_iso(sp.newest, iso, sizeof(iso)); cJSON_AddStringToObject(sd, "newest", iso); }
-            else cJSON_AddNullToObject(sd, "newest");
-            cJSON_AddNumberToObject(sd, "count", sp.count);
+        }
+        ss_recspan_t sp;
+        memset(&sp, 0, sizeof(sp));
+        if (g_rec.ix_ready && v == SS_SDV_RECORDER && s != SS_SD_MISSING) ss_recindex_span(&g_rec.ix, &sp);
+        char iso[24];
+        if (sp.oldest) { ss_rec_iso(sp.oldest, iso, sizeof(iso)); cJSON_AddStringToObject(sd, "oldest", iso); }
+        else cJSON_AddNullToObject(sd, "oldest");
+        if (sp.newest) { ss_rec_iso(sp.newest, iso, sizeof(iso)); cJSON_AddStringToObject(sd, "newest", iso); }
+        else cJSON_AddNullToObject(sd, "newest");
+        cJSON_AddNumberToObject(sd, "count", sp.count);
+        if (g_rec.fmt.ran) {
+            cJSON *f = cJSON_AddObjectToObject(sd, "format");
+            if (f) {
+                bool act = ss_fmt_active(&g_rec.fmt);
+                cJSON_AddStringToObject(f, "state", act ? "running" : g_rec.fmt.ok ? "done" : "failed");
+                cJSON_AddStringToObject(f, "by", g_rec.fmt.by_web ? "web" : "portal");
+                if (act) cJSON_AddNumberToObject(f, "since_s", (double)(((uint32_t)rtc_get_uptime_ms() - g_rec.fmt.since_ms) / 1000u));
+                else if (!g_rec.fmt.ok) cJSON_AddStringToObject(f, "reason", g_rec.fmt.reason);
+            }
         }
     }
     if (g_rec.up_active) {

@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 slot cardfault wakestall osdorder
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 slot cardfault wakestall osdorder sdfmt
 all: test
-test: arming proto osd osdsites checkin clip clipmp4 live wake venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 slot cardfault wakestall osdorder tls chains rtmps wakee2e
+test: arming proto osd osdsites checkin clip clipmp4 live wake venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 slot cardfault wakestall osdorder sdfmt tls chains rtmps wakee2e
 
 $(B):
 	@mkdir -p $(B)
@@ -398,3 +398,10 @@ samples: $(B)/osd_sample
 
 clean:
 	rm -rf $(B)
+
+# ---------- us-v4.3.1-16: format_sd, the card guard's format mark, sitesentry.sd ----------
+$(B)/sdfmt_test: sdfmt_test.c $(SS)/ss_sdfmt.c $(SS)/ss_sdfmt.h $(HAL)/sd_guard.c $(HAL)/sd_guard.h $(REC_DEPS) | $(B)
+	@$(CC) $(CFLAGS) -I$(SS) -I$(HAL) -I$(CJSON_DIR) sdfmt_test.c $(SS)/ss_sdfmt.c $(HAL)/sd_guard.c $(REC_SRCS) -lm -o $@
+
+sdfmt: $(B)/sdfmt_test
+	@$(B)/sdfmt_test

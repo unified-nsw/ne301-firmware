@@ -66,6 +66,7 @@ typedef enum {
     SS_CMD_SET_IMAGE,            /* us-v4.3.1-11: white balance, anti-flicker, indoor or outdoor (ss_image.h) */
     SS_CMD_SET_RECORD_MODE,      /* us-v4.3.1-13: clips, recording or off (ss_recmode.h) */
     SS_CMD_UPLOAD_RECORDING,     /* us-v4.3.1-13: send one recording from the SD card (ss_recmode.h) */
+    SS_CMD_FORMAT_SD,            /* us-v4.3.1-16: format the SD card (exFAT), no fields (ss_sdfmt.h) */
 } ss_cmd_type_t;
 
 /* ---------- patch 5: the site's arming schedule on the camera ---------- */

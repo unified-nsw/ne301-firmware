@@ -11,7 +11,7 @@ import {
 import { toast } from 'sonner';
 import sitesentry, { type LabelSize, type PowerOverride, type SiteSentrySettings } from '@/services/api/sitesentry';
 import {
-  POWER_OPTIONS, POWER_HELP, SOLAR_HELP, SIZE_OPTIONS, LIVE_VIEW_HELP, CLIPS_HELP, powerReading, labelNote, checkinStatus, clipsStatus,
+  POWER_OPTIONS, POWER_HELP, SOLAR_HELP, SIZE_OPTIONS, LIVE_VIEW_HELP, CLIPS_HELP, powerReading, labelNote, checkinStatus, clipsStatus, sdStatus, SD_FORMAT_CONFIRM,
 } from './sitesentry-text';
 
 const CLIPS_REFUSED = 'Could not change clips. Clips need mains or solar power: if this camera has no battery, set Power source to Mains first.';
@@ -57,6 +57,24 @@ export default function SiteSentrySettingsTab() {
     } catch {
       toast.error('Could not check in. Check that the webhook is set up and try again.');
       setChecking(false);
+    }
+  };
+
+  // us-v4.3.1-16: format the SD card (the camera formats it on its own task; read the state back)
+  const [formatting, setFormatting] = useState(false);
+  const formatSd = async () => {
+    // eslint-disable-next-line no-alert
+    if (!window.confirm(SD_FORMAT_CONFIRM)) return;
+    setFormatting(true);
+    try {
+      await sitesentry.formatSd();
+      toast.success('Formatting the SD card');
+      setTimeout(refresh, 3000);
+      setTimeout(refresh, 15000);
+      setTimeout(() => { refresh(); setFormatting(false); }, 45000);
+    } catch {
+      /* the camera's reason is shown by the request layer (busy, no card, a recording upload) */
+      setFormatting(false);
     }
   };
 
@@ -189,6 +207,21 @@ export default function SiteSentrySettingsTab() {
           <p className="text-sm text-text-secondary">{clipsStatus(clips)}</p>
         </>
       )}
+
+      <Separator />
+
+      <div className="flex justify-between items-center gap-4">
+        <Label>SD card</Label>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={formatSd}
+          disabled={formatting || data.record?.sd?.status === 'formatting' || data.record?.sd?.status === 'missing'}
+        >
+          {formatting || data.record?.sd?.status === 'formatting' ? 'Formatting...' : 'Format SD card'}
+        </Button>
+      </div>
+      <p className="text-sm text-text-secondary -mt-2">{sdStatus(data.record?.sd)}</p>
 
       <Separator />
 

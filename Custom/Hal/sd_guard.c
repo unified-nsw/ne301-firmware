@@ -20,6 +20,10 @@ const char *sd_problem_reason(sd_problem_t p)
     case SD_PROBLEM_OPEN_FAILED:
         return "the SD card could not be opened (damaged, or not FAT32 or exFAT); format it on the camera or on a "
                "computer (exFAT)";
+    case SD_PROBLEM_FORMAT_CUT:
+        return "the camera restarted while formatting the SD card, so it is left alone; format it again";
+    case SD_PROBLEM_FORMAT_FAILED:
+        return "the SD card could not be formatted; replace it";
     case SD_PROBLEM_RECOVERY:
         return "not used while the camera is in recovery after restarting in a loop; it is opened after 10 "
                "minutes without a restart";
@@ -37,6 +41,8 @@ uint8_t sd_guard_boot(uint8_t state, bool *hold, sd_problem_t *why)
         h = true; w = SD_PROBLEM_MOUNT_CUT; keep = SD_STATE_LEFT_ALONE;
     } else if (state == SD_STATE_LEFT_ALONE) {
         h = true; w = SD_PROBLEM_MOUNT_CUT;
+    } else if (state == SD_STATE_FORMATTING) {
+        h = true; w = SD_PROBLEM_FORMAT_CUT;   /* us-v4.3.1-16: kept until a format or the card is taken out */
     } else if (state == SD_STATE_STUCK) {
         h = true; w = SD_PROBLEM_STUCK;   /* left alone after a stuck operation */
     } else {

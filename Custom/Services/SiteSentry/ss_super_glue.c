@@ -17,6 +17,7 @@
 #include "ss_super_glue.h"
 #include "ss_service.h"
 #include "ss_version.h"
+#include "ss_sdfmt.h"   /* us-v4.3.1-16 */
 #include "ss_rec_glue.h"
 #include "ss_live_glue.h"
 #include "ss_wake_glue.h"
@@ -510,6 +511,15 @@ static void sup_task(void *arg)
                 r.task = SS_SUP_SITESENTRY;
                 r.stalled_ms = late;
             }
+        }
+
+        /* us-v4.3.1-16: a format of the SD card running 10 minutes is stalled (the card is then left
+         * alone at the next start: SD_STATE_FORMATTING) */
+        if (r.verdict == SS_SUP_OK && ss_fmt_late(sd_format_running_ms())) {
+            r.verdict = SS_SUP_STALLED;
+            r.task = SS_SUP_VIDEO_REC;
+            r.stalled_ms = sd_format_running_ms();
+            ss_super_where(SS_SUP_VIDEO_REC, "SD card format");
         }
 
         /* up 30 minutes, and the portal answered (or nothing asks it to): restarts in a row back to 0 */

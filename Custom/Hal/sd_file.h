@@ -85,6 +85,11 @@ typedef struct {
 
 int sd_file_ops_switch(void);
 int sd_format(void);
+/* us-v4.3.1-16: the format that waits at most lock_ms for the card; returns sd_fmt_rc_t (sd_guard.h),
+ * *code FileX's status when it failed */
+int sd_format_guarded(uint32_t lock_ms, uint32_t *code);
+uint32_t sd_format_running_ms(void);        /* how long a format has run, 0 none */
+int sd_problem_code(void);                  /* sd_problem_t (sd_guard.h) */
 /* SiteSentry fork (us-v4.3.1-14): see sd_file.c */
 bool sd_mount_held(void);
 void sd_card_busy(bool busy);

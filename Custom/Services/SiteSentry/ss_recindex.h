@@ -149,6 +149,7 @@ typedef struct {
     uint8_t gone_count;
     uint32_t results[SS_REC_RESULTS_MAX];   /* the camera's own numbers for the results it reported */
     uint8_t result_count;
+    uint8_t reset;                          /* us-v4.3.1-16: recordings_reset was sent */
 } ss_rec_sent_t;
 
 /**
