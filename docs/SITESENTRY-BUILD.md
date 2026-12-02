@@ -535,3 +535,54 @@ the custom tuning never goes through the change)**, 8 TLS checks, 80 certificate
 against mosquitto and 40 against NanoMQ 0.25.7, all passing. The white balance test needs nothing
 new: ST's `isp_algo.c` compiles for the computer with the same two board headers in `test/isp_shim/`.
 Commits made inside the image, with CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-13 (2026-12-02)
+
+Branch `sitesentry` at commit `eee2bca` (the release commit; the two after it change only a host
+test, to count a lost cluster at a cut, and documentation), built the same way from a clean tree with `make clean` then
+`make pkg VERSION_BUILD=9013`, behind the build sandbox's proxy: about 5 minutes. No warnings (the
+App is built with `-Werror`; the only warning in the log is Vite's chunk size note for the web pages,
+as before). New in 9013: Recording mode, hang recovery and `sitesentry.last_restart`, the label on
+top of the AI boxes, automatic white balance on the OS04C10, and FileX's fault tolerance on every SD
+card (with a fix to FileX's exFAT delete). The web pages are unchanged: the web package is still
+`1.5.0.9005` (rebuilt, same size; its hash differs from 9012's build, the pages do not).
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9013_pkg.bin` (load this) | 4163744 | `c2cb3500136125032018ab519b6f886230bf5189fef401a4dd004c39b8f024ef` |
+| `ne301_Web_v1.5.0.9005_pkg.bin` (unchanged web pages; a camera with 9005's needs nothing new) | 330304 | `38bbe341b0031bf0c95235b76b1399ff35d47ddb13d112953b2dbf1180e85bff` |
+| `ne301_App.bin` | 4161668 | `c06d08aa923c3cc91c5f68981e72532215f7eef2d3f35ecad793de57554fa0c0` |
+| `ne301_Web.bin` | 329280 | `b09c14e572075bc35468932b8092362ce65103666716a978ca60070865aacad2` |
+
+The App grew by 89,560 bytes over 9012. From the link map: `ss_rec_glue.o` 17,920, `ss_recmode.o`
+9,600, `ss_recfs.o` 9,571, `ss_recmp4.o` 7,486, `ss_recindex.o` 6,746, `ss_super.o` 3,354,
+`ss_super_glue.o` 3,539, FileX's fault tolerance files 6,398 (plus its hooks in FileX's other
+files), the rest in `ss_service.o`, the white balance and the label. It may use 4,193,280 bytes, so
+**31,612 bytes (about 31 KB) are left**: the next feature of this size needs room made first.
+Memory: the PSRAM section grew by 82,752 bytes to 58,624,576 of its 60 MB (task stacks, the
+supervisor's 4 KB stack, upload requests); Recording mode takes up to about 8.9 MB of the 52 MB pool
+only while it is on; FileX's fault tolerance buffer is 3 KB of internal RAM.
+`Script/verify_ota_package.py` passes on both packages (it prints the App as `4.3.1.53`, the low
+byte of 9013; the description carries the full `4.3.1.9013`).
+
+Host-side tests at the same commit (`make -C Custom/Services/SiteSentry/test NANOMQ=<path to
+nanomq>`, about 7 minutes): 211 arming checks, 121 command checks, 1611 OSD and power checks, the
+label call-site check, 52 check-in checks, 297 clip checks (301 with the real stream), the real
+H.264 clip checks, 283 live stream checks, 339 instant wake checks, 156 video quality checks, 288
+image checks, **154 white balance checks (98 new: the OS04C10's tuning)**, the white balance
+call-site check, **1264 recording checks (new, `rec`)**, **164 recording file checks (new,
+`recfs`: the camera's own FileX built for the computer with exFAT and the fault tolerance on, FAT32
+and exFAT RAM disks, power cuts with FileX's media check after each)**, **the real H.264 recording
+checks (new, `recmp4`: ffprobe and ffmpeg, frame for frame)**, **the recording call-site check
+(new, `recsites`)**, **51 hang recovery checks (new, `super`)**, **24 label order checks (new,
+`osdorder`)**, 8 TLS checks, 80 certificate chain checks, 7 RTMPS certificate checks, 5 RTMP and
+RTMPS publishing checks, 68 instant wake end to end checks against mosquitto and 40 against NanoMQ
+0.25.7, all passing. Power cuts at every single sector write (`RECFS_ONLY_CUTS=1 RECFS_CUTS=0`,
+about an hour): FAT32 4,821 cuts (11 whole, 4,483 cut short and recovered, 326 gone, 1 before it
+began), every one leaving a card FileX's media check finds whole; exFAT 4,364 cuts (10 whole, 4,052
+recovered, 284 gone, 1 before it began), every one right, 17 of them leaving one cluster marked used
+by no file (space only, checked one by one; the test now counts these). At most 40 frames (1.3 s at
+the test's bit rate) handed to the writer were lost at a cut. With the fault tolerance left off (`RECFS_NO_FT=1`) FileX's media check
+finds the card damaged after hundreds of the 241 cuts, and before the fault tolerance a FAT32 run
+at every sector write left 3 cuts with a day's folder FileX could not read. Commits made inside the
+image, with CamThink's commit hooks on.

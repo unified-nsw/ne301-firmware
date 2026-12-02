@@ -2309,8 +2309,10 @@ the most a file can be is 160 MiB, so the portal's `max_bytes` and its bucket li
   (`FX_ENABLE_FAULT_TOLERANT`, `sd_file.c`) on every card it opens: each change to the FAT, the
   exFAT bitmap and the directories is written to a small log on the card first (one cluster, noted
   in the boot sector, the exFAT boot checksum kept right) and opening the card finishes or undoes
-  whichever change a cut interrupted. With it, after every cut tested, FileX's media check finds
-  the card whole on FAT32 and exFAT. File data is not logged (the side file says what reached the
+  whichever change a cut interrupted. With it, a cut at every single sector write of a recording
+  (4,821 on FAT32, 4,364 on exFAT) always left a card FileX's media check finds whole, except 17
+  exFAT cuts that each left one cluster marked used by no file (128 KB of space on the camera's
+  cards, nothing else: the recording, the index and later recordings were right). File data is not logged (the side file says what reached the
   card). The cost is a few more small writes per file change: a 30 s recording takes 9,556 sector
   writes on FAT32 where it took about 10,500 with the cluster reservation it replaces, and 8,712 on
   exFAT. A computer reading the card sees one cluster in use by no file (the log); its disk check
@@ -2335,7 +2337,8 @@ the most a file can be is 160 MiB, so the portal's `max_bytes` and its bucket li
 disk formatted FAT32 and exFAT, a power cut simulated by copying the disk as it was after exactly N
 sector writes (part way through a multi-sector write too), then the camera starting on that copy.
 241 cuts spread over a 15 s recording on each file system (and one run with a cut at every single
-sector write: see "Checked on the build computer"): FileX's own media check finds the card whole,
+sector write: see "Checked on the build computer"): FileX's own media check finds the card whole
+(on exFAT, about one cut in 250 leaves one cluster used by no file, counted and allowed),
 the recording is either whole, recovered with every frame byte-for-byte as recorded, or reported
 gone, never left half done; a second start finds nothing more to do; and the card takes new
 recordings, after which the media check again finds it whole.
@@ -2438,7 +2441,8 @@ is; a camera with no battery simply goes off.
 | Its frame table, the staging buffer, the open file's frame list | PSRAM pool, only in Recording mode | 32 KB, 384 KB, `max_s` x 40 x 8 bytes (96 KB at 300 s) |
 | The index | PSRAM pool, grown as needed | 24 bytes a recording, 768 KB at most |
 | An upload | PSRAM pool, while it runs | about 16 bytes a frame (150 KB for 5 minutes) |
-| Task stacks, scratch, the 4 upload requests and results | fixed, PSRAM | 77 KB (the PSRAM section is 58,620,480 bytes, was 58,541,824) |
+| Task stacks, scratch, the 4 upload requests and results | fixed, PSRAM | 77 KB (with the supervisor's 4 KB stack the PSRAM section is 58,624,576 bytes, was 58,541,824 in 9012) |
+| FileX's fault tolerance log buffer (every card, any mode) | fixed, internal RAM | 3 KB |
 
 The clips' 4 MB rolling buffer is not taken in Recording mode (the modes are exclusive), so Recording
 mode costs about 4.6 MB more of the 52 MB pool than clips, alongside the encoder (about 2 MB), pipe
@@ -2651,7 +2655,11 @@ There is no log from the frozen camera, so the cause is not proven. The paths ch
 
 ### Memory and size
 
-The supervisor's stack is 4 KB in PSRAM; the report and its buffers about 1 KB. Code: about 8 KB.
+The supervisor's stack is 4 KB in PSRAM; the report and its buffers about 1 KB. Code: about 7 KB.
+The whole of 9013 (recording mode about 55 KB of code, the supervisor, the white balance and the
+label changes, FileX's fault tolerance about 6 KB plus its hooks across FileX) makes the App
+4,161,668 bytes, 89,560 more than 9012, leaving 31,612 of its 4,193,280: the next feature of this
+size will need room made (see `docs/SITESENTRY-BUILD.md`).
 
 ### Checked on the build computer
 
@@ -3554,6 +3562,12 @@ check-ins on a timed wake, the NE303 PIR gate.
     folder a day).
   - **The `start` is the camera's clock**: with the clock not set the id is `00000000T000000Z_...`
     and `start` null.
+  - **A power cut can still cost one cluster on exFAT** (about one cut in 250 in the test): 128 KB
+    marked used by no file, until the card is checked on a computer or formatted. FileX's media
+    check could free these at start-up, but it needs memory and time on a 128 GB card, so it is not
+    run.
+  - **FileX's fault tolerance is not tested on a camera** (bench 177 and 179): the extra small writes
+    on every file change, and how a card that has been in a computer is handled.
 - **Hang recovery** (9013):
   - **Not tested on a camera** (bench section Y). **The 1 Dec freeze's cause is not proven**: the ISP
     race fixed in 9013 fits what Lucas may have done, but with no log from the frozen camera it is not
