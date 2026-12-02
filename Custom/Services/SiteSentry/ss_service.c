@@ -26,6 +26,7 @@
 #include "ss_health.h"
 #include "ss_osd_glue.h"
 #include "ss_checkin.h"
+#include "ss_version.h"         /* us-v4.3.1-14: the state file says which firmware wrote it */
 #include "ss_clip_glue.h"
 #include "ss_recmode.h"
 #include "ss_rec_glue.h"           /* us-v4.3.1-13: Recording mode */
@@ -74,9 +75,10 @@
 #define SS_PROBE_BACKOFF_MAX_MS       60000
 
 /* start-up guard: SS_GUARD_LIMIT starts in a row that did not stay up SS_GUARD_STABLE_MS turn
- * the detect loop and check-ins off until the portal sends set_detect or set_schedule again */
-#define SS_GUARD_LIMIT                3
-#define SS_GUARD_STABLE_MS            (10u * 60u * 1000u)
+ * detect, recording, clips and instant wake off (safe mode) until the start has stayed up
+ * SS_GUARD_STABLE_MS, or the portal sends set_detect or set_schedule. us-v4.3.1-14: check-ins are
+ * never turned off by it (9013 field finding: a camera in safe mode went silent to the portal) */
+/* SS_GUARD_LIMIT, SS_GUARD_STABLE_MS and the rules: ss_checkin.h (host-tested) */
 
 #define SS_POWER_REFRESH_MS           10000
 
@@ -108,9 +110,8 @@ typedef struct {
     cJSON *detect_json;
     volatile probe_state_t probe;
     volatile aicam_bool_t gate_hit;
-    uint32_t guard_starts;          /* unstable starts in a row (saved) */
-    aicam_bool_t guard_tripped;     /* safe mode for this start */
-    aicam_bool_t guard_cleared;
+    ss_guard_t guard;               /* start-up guard: starts in a row (saved), safe mode, cleared */
+    char saved_fw[32];              /* us-v4.3.1-14: the firmware that wrote the state file ("" when not said) */
     ss_power_t power;
     uint64_t power_read_at;
     uint64_t last_contact_ms;       /* uptime of the last upload answered 2xx */
@@ -319,9 +320,15 @@ static void state_read_locked(void)
         }
         ss_wake_wipe(&cfg, sizeof(cfg));
     }
+    const cJSON *fw = cJSON_GetObjectItemCaseSensitive(root, "fw");
+    g_ss.saved_fw[0] = '\0';
+    if (cJSON_IsString(fw) && fw->valuestring) {
+        strncpy(g_ss.saved_fw, fw->valuestring, sizeof(g_ss.saved_fw) - 1);
+        g_ss.saved_fw[sizeof(g_ss.saved_fw) - 1] = '\0';
+    }
     const cJSON *guard = cJSON_GetObjectItemCaseSensitive(root, "guard_starts");
     if (cJSON_IsNumber(guard) && guard->valuedouble >= 0 && guard->valuedouble < 1000) {
-        g_ss.guard_starts = (uint32_t)guard->valuedouble;
+        g_ss.guard.starts = (uint32_t)guard->valuedouble;
     }
     cJSON_Delete(root);
 }
@@ -341,7 +348,8 @@ static aicam_result_t state_save_locked(void)
     if (g_ss.wake_json) cJSON_AddItemToObject(root, "wake", cJSON_Duplicate(g_ss.wake_json, 1));
     if (g_ss.video_json) cJSON_AddItemToObject(root, "video", cJSON_Duplicate(g_ss.video_json, 1));
     if (g_ss.rec_json) cJSON_AddItemToObject(root, "record", cJSON_Duplicate(g_ss.rec_json, 1));
-    cJSON_AddNumberToObject(root, "guard_starts", g_ss.guard_starts);
+    cJSON_AddNumberToObject(root, "guard_starts", g_ss.guard.starts);
+    cJSON_AddStringToObject(root, "fw", SITESENTRY_FW_VERSION);   /* us-v4.3.1-14 */
     char *text = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!text) return AICAM_ERROR_NO_MEMORY;
@@ -482,8 +490,8 @@ static void do_set_schedule(const ss_command_t *c, const cJSON *raw)
     g_ss.armed_dirty = AICAM_TRUE;
     osd_sync_locked();   /* the photo's time follows the site's offset rules */
     /* the portal turned a feature on: give the start-up guard a clean slate */
-    g_ss.guard_tripped = AICAM_FALSE;
-    g_ss.guard_starts = 0;
+    g_ss.guard.tripped = false;
+    g_ss.guard.starts = 0;
     record_locked(c->id, AICAM_TRUE, NULL);
     unlock();
 }
@@ -494,8 +502,8 @@ static void do_set_detect(const ss_command_t *c, const cJSON *raw)
     g_ss.detect = c->u.detect;
     if (g_ss.detect_json) cJSON_Delete(g_ss.detect_json);
     g_ss.detect_json = settings_copy(raw);
-    g_ss.guard_tripped = AICAM_FALSE;
-    g_ss.guard_starts = 0;
+    g_ss.guard.tripped = false;
+    g_ss.guard.starts = 0;
     record_locked(c->id, AICAM_TRUE, NULL);
     unlock();
     LOG_SVC_INFO("SiteSentry: detect mode %s", c->u.detect.enabled ? "on" : "off");
@@ -935,7 +943,7 @@ static aicam_bool_t stays_awake(void)
 
 static void detect_step(loop_t *L, uint64_t now, const ss_detect_cfg_t *d, int armed)
 {
-    if (!d->enabled || g_ss.guard_tripped || !stays_awake()) return;
+    if (!d->enabled || g_ss.guard.tripped || !stays_awake()) return;
     if (!ss_power_allows_detect(power_now(now))) {
         /* DECISION: detect mode runs the camera and its AI all the time, so only on mains power
          * (as the hardware reports it, or as set_power says), or solar (set_power, 9005).
@@ -1033,7 +1041,7 @@ static void checkin_step(loop_t *L, uint64_t now, aicam_bool_t wanted, const ss_
         /* report_health, Check in now, a web page change, a wake */
         .asked = (g_ss.checkin_now || wake_due) ? true : false,
         .webhook_enabled = webhook_service_is_enabled() ? true : false,
-        .guard_tripped = g_ss.guard_tripped ? true : false,
+        /* us-v4.3.1-14: safe mode and the recovery state never stop check-ins (no input for them) */
         .stays_awake = stays_awake() ? true : false,
         .power = power_now(now),
         .mains_s = cfg->mains_s,
@@ -1044,7 +1052,7 @@ static void checkin_step(loop_t *L, uint64_t now, aicam_bool_t wanted, const ss_
     uint32_t interval_s = 0;
     bool due = ss_checkin_due(&L->checkin, &in, now, &interval_s);
     g_ss.checkin_interval_s = interval_s;
-    g_ss.checkin_wanted = (in.wanted && !in.guard_tripped && in.stays_awake) ? AICAM_TRUE : AICAM_FALSE;
+    g_ss.checkin_wanted = (in.wanted && in.stays_awake) ? AICAM_TRUE : AICAM_FALSE;
     g_ss.checkin_webhook = in.webhook_enabled ? AICAM_TRUE : AICAM_FALSE;
     if (!due) return;
     g_ss.checkin_now = AICAM_FALSE;
@@ -1101,14 +1109,17 @@ static aicam_bool_t live_step(loop_t *L, uint64_t now)
 
 static void guard_step(uint64_t now)
 {
-    if (g_ss.guard_cleared || now < SS_GUARD_STABLE_MS) return;
-    g_ss.guard_cleared = AICAM_TRUE;
+    if (g_ss.guard.cleared || now < SS_GUARD_STABLE_MS) return;
     if (lock()) {
-        if (g_ss.guard_starts != 0) {
-            g_ss.guard_starts = 0;
-            state_save_locked();
-        }
+        /* us-v4.3.1-14: 10 clean minutes end safe mode for this start too, without a restart or
+         * a portal command (9013 kept it until set_detect or set_schedule) */
+        bool was_tripped = g_ss.guard.tripped;
+        if (ss_guard_step(&g_ss.guard, now)) state_save_locked();
         unlock();
+        if (was_tripped) {
+            LOG_SVC_INFO("SiteSentry: up %lu minutes without a restart, safe mode is over; detect, recording and "
+                         "clips are back", (unsigned long)(SS_GUARD_STABLE_MS / 60000u));
+        }
     }
 }
 
@@ -1117,18 +1128,33 @@ static void guard_at_start(void)
     if (!lock()) return;
     state_load_locked();
     aicam_bool_t features = g_ss.have_schedule || g_ss.detect.enabled;
+    /* us-v4.3.1-14: the first start of a new firmware version begins with a clean count, so a
+     * count left by an earlier build (9013's restart loop) cannot trap the camera in safe mode */
+    if (strcmp(g_ss.saved_fw, SITESENTRY_FW_VERSION) != 0) {
+        uint32_t was = g_ss.guard.starts;
+        g_ss.guard.starts = ss_guard_starts_on_load(was, g_ss.saved_fw, SITESENTRY_FW_VERSION);
+        if (was != 0) {
+            LOG_SVC_INFO("SiteSentry: first start of %s (state written by %s), start-up guard count %lu cleared",
+                         SITESENTRY_FW_VERSION, g_ss.saved_fw[0] ? g_ss.saved_fw : "an older build", (unsigned long)was);
+        }
+        if (state_save_locked() == AICAM_OK) {
+            strncpy(g_ss.saved_fw, SITESENTRY_FW_VERSION, sizeof(g_ss.saved_fw) - 1);
+            g_ss.saved_fw[sizeof(g_ss.saved_fw) - 1] = '\0';
+        }
+    }
     unlock();
-    /* counted only for a mains camera with a feature on: a battery camera starts at every wake */
-    if (!features || !ss_power_counts_starts(ss_health_power_source())) return;
+    /* counted only for a mains camera with a feature on: a battery camera starts at every wake.
+     * us-v4.3.1-14: a start after a watchdog, lock-up or supervisor restart always counts (no
+     * battery wake looks like that), whatever the power source reads this early */
+    if (!features || !(ss_power_counts_starts(ss_health_power_source()) || ss_super_start_was_fault())) return;
     if (!lock()) return;
-    if (g_ss.guard_starts >= SS_GUARD_LIMIT) {
-        g_ss.guard_tripped = AICAM_TRUE;
-        LOG_SVC_ERROR("SiteSentry: restarted %lu times in a row soon after starting; detect mode and check-ins "
-                      "are off for this start (the portal's next set_detect or set_schedule turns them back on)",
-                      (unsigned long)g_ss.guard_starts);
-    } else {
-        g_ss.guard_starts++;
+    if (ss_guard_start(&g_ss.guard, true)) {
         state_save_locked();
+    } else if (g_ss.guard.tripped) {
+        LOG_SVC_ERROR("SiteSentry: restarted %lu times in a row soon after starting; safe mode: detect, recording "
+                      "and clips are off until 10 minutes up or the portal's next set_detect or set_schedule "
+                      "(check-ins carry on)",
+                      (unsigned long)g_ss.guard.starts);
     }
     unlock();
 }
@@ -1199,7 +1225,7 @@ static void ss_task(void *arg)
         aicam_bool_t live = live_step(&L, now);
         /* alarm clips: the rolling buffer is kept exactly while detect mode is looking, and not
          * while a solar camera's battery is low (9005; detect mode itself carries on) */
-        ss_clip_set_standby(clips && !live && d.enabled && !g_ss.guard_tripped && stays_awake() &&
+        ss_clip_set_standby(clips && !live && d.enabled && !g_ss.guard.tripped && !ss_super_recovery() && stays_awake() &&
                             ss_power_allows_detect(power_now(now)) && !g_ss.clips_low_battery &&
                             (g_ss.armed_cache != 0 || d.record_while_disarmed));
         /* us-v4.3.1-13: Recording mode, the same rule as the clips' rolling buffer, plus the card
@@ -1208,7 +1234,7 @@ static void ss_task(void *arg)
         memset(&ri, 0, sizeof(ri));
         ri.mode = rec_mode;
         ri.detect_on = d.enabled;
-        ri.safe_mode = g_ss.guard_tripped ? true : false;
+        ri.safe_mode = (g_ss.guard.tripped || ss_super_recovery()) ? true : false;   /* 9014: no recording in recovery */
         ri.stays_awake = stays_awake() ? true : false;
         ri.power = power_now(now);
         ri.low_battery = g_ss.clips_low_battery ? true : false;
@@ -1220,6 +1246,7 @@ static void ss_task(void *arg)
          * hardware's reading, every 2 s, two readings in a row; at most one every 30 s) */
         if (now >= L.next_power_watch_ms) {
             L.next_power_watch_ms = now + 2000u;
+            ss_health_supply_sample();   /* us-v4.3.1-14: the lowest supply voltage since the start */
             ss_power_t det = ss_health_power_detected();
             if (ss_powerwatch_step(&L.power_watch, det)) {
                 LOG_SVC_WARN("SiteSentry: power now %s, checking in at once", ss_power_name(det) ? ss_power_name(det) : "unknown");
@@ -1268,7 +1295,7 @@ ss_capture_action_t ss_capture_gate(aicam_capture_trigger_t trigger, const nn_re
             g_ss.burst_active = AICAM_TRUE;
             /* alarm clips: start recording now; the photos are not held up by it. Not while a
              * solar camera's battery is low (9005): the burst's photos still go */
-            if (g_ss.clips.enabled && !g_ss.clips_low_battery) (void)ss_clip_trigger();
+            if (g_ss.clips.enabled && !g_ss.clips_low_battery && !ss_super_recovery()) (void)ss_clip_trigger();
             return SS_CAPTURE_UPLOAD;
         }
     }
@@ -1320,8 +1347,12 @@ const char *ss_service_live_gate(void)
 
 const char *ss_service_wake_gate(aicam_bool_t have_key)
 {
+    /* us-v4.3.1-14: instant wake is off in the recovery state (its connection is the leading
+     * suspect of the 2 Dec loop), and comes back with everything else after 10 clean minutes */
+    if (ss_super_recovery()) return SS_WAKE_WHY_RECOVERY;
+    if (ss_wake_glue_held()) return SS_WAKE_WHY_HELD;
     ss_power_t p = g_ss.power_read_at ? g_ss.power : ss_health_power_source();
-    return ss_wake_gate(p, stays_awake() ? true : false, g_ss.guard_tripped ? true : false,
+    return ss_wake_gate(p, stays_awake() ? true : false, g_ss.guard.tripped ? true : false,
                         webhook_service_is_enabled() ? true : false, have_key ? true : false);
 }
 
@@ -1375,7 +1406,9 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
     state_load_locked();
     ss_ledger_add_to_upload(&g_ss.ledger, root, sent);
     /* what the camera is doing, so staff can see it (the portal may ignore it) */
-    if (g_ss.have_schedule || g_ss.detect.enabled || g_ss.checkin.enabled || g_ss.guard_tripped ||
+    bool recovery = ss_super_recovery();
+    if (g_ss.have_schedule || g_ss.detect.enabled || g_ss.checkin.enabled || g_ss.guard.tripped || recovery ||
+        g_ss.guard.starts != 0 ||
         ss_live_glue_state() != SS_LIVE_OFF || ss_wake_glue_state() != SS_WAKE_OFF ||
         video.running || g_ss.video != SS_VIDEO_STANDARD || image.running || image_set || rec_st) {
         cJSON *st = cJSON_CreateObject();
@@ -1386,7 +1419,15 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
             cJSON_AddStringToObject(st, "schedule", g_ss.have_schedule ? (g_ss.schedule_state ? g_ss.schedule_state : "ok") : "none");
             cJSON_AddBoolToObject(st, "detect", g_ss.detect.enabled);
             if (g_ss.detect.enabled) cJSON_AddBoolToObject(st, "record_while_disarmed", g_ss.detect.record_while_disarmed);
-            if (g_ss.guard_tripped) cJSON_AddBoolToObject(st, "safe_mode", AICAM_TRUE);
+            /* us-v4.3.1-14: in every upload and check-in, so the portal can show it */
+            bool safe = g_ss.guard.tripped || recovery;
+            cJSON_AddBoolToObject(st, "safe_mode", safe);
+            cJSON_AddNumberToObject(st, "guard_starts", g_ss.guard.starts);
+            const char *why = ss_safe_mode_reason(g_ss.guard.tripped, recovery);
+            if (why) cJSON_AddStringToObject(st, "safe_mode_reason", why);
+            else cJSON_AddNullToObject(st, "safe_mode_reason");
+            const char *detail = ss_safe_mode_detail(g_ss.guard.tripped, recovery);
+            if (detail) cJSON_AddStringToObject(st, "safe_mode_detail", detail);
             if (g_ss.live_until_ms) cJSON_AddBoolToObject(st, "live", AICAM_TRUE);
             cJSON_AddStringToObject(st, "power_mode", stays_awake() ? "full_speed" : "low_power");
             cJSON_AddBoolToObject(st, "osd", g_ss.osd.enabled);
@@ -1594,7 +1635,8 @@ aicam_result_t ss_service_start(void)
     ss_clip_start();
     /* us-v4.3.1-13: Recording mode, its own writer and upload tasks */
     ss_rec_start();
-    /* us-v4.3.1-13: hang recovery, the only feeder of the hardware watchdog from here on */
+    /* us-v4.3.1-13: hang recovery; it rules the hardware watchdog from here on (us-v4.3.1-14: with
+     * wdgTask, see ss_super.h) */
     ss_super_start();
     /* live video on demand: its own task, so connecting never holds up uploads or detection */
     ss_live_glue_start();

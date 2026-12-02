@@ -204,19 +204,15 @@ static void test_gates_and_backoff(void)
     run(&c, 400);
     EXPECT(c.sent == 1);
 
-    IT("Low power mode, safe mode, or no webhook: no regular check-ins");
+    IT("Low power mode or no webhook: no regular check-ins");
     c.in.stays_awake = false;
     run(&c, 60000);
     EXPECT(c.sent == 1);
-    IT("Check in now still works in Low power and safe mode");
+    IT("Check in now still works in Low power");
     c.in.asked = true;
-    c.in.guard_tripped = true;
     run(&c, 400);
     EXPECT(c.sent == 2);
     c.in.stays_awake = true;
-    run(&c, 60000);
-    EXPECT(c.sent == 2);
-    c.in.guard_tripped = false;
     c.in.webhook_enabled = false;
     c.in.asked = true;
     run(&c, 60000);
@@ -297,6 +293,69 @@ static void test_solar(void)
     EXPECT(c.sent == 5);
 }
 
+/* 9014 field finding (2 Dec): the bench camera was left in the start-up guard's safe mode by the
+ * 9013 restart loop and power cycles. 9013 then forced check-ins off: one at start-up, then
+ * silence to the portal for good, while the web page and live view still worked. */
+static void test_safe_mode(void)
+{
+    IT("three unstable starts on mains with detect on: safe mode at the fourth");
+    ss_guard_t g;
+    memset(&g, 0, sizeof(g));
+    for (int i = 0; i < SS_GUARD_LIMIT; i++) {
+        ss_guard_t s = { .starts = g.starts };
+        EXPECT(ss_guard_start(&s, true));          /* counted and saved */
+        EXPECT(!s.tripped);
+        g.starts = s.starts;                         /* the restart comes before 10 minutes */
+    }
+    EXPECT(g.starts == SS_GUARD_LIMIT);
+    ss_guard_t s = { .starts = g.starts };
+    EXPECT(!ss_guard_start(&s, true));
+    EXPECT(s.tripped);
+
+    IT("in safe mode, regular check-ins carry on at the normal interval (9013: one, then silence)");
+    cam_t c;
+    cam_init(&c);
+    c.in.power = SS_POWER_MAINS;
+    c.detect = true;                                 /* the guard only counts with a feature on */
+    uint64_t t0 = c.now;
+    run(&c, 10u * 60u * 1000u - 1000u);
+    /* first after SS_CHECKIN_FIRST_DELAY_MS, then every 10 s: far more than one */
+    EXPECT(c.sent >= 50);
+    EXPECT(c.sent_at[1] - c.sent_at[0] <= 11000);
+    (void)t0;
+
+    IT("safe mode is reported: reason and a plain sentence");
+    EXPECT(ss_safe_mode_reason(false, false) == NULL && ss_safe_mode_detail(false, false) == NULL);
+    EXPECT(strcmp(ss_safe_mode_reason(true, false), "unstable_starts") == 0);
+    EXPECT(strcmp(ss_safe_mode_reason(false, true), "restart_loop") == 0);
+    EXPECT(strcmp(ss_safe_mode_reason(true, true), "restart_loop") == 0);
+    EXPECT(strstr(ss_safe_mode_detail(true, false), "check-ins carry on") != NULL);
+    EXPECT(strstr(ss_safe_mode_detail(false, true), "check-ins") != NULL);
+
+    IT("10 clean minutes end safe mode for this start, with no restart or portal command");
+    EXPECT(!ss_guard_step(&s, SS_GUARD_STABLE_MS - 1));
+    EXPECT(s.tripped);
+    EXPECT(ss_guard_step(&s, SS_GUARD_STABLE_MS));   /* the count goes to 0 and is saved */
+    EXPECT(!s.tripped && s.starts == 0 && s.cleared);
+    EXPECT(!ss_guard_step(&s, SS_GUARD_STABLE_MS + 1000));   /* once */
+    ss_guard_t q = { 0 };
+    EXPECT(!ss_guard_step(&q, SS_GUARD_STABLE_MS));  /* nothing to save on a clean camera */
+    EXPECT(q.cleared && !q.tripped);
+
+    IT("a battery camera's wakes are not counted");
+    ss_guard_t b = { .starts = 0 };
+    for (int i = 0; i < 10; i++) EXPECT(!ss_guard_start(&b, false));
+    EXPECT(b.starts == 0 && !b.tripped);
+
+    IT("a count left by another firmware (9013's loop) is cleared at the first start of 9014");
+    EXPECT(ss_guard_starts_on_load(3, NULL, "us-v4.3.1-14") == 0);           /* 9013 and before wrote no fw */
+    EXPECT(ss_guard_starts_on_load(3, "", "us-v4.3.1-14") == 0);
+    EXPECT(ss_guard_starts_on_load(3, "us-v4.3.1-13", "us-v4.3.1-14") == 0);
+    EXPECT(ss_guard_starts_on_load(2, "us-v4.3.1-14", "us-v4.3.1-14") == 2); /* the same build keeps it */
+    ss_guard_t f = { .starts = ss_guard_starts_on_load(3, NULL, "us-v4.3.1-14") };
+    EXPECT(ss_guard_start(&f, true) && !f.tripped && f.starts == 1);
+}
+
 int main(void)
 {
     printf("== Check-in schedule (bench fix, build 9003) ==\n");
@@ -305,6 +364,7 @@ int main(void)
     test_detect_and_disarmed();
     test_gates_and_backoff();
     test_solar();
+    test_safe_mode();
     if (failures) printf("%d of %d check-in checks FAILED\n", failures, checks);
     else printf("All %d check-in checks passed\n", checks);
     return failures ? 1 : 0;

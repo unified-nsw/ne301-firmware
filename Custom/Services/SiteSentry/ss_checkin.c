@@ -3,6 +3,7 @@
  * @brief SiteSentry fork: when the next check-in is due. Pure. See ss_checkin.h.
  */
 #include "ss_checkin.h"
+#include <string.h>
 
 bool ss_checkins_wanted(bool cfg_enabled, bool cfg_received, bool have_schedule, bool detect_enabled)
 {
@@ -27,7 +28,8 @@ bool ss_checkin_due(const ss_checkin_state_t *s, const ss_checkin_in_t *in, uint
     if (interval_s) *interval_s = iv;
     if (!in->webhook_enabled) return false;
     if (in->asked) return true;
-    if (!in->wanted || in->guard_tripped || !in->stays_awake) return false;
+    /* 9014: safe mode is not an input here, so it can never stop check-ins */
+    if (!in->wanted || !in->stays_awake) return false;
     if (now_ms < in->started_ms + SS_CHECKIN_FIRST_DELAY_MS) return false;
 
     /* any upload answered 2xx is as good as a check-in (it carried the acks and brought the
@@ -46,4 +48,51 @@ void ss_checkin_sent(ss_checkin_state_t *s, bool ok, uint64_t now_ms)
     s->last_try_ms = now_ms ? now_ms : 1;
     if (ok) s->failures = 0;
     else if (s->failures < 16) s->failures++;
+}
+
+bool ss_guard_start(ss_guard_t *g, bool counts)
+{
+    if (!g || !counts) return false;
+    if (g->starts >= SS_GUARD_LIMIT) {
+        g->tripped = true;
+        return false;
+    }
+    g->starts++;
+    return true;
+}
+
+bool ss_guard_step(ss_guard_t *g, uint64_t up_ms)
+{
+    if (!g || g->cleared || up_ms < SS_GUARD_STABLE_MS) return false;
+    g->cleared = true;
+    g->tripped = false;
+    if (g->starts == 0) return false;
+    g->starts = 0;
+    return true;
+}
+
+uint32_t ss_guard_starts_on_load(uint32_t saved, const char *saved_fw, const char *fw)
+{
+    if (!saved_fw || !fw || strcmp(saved_fw, fw) != 0) return 0;
+    return saved;
+}
+
+const char *ss_safe_mode_reason(bool guard_tripped, bool recovery)
+{
+    if (recovery) return "restart_loop";
+    if (guard_tripped) return "unstable_starts";
+    return NULL;
+}
+
+const char *ss_safe_mode_detail(bool guard_tripped, bool recovery)
+{
+    if (recovery) {
+        return "the camera restarted by itself twice or more in a row, so recording, clips, the SD card and instant "
+               "wake are off until it has stayed up 10 minutes; detect mode, check-ins and the web page carry on";
+    }
+    if (guard_tripped) {
+        return "the camera restarted three times in a row soon after starting, so detect, recording, clips and instant wake "
+               "are off until it has stayed up 10 minutes (or the portal sends set_detect or set_schedule); check-ins carry on";
+    }
+    return NULL;
 }

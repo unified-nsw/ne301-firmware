@@ -39,7 +39,6 @@ typedef struct {
     bool wanted;                 /* ss_checkins_wanted() */
     bool asked;                  /* report_health, "Check in now", or a web page change */
     bool webhook_enabled;
-    bool guard_tripped;          /* start-up guard: safe mode */
     bool stays_awake;            /* Power mode Full speed */
     ss_power_t power;            /* the effective power source now (override applied) */
     uint32_t mains_s, battery_s; /* set_checkin_interval now */
@@ -68,6 +67,40 @@ bool ss_checkin_due(const ss_checkin_state_t *s, const ss_checkin_in_t *in, uint
 
 /** Records a check-in that was sent at now_ms and whether the portal answered 2xx. */
 void ss_checkin_sent(ss_checkin_state_t *s, bool ok, uint64_t now_ms);
+
+/* ---------- 9014: safe mode never stops check-ins ----------
+ * 9013 field finding (2 Dec): the start-up guard's safe mode turned regular check-ins off, so a
+ * camera left in safe mode by the restart loop checked in once at start-up and then went silent
+ * to the portal, the one thing that could fix it. Safe mode and the recovery state now only turn
+ * detect, recording and clips off; ss_checkin_due() has no safe mode input at all. */
+
+#define SS_GUARD_LIMIT                3                   /* unstable starts in a row: safe mode */
+#define SS_GUARD_STABLE_MS            (10u * 60u * 1000u) /* up this long: a clean start */
+
+/** The start-up guard of one start. starts is saved in the state file. */
+typedef struct {
+    uint32_t starts;             /* unstable starts in a row (saved) */
+    bool tripped;                /* safe mode for this start */
+    bool cleared;                /* this start has stayed up SS_GUARD_STABLE_MS */
+} ss_guard_t;
+
+/** At start-up. counts: a mains camera with a feature on, or a start after a fault. Returns
+ *  true when starts changed and must be saved. */
+bool ss_guard_start(ss_guard_t *g, bool counts);
+/** On every pass. After SS_GUARD_STABLE_MS up: safe mode ends for this start (9014; 9013 waited
+ *  for the portal) and the count goes to 0. Returns true when starts changed and must be saved. */
+bool ss_guard_step(ss_guard_t *g, uint64_t up_ms);
+
+/** The saved count of unstable starts, as the new start sees it: 0 when the state file was
+ *  written by another firmware version (or by one that did not say), so a count left by an
+ *  earlier build (9013's loop) cannot trap a camera after it is updated. */
+uint32_t ss_guard_starts_on_load(uint32_t saved, const char *saved_fw, const char *fw);
+
+/** sitesentry.safe_mode_reason: "restart_loop" (the recovery state: watchdog or fault restarts
+ *  in a row), "unstable_starts" (the start-up guard), or NULL when neither is on. */
+const char *ss_safe_mode_reason(bool guard_tripped, bool recovery);
+/** A plain sentence for sitesentry.safe_mode_detail; NULL when neither is on. */
+const char *ss_safe_mode_detail(bool guard_tripped, bool recovery);
 
 #ifdef __cplusplus
 }

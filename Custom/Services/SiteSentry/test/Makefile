@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super osdorder
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super super9013 slot cardfault wakestall osdorder
 all: test
-test: arming proto osd osdsites checkin clip clipmp4 live wake venc image awb imagesites rec recfs recmp4 recsites super osdorder tls chains rtmps wakee2e
+test: arming proto osd osdsites checkin clip clipmp4 live wake venc image awb imagesites rec recfs recmp4 recsites super super9013 slot cardfault wakestall osdorder tls chains rtmps wakee2e
 
 $(B):
 	@mkdir -p $(B)
@@ -161,6 +161,23 @@ $(B)/filex/%.o: $(FILEX)/common/src/%.c fx_host/fx_host_types.h | $(B)
 	@mkdir -p $(B)/filex
 	@$(CC) -std=gnu11 -O1 -w $(FX_FLAGS) -c $< -o $@
 
+# 9014: damaged SD cards against FileX as 9013 and 9014 build it (fault tolerance on) and as 9012 and
+# stock build it (FX_FLAGS without the fault tolerance), each card used in a child with a time limit
+FX_FLAGS_NOFT := -DFX_STANDALONE_ENABLE -DFX_ENABLE_EXFAT=1 -include fx_host/fx_host_types.h -I$(FILEX)/common/inc -I$(FILEX)/ports/generic/inc
+FX_OBJS_NOFT  := $(patsubst $(FILEX)/common/src/%.c,$(B)/filex_noft/%.o,$(FX_SRCS))
+$(B)/filex_noft/%.o: $(FILEX)/common/src/%.c fx_host/fx_host_types.h | $(B)
+	@mkdir -p $(B)/filex_noft
+	@$(CC) -std=gnu11 -O1 -w $(FX_FLAGS_NOFT) -c $< -o $@
+HAL       := $(ROOT)/Custom/Hal
+$(B)/cardfault_test: cardfault_test.c $(HAL)/sd_guard.c $(HAL)/sd_guard.h $(FX_OBJS) | $(B)
+	@$(CC) $(CFLAGS) $(FX_FLAGS) -I$(HAL) cardfault_test.c $(HAL)/sd_guard.c $(FX_OBJS) -o $@
+$(B)/cardfault_noft_test: cardfault_test.c $(HAL)/sd_guard.c $(HAL)/sd_guard.h $(FX_OBJS_NOFT) | $(B)
+	@$(CC) $(CFLAGS) $(FX_FLAGS_NOFT) -I$(HAL) cardfault_test.c $(HAL)/sd_guard.c $(FX_OBJS_NOFT) -o $@
+cardfault: $(B)/cardfault_test $(B)/cardfault_noft_test
+	@rm -rf $(B)/cardimg && mkdir -p $(B)/cardimg
+	@CARDFAULT_SAVE=$(B)/cardimg $(B)/cardfault_test
+	@CARDFAULT_LOAD=$(B)/cardimg $(B)/cardfault_noft_test
+
 RECFS_SRCS := $(SS)/ss_recfs.c $(REC_SRCS)
 $(B)/recfs_test: recfs_test.c recfs_fx.c recfs_fx.h $(SS)/ss_recfs.h $(RECFS_SRCS) $(REC_DEPS) $(FX_OBJS)
 	@$(CC) $(CFLAGS) $(FX_FLAGS) -I$(SS) -I$(CJSON_DIR) recfs_test.c recfs_fx.c $(RECFS_SRCS) $(FX_OBJS) -lm -o $@
@@ -191,6 +208,22 @@ $(B)/super_test: super_test.c $(SS)/ss_super.c $(SS)/ss_super.h | $(B)
 
 super: $(B)/super_test
 	@$(B)/super_test
+
+# 9014: the firmware slot and automatic rollback, with the camera's own upgrade_manager.c (FSBL's too)
+$(B)/slot_test: slot_test.c $(ROOT)/Custom/Core/System/upgrade_manager.c $(ROOT)/Custom/Core/System/upgrade_manager.h $(SS)/ss_super.c $(SS)/ss_super.h | $(B)
+	@$(CC) $(CFLAGS) -Wno-format-truncation -Islot_shim -I$(ROOT)/Custom/Core/System -I$(ROOT)/Custom/Common/Inc -I$(SS) -I$(CJSON_DIR) slot_test.c \
+	  $(ROOT)/Custom/Core/System/upgrade_manager.c $(SS)/ss_super.c $(CJSON_DIR)/cJSON.c -lm -o $@
+
+slot: $(B)/slot_test
+	@$(B)/slot_test
+
+# 9014: the same restart loop checks run with 9013's watchdog rule must fail (the loop is reproduced)
+$(B)/super9013_test: super_test.c $(SS)/ss_super.c $(SS)/ss_super.h | $(B)
+	@$(CC) $(CFLAGS) -DSUPER_AS_9013 -I$(SS) -I$(CJSON_DIR) super_test.c $(SS)/ss_super.c $(CJSON_DIR)/cJSON.c -lm -o $@
+
+super9013: $(B)/super9013_test
+	@if $(B)/super9013_test > $(B)/super9013.log; then echo "FAIL: 9013's rule passed the restart loop checks"; exit 1; \
+	else grep -c "FAIL" $(B)/super9013.log | xargs -I{} echo "9013's rule fails {} restart loop checks, as it must (the 2 Dec loop reproduced)"; fi
 
 # ---------- live video on demand (live_stream, us-v4.3.1-6) ----------
 $(B)/live_test: live_test.c $(PROTO_DEPS) | $(B)
@@ -321,6 +354,16 @@ $(B)/wake_e2e: wake_e2e.c $(B)/gen_ca.h wake_shim/freertos_shim.c $(SS)/ss_wake_
 # us-v4.3.1-9: the same against NanoMQ 0.25.7, the portal's wake server (NANOMQ=<path to the
 # nanomq binary>; skipped when it is not found)
 NANOMQ    ?= $(shell command -v nanomq 2>/dev/null)
+
+# us-v4.3.1-14: a wake server that accepts and then stalls (silent, or a byte every 4 s): the wake
+# fails within the handshake's limit and a stop returns within SS_WAKE_STOP_MS (no broker needed)
+wakestall: $(B)/wake_e2e
+	@mkdir -p $(B)/wakestall
+	@openssl req -x509 -newkey rsa:2048 -nodes -keyout $(B)/wakestall/ca.key -out $(B)/wakestall/ca.pem -days 30 -subj "/CN=stall test" 2>/dev/null
+	@echo "== Instant wake: a server that accepts and says nothing =="
+	@$(B)/wake_e2e stall $(B)/wakestall/ca.pem silent
+	@echo "== Instant wake: a server that sends a byte every 4 s =="
+	@$(B)/wake_e2e stall $(B)/wakestall/ca.pem trickle
 
 wakee2e: $(B)/wake_e2e
 	@sh wake_e2e.sh $(abspath $(B)/wake_e2e) $(abspath $(B)/wake)
