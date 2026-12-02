@@ -10,6 +10,7 @@ static int failures = 0, checks = 0;
 static const char *current = "";
 #define EXPECT(cond) do { checks++; if (!(cond)) { failures++; printf("  FAIL  %s: line %d: %s\n", current, __LINE__, #cond); } } while (0)
 #define IT(name) current = name
+#define EXPECT_QUIET(cond) do { if (!(cond)) { checks++; failures++; printf("  FAIL  %s: line %d: %s\n", current, __LINE__, #cond); } } while (0)
 
 /* one pass a second from t0 to t1 with every active task beating except `stuck` (-1: none) */
 static ss_sup_result_t run(ss_sup_beats_t *b, ss_sup_ci_t *ci, uint32_t t0, uint32_t t1, int stuck, uint8_t k,
@@ -166,6 +167,10 @@ static void test_report(void)
     strcpy(h.stack_name[1], "webhook_push"); h.stack_free[1] = 1200;
     h.checkin_ok = 0; h.checkin_ago_s = 190;
     h.enc_running = 1; h.clips_state = 1; h.live_state = 0; h.wake_state = 2; h.rec_state = 0;
+    memcpy(h.where, "http: waiting for the answer", 24);   /* 24 bytes, no terminator: printed cut, never past */
+    h.where_s = 175;
+    strcpy(h.holder, "webhook_pus");
+    h.holder_s = 3;
     ss_hang_seal(&h);
     IT("written and read back (as NVS keeps bytes) it is the same, and valid");
     uint8_t nvs[sizeof(ss_hang_t)];
@@ -181,12 +186,21 @@ static void test_report(void)
     memset(&back, 0xff, sizeof(back));
     EXPECT(!ss_hang_valid(&back));
     IT("the detail line says what staff need");
-    char d[400];
+    char d[600];
     ss_hang_detail(&h, d, sizeof(d));
     printf("  detail: %s\n", d);
     EXPECT(strstr(d, "webhook made no progress for 181 s") && strstr(d, "restart 1 in a row") && strstr(d, "PSRAM 31744 KB") &&
            strstr(d, "webhook_pus 1200") == NULL && strstr(d, "webhook_push 1200") && strstr(d, "not answered 190 s") &&
            strstr(d, "encoder running") && strstr(d, "wake connected"));
+    IT("9015: where the stalled task waited, who held the SiteSentry lock, the SiteSentry task's last pass");
+    EXPECT(strstr(d, "at \"http: waiting for the an\" for 175 s") && strstr(d, "lock held by webhook_pus") &&
+           strstr(d, "last passed 3 s before"));
+    IT("9015: a version 1 report (9013, 9014) is not read as version 2");
+    {
+        ss_hang_t old = h;
+        old.version = 1;
+        EXPECT(!ss_hang_valid(&old));
+    }
     IT("it never runs past its buffer");
     char small[40];
     ss_hang_detail(&h, small, sizeof(small));
@@ -443,6 +457,157 @@ static void test_loop_counter(void)
     cJSON_Delete(j);
 }
 
+/*
+ * 9015: the 2 Dec bench on 9014. After two supervisor restarts in a row (k = 2) the SiteSentry
+ * task is stuck from the start: it never completes a pass, so it never reaches the check-in code
+ * and the no-check-in rule (b) is never armed. 9014 judged it by 2 x 180 s and confirmed the slot
+ * after 30 minutes on the supervisor's word alone; in recovery it judged nothing. 9015 judges a
+ * task that never passed by the plain limit, judges the SiteSentry task in recovery too, and never
+ * confirms the slot while the task is not passing. With SUPER_AS_9014 the same checks run with
+ * 9014's rules and must fail.
+ */
+#ifdef SUPER_AS_9014
+static const bool rules_9014 = true;
+#else
+static const bool rules_9014 = false;
+#endif
+
+/* seconds until the supervisor restarts the camera (0: not within `limit_s`) */
+static uint32_t stuck_from_start(uint8_t k, bool recovery, uint32_t limit_s)
+{
+    ss_sup_beats_t b;
+    ss_sup_ci_t ci;
+    memset(&b, 0, sizeof(b)); memset(&ci, 0, sizeof(ci));
+    ss_sup_active(&b, SS_SUP_SITESENTRY, true, 5000u);   /* ss_super_start: busy from the service start */
+    for (uint32_t t = 6000u; t <= limit_s * 1000u; t += 1000u) {
+        bool restart;
+        if (rules_9014) {
+            /* 9014: nothing judged in recovery; otherwise the k-scaled limit; (b) never armed */
+            restart = !recovery && t - b.slot[SS_SUP_SITESENTRY].last_ms > ss_sup_limit_ms(SS_SUP_SITESENTRY, k);
+        } else {
+            ss_sup_result_t r = recovery ? ss_sup_check_recovery(&b, t) : ss_sup_check(&b, &ci, t, k, false, true, false);
+            restart = r.verdict != SS_SUP_OK;
+        }
+        if (restart) return t / 1000u;
+    }
+    return 0;
+}
+
+static bool slot_confirmed_at(uint32_t up_ms, const ss_sup_slot_t *ss, bool expected)
+{
+    if (rules_9014) return up_ms >= SS_SLOT_CONFIRM_ALONE_MS;   /* 9014: supervisor passing, 30 minutes */
+    return ss_slot_confirm_due(up_ms, false, false, true, ss_slot_sitesentry_ok(ss, up_ms), true, expected);
+}
+
+static void test_hang_from_start(void)
+{
+    if (rules_9014) printf("== Hung from the start (9015): the checks run with 9014's rules (SUPER_AS_9014), they must fail ==\n");
+    else printf("== Hung from the start (9015): the 2 Dec 9014 bench ==\n");
+    IT("k = 0: restarted 180 s after the service start");
+    uint32_t at = stuck_from_start(0, false, 3600);
+    EXPECT(at == 186);
+    IT("k = 2 (two supervisor restarts before): still 180 s, so FSBL rolls back within 10 minutes (9014: 360 s)");
+    at = stuck_from_start(2, false, 3600);
+    EXPECT(at != 0 && at <= 190);
+    IT("k = 3: still 180 s (9014: 720 s)");
+    at = stuck_from_start(3, false, 3600);
+    EXPECT(at != 0 && at <= 190);
+    IT("in recovery: restarted too, by twice the limit (9014: never)");
+    at = stuck_from_start(0, true, 3600);
+    EXPECT(at != 0 && at <= 370);
+    IT("a task that did pass and then is slow keeps the back-off (k = 2: 360 s)");
+    {
+        ss_sup_beats_t b; ss_sup_ci_t ci;
+        memset(&b, 0, sizeof(b)); memset(&ci, 0, sizeof(ci));
+        ss_sup_active(&b, SS_SUP_SITESENTRY, true, 0);
+        ss_sup_beat(&b, SS_SUP_SITESENTRY, 10000u);
+        EXPECT(ss_sup_check(&b, &ci, 10000u + 300000u, 2, false, true, false).verdict == SS_SUP_OK);
+        EXPECT(ss_sup_check(&b, &ci, 10000u + 361000u, 2, false, true, false).verdict == SS_SUP_STALLED);
+    }
+    IT("the slot is never confirmed while the SiteSentry task has never passed (9014: confirmed at 30 minutes)");
+    ss_sup_slot_t never = { 5000u, 1, 0 };
+    EXPECT(!slot_confirmed_at(SS_SLOT_CONFIRM_ALONE_MS, &never, false));
+    EXPECT(!slot_confirmed_at(2u * SS_SLOT_CONFIRM_ALONE_MS, &never, false));
+    IT("the slot is never confirmed by time alone while check-ins are expected and none was answered");
+    ss_sup_slot_t fine = { SS_SLOT_CONFIRM_ALONE_MS, 1, 1 };
+    EXPECT(!slot_confirmed_at(SS_SLOT_CONFIRM_ALONE_MS, &fine, true));
+    IT("rule (c): check-ins expected, the task passing, none attempted: restarted at 12 minutes (9014: never)");
+    {
+        ss_sup_attempt_t a = { true, 20000u, 0, 10 };
+        uint32_t when = 0;
+        for (uint32_t t = 20000u; t <= 7200000u && !when; t += 1000u) {
+            bool late = rules_9014 ? false : ss_sup_attempt_late_ms(&a, 10000u, true, t) != 0;
+            if (late) when = t;
+        }
+        EXPECT(when != 0 && when - 20000u <= ss_sup_attempt_limit_ms(10) + 1000u);
+        EXPECT(ss_sup_attempt_limit_ms(10) == 720000u);
+    }
+}
+
+static void test_attempt_rule(void)
+{
+    printf("== Check-ins due but not attempted (9015, rule c) ==\n");
+    ss_sup_attempt_t a = { true, 0, 0, 10 };
+    IT("attempts every 10 s: never late");
+    for (uint32_t t = 0; t <= 86400000u; t += 10000u) { a.last_try_ms = t; EXPECT_QUIET(ss_sup_attempt_late_ms(&a, 0, true, t + 9999u) == 0); }
+    IT("the longest back-off after failures (300 s) is not late");
+    a.last_try_ms = 1000000u;
+    EXPECT(ss_sup_attempt_late_ms(&a, 0, true, 1000000u + 300000u) == 0);
+    EXPECT(ss_sup_attempt_late_ms(&a, 0, true, 1000000u + 720000u) == 0);
+    EXPECT(ss_sup_attempt_late_ms(&a, 0, true, 1000000u + 721000u) == 721000u);
+    IT("not expected (portal has not turned check-ins on, or no webhook): never");
+    a.expected = false;
+    EXPECT(ss_sup_attempt_late_ms(&a, 0, true, 99000000u) == 0);
+    IT("link down: never; counted again from the link coming back");
+    a.expected = true; a.last_try_ms = 0; a.expected_since_ms = 0;
+    EXPECT(ss_sup_attempt_late_ms(&a, 0, false, 99000000u) == 0);
+    EXPECT(ss_sup_attempt_late_ms(&a, 98000000u, true, 98000000u + 700000u) == 0);
+    EXPECT(ss_sup_attempt_late_ms(&a, 98000000u, true, 98000000u + 721000u) != 0);
+    IT("a long interval (battery, 1800 s) gets its own limit");
+    EXPECT(ss_sup_attempt_limit_ms(1800) == 2u * 1800000u + 120000u);
+    IT("the restart is named checkin_not_attempted and counts toward the loop");
+    EXPECT(strcmp(ss_restart_name(SS_RESTART_NO_ATTEMPT), "checkin_not_attempted") == 0);
+    EXPECT(ss_loop_count_after_start(0, SS_RESTART_NO_ATTEMPT) == 0 || ss_loop_count_after_start(0, SS_RESTART_NO_ATTEMPT) == 1);
+}
+
+static void test_crumb(void)
+{
+    printf("== What the processor did before a watchdog restart (9015, RTC backup registers) ==\n");
+    ss_crumb_t c, back;
+    uint32_t w[SS_CRUMB_WORDS];
+    char d[300];
+    IT("a starved wdgTask: the task that kept it out is named");
+    memset(&c, 0, sizeof(c));
+    c.magic = SS_CRUMB_MAGIC; c.up_s = 24; c.wdg_s = 7; c.sup_s = 23;
+    strncpy(c.hog, "web_server", sizeof(c.hog));
+    c.info = 9u | (17u << 8);
+    ss_crumb_to_words(&c, w);
+    ss_crumb_from_words(&back, w);
+    EXPECT(memcmp(&c, &back, sizeof(c)) == 0 && ss_crumb_valid(&back));
+    ss_crumb_detail(&back, d, sizeof(d));
+    printf("  detail: %s\n", d);
+    EXPECT(strstr(d, "up 24 s") && strstr(d, "at 7 s") && strstr(d, "web_server (priority 9)") && strstr(d, "17 s"));
+    EXPECT(strlen(d) < 230 && !strstr(d, "\xe2\x80\x94") && !strstr(d, "\xe2\x80\x93"));
+    IT("a fault: kind, task, pc, lr and cfsr");
+    memset(&c, 0, sizeof(c));
+    c.magic = SS_CRUMB_MAGIC; c.up_s = 30; c.wdg_s = 29; c.sup_s = 29;
+    strncpy(c.hog, "sitesentry", sizeof(c.hog));
+    c.info = (1u << 24) | ((uint32_t)SS_FAULT_HARD << 16);
+    c.fault_pc = 0x34012345u; c.fault_lr = 0x34054321u; c.fault_cfsr = 0x00008200u;
+    ss_crumb_detail(&c, d, sizeof(d));
+    printf("  detail: %s\n", d);
+    EXPECT(strstr(d, "a hard fault") && strstr(d, "in sitesentry") && strstr(d, "0x34012345") && strstr(d, "0x00008200"));
+    IT("nothing written (a power cut cleared it, or another firmware): nothing said");
+    memset(&c, 0, sizeof(c));
+    ss_crumb_detail(&c, d, sizeof(d));
+    EXPECT(!ss_crumb_valid(&c) && d[0] == '\0');
+    IT("wdgTask late with nobody ready above it: interrupts or the scheduler stopped");
+    memset(&c, 0, sizeof(c));
+    c.magic = SS_CRUMB_MAGIC; c.up_s = 40; c.wdg_s = 20; c.sup_s = 20;
+    ss_crumb_detail(&c, d, sizeof(d));
+    EXPECT(strstr(d, "interrupts or the scheduler stopped") != NULL);
+}
+
 int main(void)
 {
     test_stalls();
@@ -452,6 +617,9 @@ int main(void)
     test_feed_rule();
     test_card_grace();
     test_loop_counter();
+    test_hang_from_start();
+    test_attempt_rule();
+    test_crumb();
     if (failures) { printf("%d of %d hang recovery checks FAILED\n", failures, checks); return 1; }
     printf("All %d hang recovery checks passed\n", checks);
     return 0;

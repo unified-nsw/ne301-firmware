@@ -612,6 +612,14 @@ aicam_result_t debug_set_console_output(aicam_bool_t enable)
     return AICAM_OK;
 }
 
+/* SiteSentry fork (us-v4.3.1-15): lines waiting for the log writer (the supervisor waits, for a
+ * bounded time, for its report to reach the file before it restarts the camera) */
+uint32_t debug_log_pending(void)
+{
+    uint16_t wr = g_log_ring_wr, rd = g_log_ring_rd;
+    return (uint32_t)((wr + LOG_QUEUE_SLOTS - rd) % LOG_QUEUE_SLOTS);
+}
+
 aicam_result_t debug_flush_logs(void)
 {
     /* Synchronously drain the async log queue so pending lines are persisted

@@ -21,5 +21,9 @@ void wdg_task_change_priority(osPriority_t priority);
  * gives wdgTask the rule it feeds by (NULL: stock, every second) */
 void wdg_set_gate(bool (*gate)(void));
 void wdg_feed(void);
+/* SiteSentry fork (us-v4.3.1-15): uptime (ms, low 32 bits) wdgTask last ran its loop, and the
+ * task itself (for the breadcrumb that says what kept it from running before a watchdog restart) */
+uint32_t wdg_last_run_ms(void);
+osThreadId_t wdg_thread(void);
 
 #endif

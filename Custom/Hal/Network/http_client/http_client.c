@@ -364,6 +364,10 @@ int http_client_set_header(http_client_handle_t client, const char *key, const c
     return 0;
 }
 
+/* SiteSentry fork (us-v4.3.1-15): each step of a request is named for the hang report (the
+ * webhook defines it; a weak no-op otherwise) */
+__attribute__((weak)) void http_client_note_stage(const char *stage) { (void)stage; }
+
 static int build_request(http_client_handle_t client, char *buf, int buf_size)
 {
     int n = 0;
@@ -418,6 +422,7 @@ int http_client_perform(http_client_handle_t client)
         return HTTP_ERR_CONNECT;
     }
 
+    http_client_note_stage("http: name lookup, connect, tls");
     r = ms_network_connect(client->network, client->host, (uint16_t)client->port, to_ms);
     if (r != 0) {
         LOG_DRV_ERROR("HTTP client: connect %s:%d failed (%d)", client->host, client->port, r);
@@ -444,6 +449,7 @@ int http_client_perform(http_client_handle_t client)
         return HTTP_ERR_PARSE;
     }
 
+    http_client_note_stage("http: sending");
     r = ms_network_send(client->network, (uint8_t *)req_buf, (uint32_t)req_len, to_ms);
     hal_mem_free(req_buf);
     LOG_DRV_DEBUG("HTTP client: headers sent %d/%d", r, req_len);
@@ -500,6 +506,7 @@ int http_client_perform(http_client_handle_t client)
     }
 
     /* Read status line */
+    http_client_note_stage("http: waiting for the answer");
     r = read_line(client, line, sizeof(line), &line_len);
     if (r != 0) {
         ms_network_close(client->network);

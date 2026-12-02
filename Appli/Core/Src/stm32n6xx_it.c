@@ -167,9 +167,14 @@ extern DMA_HandleTypeDef handle_HPDMA1_Channel8;
 /**
   * @brief This function handles Non maskable interrupt.
   */
+/* SiteSentry fork (us-v4.3.1-15): each fault handler first leaves a breadcrumb in the RTC backup
+ * registers (what stopped the processor, where), reported after the watchdog restart */
+extern void ss_crumb_fault(uint32_t kind, uint32_t exc_return, uint32_t entry_sp);
+
 void NMI_Handler(void)
 {
   /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
+  ss_crumb_fault(4u, 0xFFFFFFF9u, __get_MSP());
   printf("NMI_Handler\r\n");
   /* USER CODE END NonMaskableInt_IRQn 0 */
   /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
@@ -181,6 +186,7 @@ void NMI_Handler(void)
 
 __attribute__((noreturn)) static void hardfault_body(uint32_t exc_return, uint32_t entry_sp)
 {
+  ss_crumb_fault(1u, exc_return, entry_sp);
   fault_dump_frames(exc_return, entry_sp);
   printf("HardFault CFSR=0x%08lx BFAR=0x%08lx MMFAR=0x%08lx HFSR=0x%08lx\r\n",
          SCB->CFSR, SCB->BFAR, SCB->MMFAR, SCB->HFSR);
@@ -204,6 +210,7 @@ __attribute__((noreturn)) static void memmanage_body(uint32_t exc_return, uint32
   volatile uint32_t cfsr  = SCB->CFSR;
   volatile uint32_t mmfar = SCB->MMFAR;
   uint32_t mmfsr = cfsr & 0xFFU;   /* low byte of CFSR = MMFSR */
+  ss_crumb_fault(2u, (mmfsr & ((1U << 4) | (1U << 3))) ? 0u : exc_return, (mmfsr & ((1U << 4) | (1U << 3))) ? 0u : entry_sp);
   int stacking_ok = ((mmfsr & ((1U << 4) | (1U << 3))) == 0U);
 
   if (stacking_ok)
@@ -245,6 +252,7 @@ __attribute__((naked)) void MemManage_Handler(void)
 void BusFault_Handler(void)
 {
   /* USER CODE BEGIN BusFault_IRQn 0 */
+  ss_crumb_fault(3u, 0xFFFFFFF9u, __get_MSP());
   printf("BusFault_Handler\r\n");
   /* USER CODE END BusFault_IRQn 0 */
   while (1)
@@ -275,6 +283,7 @@ void BusFault_Handler(void)
 void SecureFault_Handler(void)
 {
   /* USER CODE BEGIN SecureFault_IRQn 0 */
+  ss_crumb_fault(5u, 0xFFFFFFF9u, __get_MSP());
   printf("SecureFault_Handler\r\n");
   /* USER CODE END SecureFault_IRQn 0 */
   while (1)

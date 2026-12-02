@@ -21,6 +21,10 @@ static int wdg_flag = 0;
  * the only feeder from the middle of start-up: a supervisor held 16 s restarted the camera with no
  * report, every start (bench, 2 Dec). Until the supervisor starts it feeds as stock. */
 static bool (*volatile wdg_gate)(void) = NULL;
+static volatile uint32_t wdg_ran_ms;   /* us-v4.3.1-15 */
+
+uint32_t wdg_last_run_ms(void) { return wdg_ran_ms; }
+osThreadId_t wdg_thread(void) { return g_wdg.wdg_processId; }
 
 void wdg_set_gate(bool (*gate)(void))
 {
@@ -80,6 +84,8 @@ static void wdgProcess(void *argument)
     MX_WWDG_Init();
 #endif
     while (wdg->is_init) {
+        wdg_ran_ms = osKernelGetTickCount();   /* us-v4.3.1-15: 1 tick = 1 ms */
+        if (wdg_ran_ms == 0) wdg_ran_ms = 1;
         bool (*gate)(void) = wdg_gate;
         if (wdg_flag == 1 && (!gate || gate())) {
         #if WDG_IS_USE_IWDG

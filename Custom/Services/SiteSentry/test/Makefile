@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super super9013 slot cardfault wakestall osdorder
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 slot cardfault wakestall osdorder
 all: test
-test: arming proto osd osdsites checkin clip clipmp4 live wake venc image awb imagesites rec recfs recmp4 recsites super super9013 slot cardfault wakestall osdorder tls chains rtmps wakee2e
+test: arming proto osd osdsites checkin clip clipmp4 live wake venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 slot cardfault wakestall osdorder tls chains rtmps wakee2e
 
 $(B):
 	@mkdir -p $(B)
@@ -224,6 +224,14 @@ $(B)/super9013_test: super_test.c $(SS)/ss_super.c $(SS)/ss_super.h | $(B)
 super9013: $(B)/super9013_test
 	@if $(B)/super9013_test > $(B)/super9013.log; then echo "FAIL: 9013's rule passed the restart loop checks"; exit 1; \
 	else grep -c "FAIL" $(B)/super9013.log | xargs -I{} echo "9013's rule fails {} restart loop checks, as it must (the 2 Dec loop reproduced)"; fi
+
+# 9015: the hung-from-start checks with 9014's rules must fail (the 2 Dec 9014 bench reproduced)
+$(B)/super9014_test: super_test.c $(SS)/ss_super.c $(SS)/ss_super.h | $(B)
+	@$(CC) $(CFLAGS) -DSUPER_AS_9014 -I$(SS) -I$(CJSON_DIR) super_test.c $(SS)/ss_super.c $(CJSON_DIR)/cJSON.c -lm -o $@
+
+super9014: $(B)/super9014_test
+	@if $(B)/super9014_test > $(B)/super9014.log; then echo "FAIL: 9014's rules passed the hung-from-start checks"; exit 1; \
+	else grep -c "^  FAIL" $(B)/super9014.log | xargs -I{} echo "9014's rules fail {} hung-from-start checks, as they must (the 2 Dec 9014 bench reproduced)"; fi
 
 # ---------- live video on demand (live_stream, us-v4.3.1-6) ----------
 $(B)/live_test: live_test.c $(PROTO_DEPS) | $(B)

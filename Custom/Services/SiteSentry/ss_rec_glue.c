@@ -155,6 +155,13 @@ static rec_req_t g_job IN_PSRAM;     /* the request being sent (the upload task'
 static bool qlock(uint32_t ms) { return g_rec.qmx && osMutexAcquire(g_rec.qmx, ms) == osOK; }
 static void qunlock(void) { osMutexRelease(g_rec.qmx); }
 static bool ilock(void) { return g_rec.ixmx && osMutexAcquire(g_rec.ixmx, osWaitForever) == osOK; }
+/* 9015: the web page, the uploads and the SiteSentry task wait at most this long for the
+ * recorder (a damaged card's index replay holds the index lock for minutes) */
+#define REC_LOCK_OTHERS_MS 2000u
+static bool ilock_for(uint32_t ms) { return g_rec.ixmx && osMutexAcquire(g_rec.ixmx, ms) == osOK; }
+static volatile bool g_cfg_pending;      /* 9015: a setting the recorder takes at its next pass */
+static ss_recmode_cfg_t g_cfg_next;
+static void apply_config_locked(const ss_recmode_cfg_t *cfg);
 static void iunlock(void) { osMutexRelease(g_rec.ixmx); }
 
 static uint32_t clock_now(void)
@@ -612,6 +619,7 @@ static void writer_task(void *arg)
         bool rec_mode = g_rec.cfg.mode == SS_RECMODE_RECORDING;
         bool wanted = false, need_sub = false, empty = false;
         if (qlock(osWaitForever)) {
+            if (g_cfg_pending) apply_config_locked((const ss_recmode_cfg_t *)&g_cfg_next);   /* 9015 */
             if (rec_mode && !g_rec.arena && !get_memory()) {
                 if (!g_rec.warned_memory) {
                     LOG_SVC_WARN("SiteSentry recording: not enough memory for the recorder, nothing is recorded for now");
@@ -700,7 +708,7 @@ static void fail_request(int slot, const char *reason, const char *detail)
 const char *ss_rec_upload_request(const char *command_id, const cJSON *raw)
 {
     if (!g_rec.started || !command_id || !raw) return "recording is not running on this camera";
-    if (!ilock()) return "busy";
+    if (!ilock_for(REC_LOCK_OTHERS_MS)) return "busy";   /* 9015: bounded (the webhook task) */
     int slot = -1;
     for (int i = 0; i < REC_UPLOADS; i++) {
         if (g_rec.req[i].used && strcmp(g_rec.req[i].cmd_id, command_id) == 0) { iunlock(); return NULL; }
@@ -967,7 +975,20 @@ void ss_rec_stop(void)
 
 void ss_rec_set_config(const ss_recmode_cfg_t *cfg)
 {
-    if (!cfg || !g_rec.started || !qlock(osWaitForever)) return;
+    if (!cfg || !g_rec.started) return;
+    /* 9015: called with the SiteSentry lock held: never waits long; the writer takes it later */
+    if (!qlock(REC_LOCK_OTHERS_MS)) {
+        g_cfg_next = *cfg;
+        g_cfg_pending = true;
+        return;
+    }
+    apply_config_locked(cfg);
+    qunlock();
+}
+
+static void apply_config_locked(const ss_recmode_cfg_t *cfg)
+{
+    g_cfg_pending = false;
     bool resize = g_rec.cfg.max_s != cfg->max_s;
     g_rec.cfg = *cfg;
     if (g_rec.arena) {
@@ -976,7 +997,6 @@ void ss_rec_set_config(const ss_recmode_cfg_t *cfg)
         /* a longer max_s needs a bigger frame table: taken again once the queue is empty */
         if (resize && g_rec.q.count == 0 && !g_rec.w_open) free_memory();
     }
-    qunlock();
     LOG_SVC_INFO("SiteSentry: record mode %s (%us before, %us after, files up to %us)", ss_recmode_name(cfg->mode), cfg->pre_s,
                  cfg->post_s, cfg->max_s);
 }
@@ -984,7 +1004,7 @@ void ss_rec_set_config(const ss_recmode_cfg_t *cfg)
 void ss_rec_set_inputs(const ss_rec_inputs_t *in)
 {
     if (!in || !g_rec.started) return;
-    if (qlock(osWaitForever)) {
+    if (qlock(REC_LOCK_OTHERS_MS)) {   /* 9015: bounded (the SiteSentry task) */
         g_rec.in = *in;
         g_rec.have_in = true;
         qunlock();
@@ -1021,7 +1041,7 @@ ss_sd_status_t ss_rec_sd_status(bool *card_in)
 void ss_rec_build_upload(cJSON *root, ss_rec_sent_t *sent)
 {
     if (sent) memset(sent, 0, sizeof(*sent));
-    if (!g_rec.started || !root || !ilock()) return;
+    if (!g_rec.started || !root || !ilock_for(REC_LOCK_OTHERS_MS)) return;   /* 9015: bounded (uploads) */
     if (g_rec.ix_ready && g_rec.mounted && g_rec.sd != SS_SD_MISSING) ss_recindex_add_to_upload(&g_rec.ix, root, sent);
     cJSON *done = NULL, *failed = NULL;
     for (int i = 0; i < REC_RESULTS; i++) {
@@ -1052,7 +1072,7 @@ void ss_rec_build_upload(cJSON *root, ss_rec_sent_t *sent)
 
 void ss_rec_upload_done(const ss_rec_sent_t *sent)
 {
-    if (!g_rec.started || !sent || !ilock()) return;
+    if (!g_rec.started || !sent || !ilock_for(REC_LOCK_OTHERS_MS)) return;   /* 9015: bounded; sent again next time */
     static uint8_t jr[2 * SS_REC_REPORT_MAX * SS_RECJ_BYTES] IN_PSRAM;
     uint32_t n = ss_recindex_confirm(&g_rec.ix, sent, jr, 2 * SS_REC_REPORT_MAX);
     if (n && g_rec.ix_ready && g_rec.mounted && card_ok()) (void)ss_recj_append(&g_ops, jr, n);
@@ -1077,7 +1097,7 @@ void ss_rec_status_json(cJSON *st)
     ss_rec_inputs_t in;
     bool recording = false;
     uint32_t dropped = 0;
-    if (qlock(osWaitForever)) {
+    if (qlock(REC_LOCK_OTHERS_MS)) {   /* 9015: bounded (the web page, the uploads) */
         in = g_rec.in;
         recording = g_rec.q.state == SS_RECQ_RECORDING;
         dropped = g_rec.q.dropped;
@@ -1085,7 +1105,10 @@ void ss_rec_status_json(cJSON *st)
     } else {
         memset(&in, 0, sizeof(in));
     }
-    if (!ilock()) return;
+    if (!ilock_for(REC_LOCK_OTHERS_MS)) {   /* 9015 */
+        cJSON_AddStringToObject(st, "recording_busy", "the recorder is busy with the SD card");
+        return;
+    }
     in.mode = g_rec.cfg.mode;
     in.sd = g_rec.ix_ready ? g_rec.sd : (g_rec.sd == SS_SD_OK ? SS_SD_UNKNOWN : g_rec.sd);
     in.recording = recording;

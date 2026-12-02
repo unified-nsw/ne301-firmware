@@ -30,7 +30,7 @@
 #include "ss_clip_glue.h"
 #include "ss_recmode.h"
 #include "ss_rec_glue.h"           /* us-v4.3.1-13: Recording mode */
-#include "ss_super_glue.h"         /* us-v4.3.1-13: hang recovery */
+#include "ss_super_glue.h"          /* us-v4.3.1-13: hang recovery */
 #include "ss_live_glue.h"
 #include "ss_wake.h"
 #include "ss_wake_glue.h"
@@ -126,6 +126,10 @@ typedef struct {
     volatile aicam_bool_t checkin_last_ok;
     volatile uint32_t checkin_interval_s;   /* the interval in force, for the web page */
     volatile aicam_bool_t checkin_wanted;
+    /* 9015: for the supervisor's rule (c) and the slot (no lock) */
+    volatile bool att_expected;
+    volatile uint32_t att_since_ms;
+    volatile uint32_t att_last_try_ms;
     uint64_t live_until_ms;              /* uptime when the live view stops (0: off) */
     uint32_t live_interval_ms;
 
@@ -186,6 +190,47 @@ static aicam_bool_t lock(void)
 static void unlock(void)
 {
     osMutexRelease(g_ss.mutex);
+}
+
+/* 9015: a bounded wait, for callers that must not wait for ever: the web server task (one task,
+ * Realtime, every page of the camera's web UI) and the webhook task. 9014 and before waited for
+ * ever there: while anything held this lock, the whole web UI and every upload waited with it. */
+#define SS_LOCK_WEB_MS      2000u
+#define SS_LOCK_UPLOAD_MS   5000u
+static aicam_bool_t lock_for(uint32_t ms)
+{
+    return g_ss.mutex && osMutexAcquire(g_ss.mutex, ms) == osOK;
+}
+
+void ss_service_lock_holder(char *out, size_t n)
+{
+    if (!out || !n) return;
+    out[0] = '\0';
+    TX_MUTEX *m = (TX_MUTEX *)g_ss.mutex;
+    TX_THREAD *owner = m ? m->tx_mutex_owner : NULL;
+    if (owner && owner->tx_thread_name) {
+        strncpy(out, owner->tx_thread_name, n - 1);
+        out[n - 1] = '\0';
+    }
+}
+
+/* 9015: what the web page shows when the lock was not free: who holds it and where the
+ * SiteSentry task is, so the page (and the log) say where the camera waits */
+static char g_busy_text[160];
+static void note_busy(const char *what)
+{
+    char holder[16];
+    ss_service_lock_holder(holder, sizeof(holder));
+    uint32_t for_s = 0;
+    const char *w = ss_super_where_now(SS_SUP_SITESENTRY, &for_s);
+    snprintf(g_busy_text, sizeof(g_busy_text), "SiteSentry is busy (%s): its lock is held by %s; the SiteSentry task is at \"%s\" for %lu s",
+             what, holder[0] ? holder : "no task", w ? w : "unknown", (unsigned long)for_s);
+    LOG_SVC_WARN("%s", g_busy_text);
+}
+
+const char *ss_settings_busy_text(void)
+{
+    return g_busy_text[0] ? g_busy_text : "SiteSentry is busy";
 }
 
 /* ---------- state file (call with the mutex held) ---------- */
@@ -326,7 +371,11 @@ static void state_read_locked(void)
         strncpy(g_ss.saved_fw, fw->valuestring, sizeof(g_ss.saved_fw) - 1);
         g_ss.saved_fw[sizeof(g_ss.saved_fw) - 1] = '\0';
     }
-    const cJSON *guard = cJSON_GetObjectItemCaseSensitive(root, "guard_starts");
+    /* 9015: this firmware's count is "guard_n". "guard_starts" is what 9012 to 9014 read, and is
+     * always written 0: after FSBL rolls back to one of them, it must not find a count of 3 and
+     * start in its old safe mode with check-ins off (bench, 2 Dec: 9014's count made the rolled
+     * back 9012 silent for 12 minutes) */
+    const cJSON *guard = cJSON_GetObjectItemCaseSensitive(root, "guard_n");
     if (cJSON_IsNumber(guard) && guard->valuedouble >= 0 && guard->valuedouble < 1000) {
         g_ss.guard.starts = (uint32_t)guard->valuedouble;
     }
@@ -348,7 +397,8 @@ static aicam_result_t state_save_locked(void)
     if (g_ss.wake_json) cJSON_AddItemToObject(root, "wake", cJSON_Duplicate(g_ss.wake_json, 1));
     if (g_ss.video_json) cJSON_AddItemToObject(root, "video", cJSON_Duplicate(g_ss.video_json, 1));
     if (g_ss.rec_json) cJSON_AddItemToObject(root, "record", cJSON_Duplicate(g_ss.rec_json, 1));
-    cJSON_AddNumberToObject(root, "guard_starts", g_ss.guard.starts);
+    cJSON_AddNumberToObject(root, "guard_starts", 0);              /* 9015: for an older build after a rollback */
+    cJSON_AddNumberToObject(root, "guard_n", g_ss.guard.starts);   /* 9015 */
     cJSON_AddStringToObject(root, "fw", SITESENTRY_FW_VERSION);   /* us-v4.3.1-14 */
     char *text = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -1054,7 +1104,13 @@ static void checkin_step(loop_t *L, uint64_t now, aicam_bool_t wanted, const ss_
     g_ss.checkin_interval_s = interval_s;
     g_ss.checkin_wanted = (in.wanted && in.stays_awake) ? AICAM_TRUE : AICAM_FALSE;
     g_ss.checkin_webhook = in.webhook_enabled ? AICAM_TRUE : AICAM_FALSE;
+    /* 9015: what the supervisor's rule (c) and the slot check read */
+    bool expected = in.wanted && in.stays_awake && in.webhook_enabled;
+    if (expected && !g_ss.att_expected) g_ss.att_since_ms = (uint32_t)now;
+    g_ss.att_expected = expected;
     if (!due) return;
+    g_ss.att_last_try_ms = (uint32_t)rtc_get_uptime_ms() ? (uint32_t)rtc_get_uptime_ms() : 1u;
+    ss_super_where(SS_SUP_SITESENTRY, "check-in: waiting for the webhook");
     g_ss.checkin_now = AICAM_FALSE;
     /* any check-in fetches what the portal had queued: it answers every wake heard up to now */
     uint32_t heard_ms = g_ss.wake_heard_ms;
@@ -1172,6 +1228,7 @@ static void ss_task(void *arg)
 {
     (void)arg;
     LOG_SVC_INFO("SiteSentry task started");
+    ss_super_where(SS_SUP_SITESENTRY, "start: reading the state file");
     guard_at_start();
     loop_t L;
     memset(&L, 0, sizeof(L));
@@ -1183,18 +1240,22 @@ static void ss_task(void *arg)
         /* us-v4.3.1-13: hang recovery watches this loop (each pass is progress); the console's
          * "sitesentry_stall sitesentry" bench test holds it here */
         ss_super_beat(SS_SUP_SITESENTRY);
+        ss_super_where(SS_SUP_SITESENTRY, "loop: waiting for a command");
         while (ss_super_test_hold()) osDelay(1000);
         ss_command_t *c = NULL;
         if (osMessageQueueGet(g_ss.queue, &c, NULL, 200) == osOK) {
             if (!c) break;   /* stop signal */
             if (c != SS_WAKE_MARKER) {   /* a wake only wakes the task; the check-in follows below */
+                ss_super_where(SS_SUP_SITESENTRY, "loop: running a command");
                 execute_queued(c);
                 buffer_free(c);
             }
         }
 
         uint64_t now = rtc_get_uptime_ms();
+        ss_super_where(SS_SUP_SITESENTRY, "loop: start-up guard");
         guard_step(now);
+        ss_super_where(SS_SUP_SITESENTRY, "loop: reading the settings");
 
         ss_detect_cfg_t d;
         ss_checkin_cfg_t ck;
@@ -1222,7 +1283,9 @@ static void ss_task(void *arg)
             L.next_armed_ms = now + 1000u;
         }
         /* DECISION: while someone watches live snapshots, the detect loop waits */
+        ss_super_where(SS_SUP_SITESENTRY, "loop: live snapshots");
         aicam_bool_t live = live_step(&L, now);
+        ss_super_where(SS_SUP_SITESENTRY, "loop: clips and recording");
         /* alarm clips: the rolling buffer is kept exactly while detect mode is looking, and not
          * while a solar camera's battery is low (9005; detect mode itself carries on) */
         ss_clip_set_standby(clips && !live && d.enabled && !g_ss.guard.tripped && !ss_super_recovery() && stays_awake() &&
@@ -1246,6 +1309,7 @@ static void ss_task(void *arg)
          * hardware's reading, every 2 s, two readings in a row; at most one every 30 s) */
         if (now >= L.next_power_watch_ms) {
             L.next_power_watch_ms = now + 2000u;
+            ss_super_where(SS_SUP_SITESENTRY, "loop: reading the power");
             ss_health_supply_sample();   /* us-v4.3.1-14: the lowest supply voltage since the start */
             ss_power_t det = ss_health_power_detected();
             if (ss_powerwatch_step(&L.power_watch, det)) {
@@ -1259,7 +1323,9 @@ static void ss_task(void *arg)
          * so the check-in starts within a second */
         aicam_bool_t wake_waiting = (g_ss.wake_seq != L.wake.seen_seq || L.wake.pending) ? AICAM_TRUE : AICAM_FALSE;
         if (wake_waiting) checkin_step(&L, rtc_get_uptime_ms(), checkins, &ck);
+        ss_super_where(SS_SUP_SITESENTRY, "loop: detect");
         if (!live) detect_step(&L, now, &d, g_ss.armed_cache);
+        ss_super_where(SS_SUP_SITESENTRY, "loop: check-in");
         if (!wake_waiting) checkin_step(&L, rtc_get_uptime_ms(), checkins, &ck);
     }
     LOG_SVC_INFO("SiteSentry task exited");
@@ -1322,6 +1388,15 @@ bool ss_service_checkins_on(void)
 {
     /* as the SiteSentry task last saw it (no lock: the supervisor must never wait) */
     return (g_ss.checkin_wanted && g_ss.checkin_webhook) ? true : false;
+}
+
+void ss_service_attempt(ss_sup_attempt_t *out)
+{
+    if (!out) return;
+    out->expected = g_ss.att_expected;
+    out->expected_since_ms = g_ss.att_since_ms;
+    out->last_try_ms = g_ss.att_last_try_ms;
+    out->interval_s = g_ss.checkin_interval_s;
 }
 
 bool ss_service_checkin_info(bool *ok, uint32_t *ago_s)
@@ -1402,7 +1477,14 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
     ss_image_report_t image;
     ss_image_glue_report(&image);
     bool image_set = ss_image_glue_is_set();
-    if (!lock()) return;
+    /* 9015: bounded: the upload goes without the SiteSentry block rather than wait for ever */
+    if (!lock_for(SS_LOCK_UPLOAD_MS)) {
+        note_busy("upload");
+        cJSON_AddStringToObject(root, "sitesentry_busy", g_busy_text);
+        if (sent) memset(sent, 0, sizeof(*sent));
+        cJSON_Delete(rec_st);
+        return;
+    }
     state_load_locked();
     ss_ledger_add_to_upload(&g_ss.ledger, root, sent);
     /* what the camera is doing, so staff can see it (the portal may ignore it) */
@@ -1699,7 +1781,8 @@ service_state_t ss_service_get_state(void)
 
 void ss_service_load_state(void)
 {
-    if (!g_ss.initialized || g_ss.loaded || !lock()) return;
+    /* 9015: bounded: called from the webhook task (the power source for an upload) */
+    if (!g_ss.initialized || g_ss.loaded || !lock_for(SS_LOCK_UPLOAD_MS)) return;
     state_load_locked();
     unlock();
 }
@@ -1708,8 +1791,13 @@ void ss_service_load_state(void)
 
 cJSON *ss_settings_json(void)
 {
+    /* 9015: the web server task never waits for ever (NULL: busy, ss_settings_busy_text says why) */
+    if (!lock_for(SS_LOCK_WEB_MS)) {
+        note_busy("settings page");
+        return NULL;
+    }
     cJSON *root = cJSON_CreateObject();
-    if (!root || !lock()) return root;
+    if (!root) { unlock(); return NULL; }
     state_load_locked();
     ss_osd_cfg_t osd = g_ss.osd;
     aicam_bool_t configured = g_ss.osd_json != NULL;
@@ -1755,7 +1843,7 @@ cJSON *ss_settings_json(void)
     if (cl) {
         ss_clip_status_json(cl);
         /* clips need mains or solar power (the effective source, after the override) */
-        cJSON_AddBoolToObject(cl, "mains", ss_power_allows_detect(ss_power_effective(ss_health_power_detected(), power)));
+        cJSON_AddBoolToObject(cl, "mains", ss_power_allows_detect(ss_power_effective(ss_health_power_detected_cached(), power)));
         cJSON_AddBoolToObject(cl, "detect", detect_on);
         /* 9005: solar, paused while the battery is low */
         cJSON_AddBoolToObject(cl, "low_battery", g_ss.clips_low_battery);
@@ -1769,7 +1857,7 @@ cJSON *ss_settings_json(void)
     if (wk) ss_wake_glue_settings(wk);
     cJSON *p = cJSON_AddObjectToObject(root, "power");
     if (p) {
-        ss_power_t detected = ss_health_power_detected();
+        ss_power_t detected = ss_health_power_detected_cached();   /* 9015: never the hardware here */
         const char *d = ss_power_name(detected);
         const char *e = ss_power_name(ss_power_effective(detected, power));
         cJSON_AddStringToObject(p, "override", ss_power_override_name(power));
@@ -1781,7 +1869,7 @@ cJSON *ss_settings_json(void)
 
 aicam_result_t ss_settings_set_osd(int enabled, int size, int live_view)
 {
-    if (!lock()) return AICAM_ERROR;
+    if (!lock_for(SS_LOCK_WEB_MS)) { note_busy("saving the photo label"); return AICAM_ERROR_BUSY; }
     state_load_locked();
     if (enabled >= 0) g_ss.osd.enabled = enabled ? true : false;
     if (size >= 0 && size <= SS_OSD_SIZE_LARGE) g_ss.osd.size = (ss_osd_size_t)size;
@@ -1807,7 +1895,7 @@ aicam_result_t ss_settings_set_osd(int enabled, int size, int live_view)
 
 aicam_result_t ss_settings_set_power(ss_power_override_t o)
 {
-    if (!lock()) return AICAM_ERROR;
+    if (!lock_for(SS_LOCK_WEB_MS)) { note_busy("saving the power setting"); return AICAM_ERROR_BUSY; }
     state_load_locked();
     set_power_locked(o);
     aicam_result_t r = state_save_locked();
@@ -1818,8 +1906,9 @@ aicam_result_t ss_settings_set_power(ss_power_override_t o)
 
 aicam_result_t ss_settings_set_clips(aicam_bool_t enabled)
 {
-    if (enabled && !ss_power_allows_detect(ss_health_power_source())) return AICAM_ERROR_UNAVAILABLE;
-    if (!lock()) return AICAM_ERROR;
+    if (!lock_for(SS_LOCK_WEB_MS)) { note_busy("saving the clips setting"); return AICAM_ERROR_BUSY; }
+    ss_power_t src = ss_power_effective(ss_health_power_detected_cached(), g_ss.power_override);   /* 9015: no hardware */
+    if (enabled && !ss_power_allows_detect(src)) { unlock(); return AICAM_ERROR_UNAVAILABLE; }
     state_load_locked();
     ss_clips_cfg_t cfg = g_ss.clips;   /* keeps the duration, lead-in and size the portal set */
     cfg.enabled = enabled ? true : false;

@@ -32,6 +32,20 @@
  * recovery: the watchdog fed as before 9013, recording, clips and the card off, check-ins and the
  * web page on, until it has run 10 minutes cleanly. See docs/SITESENTRY.md "Restart loop (9014)".
  *
+ * 9015 (bench, 2 Dec: on 9014 the first push after the start never finished, the settings page
+ * never loaded, and the camera's own log could not say where anything waited):
+ *  - a watched task that has not completed one pass since the start is judged by the plain limit,
+ *    however many restarts in a row came before (ss_sup_check), so a firmware that hangs from the
+ *    start is restarted within 3 minutes and FSBL rolls it back after three such starts;
+ *  - (c) check-ins that are due but never attempted restart the camera too (ss_sup_attempt_late_ms);
+ *  - in recovery the SiteSentry task and (c) are still judged, with twice the limits;
+ *  - the slot is confirmed only while the SiteSentry task passes its loop and due check-ins are
+ *    attempted, and never by time alone while check-ins are expected but none was answered;
+ *  - each watched task says where it is ("where"), and the report keeps it with the holder of the
+ *    SiteSentry lock (ss_hang_t version 2);
+ *  - what the processor was doing before a watchdog restart is kept in the RTC backup registers
+ *    (ss_crumb_t) and reported at the next start.
+ *
  * Pure (cJSON and the C library only), tested on the build computer (test/super_test.c).
  */
 #ifndef SS_SUPER_H
@@ -75,6 +89,7 @@ uint32_t ss_sup_checkin_limit_ms(uint8_t restarts_in_row);
 typedef struct {
     volatile uint32_t last_ms;   /* uptime (low 32 bits) of the last progress */
     volatile uint8_t active;     /* busy or should be running */
+    volatile uint8_t beaten;     /* 9015: has made progress at least once since the start */
 } ss_sup_slot_t;
 
 typedef struct {
@@ -93,6 +108,7 @@ typedef enum {
     SS_SUP_OK = 0,
     SS_SUP_STALLED,              /* (a) */
     SS_SUP_NO_CHECKIN,           /* (b) */
+    SS_SUP_NO_ATTEMPT,           /* (c) 9015: a due check-in not even attempted */
 } ss_sup_verdict_t;
 
 /** (b)'s memory between passes. */
@@ -119,6 +135,37 @@ void ss_sup_card(ss_sup_beats_t *b, bool busy, uint32_t now_ms);
 ss_sup_result_t ss_sup_check(const ss_sup_beats_t *b, ss_sup_ci_t *ci, uint32_t now_ms, uint8_t restarts_in_row,
                              bool checkins_on, bool link_up, bool contact);
 
+/**
+ * 9015: the limit a watched task is judged by. A task that has not made progress once since the
+ * start gets the plain limit whatever the restarts in a row: a firmware that hangs from the start
+ * must restart quickly so that FSBL can roll it back. Recovery doubles it.
+ */
+uint32_t ss_sup_task_limit_ms(ss_sup_task_t t, uint8_t restarts_in_row, bool beaten, bool recovery);
+
+/**
+ * 9015: in recovery only the SiteSentry task is judged (the watchdog is fed as before 9013, the
+ * card and the video are off), with twice the limit.
+ */
+ss_sup_result_t ss_sup_check_recovery(const ss_sup_beats_t *b, uint32_t now_ms);
+
+/* ---------- 9015: (c) due check-ins that are never attempted ---------- */
+
+/** What the SiteSentry task publishes (volatile, no lock). */
+typedef struct {
+    bool expected;               /* the portal turned check-ins on and the webhook is set up */
+    uint32_t expected_since_ms;  /* when they became expected (uptime) */
+    uint32_t last_try_ms;        /* the last check-in attempt started (0: none since the start) */
+    uint32_t interval_s;         /* the interval in force */
+} ss_sup_attempt_t;
+
+#define SS_SUP_ATTEMPT_BACKOFF_MAX_S  300u     /* the longest wait after failures (ss_checkin.c) */
+#define SS_SUP_ATTEMPT_SLACK_MS     120000u
+/** 2 x the longer of the interval and the longest back-off, plus 2 minutes: 12 minutes at 10 s. */
+uint32_t ss_sup_attempt_limit_ms(uint32_t interval_s);
+/** How long past the limit a due check-in has waited without an attempt (0: not late). Counted
+ *  from the later of: check-ins becoming expected, the link coming up, the last attempt. */
+uint32_t ss_sup_attempt_late_ms(const ss_sup_attempt_t *a, uint32_t link_since_ms, bool link_up, uint32_t now_ms);
+
 /* ---------- 9014: who feeds the IWDG ---------- */
 
 #define SS_WDG_BOOT_GRACE_MS        120000u    /* start-up: fed as stock (card mount, network, services) */
@@ -144,6 +191,7 @@ typedef enum {
     SS_RESTART_BROWNOUT,         /* "brownout" */
     SS_RESTART_LOCKUP,           /* "lockup": the CPU locked up */
     SS_RESTART_TEST,             /* "test": the serial console's sitesentry_stall */
+    SS_RESTART_NO_ATTEMPT,       /* "checkin_not_attempted" (9015) */
 } ss_restart_t;
 
 const char *ss_restart_name(ss_restart_t r);
@@ -164,8 +212,14 @@ typedef struct {
     uint8_t enc_running, clips_state, live_state, wake_state, rec_state;
     uint8_t pad[2];
     uint32_t checkin_ago_s;      /* 0xffffffff: none since the start */
+    /* version 2 (9015) */
+    char where[24];              /* where the stalled task said it was ("" not said) */
+    uint32_t where_s;            /* for how long */
+    char holder[12];             /* the task holding the SiteSentry lock ("" none) */
+    uint32_t holder_s;           /* the SiteSentry task's last pass, seconds before */
     uint32_t crc;
 } ss_hang_t;
+#define SS_HANG_VERSION 2
 
 /** Fixed-size encoding with a CRC (what is written to NVS). */
 #define SS_HANG_BYTES sizeof(ss_hang_t)
@@ -206,7 +260,50 @@ const char *ss_reset_cause_name(uint32_t rsr);
  *  in recovery, and the supervisor passing (or not running at all). A planned sleep confirms too. */
 #define SS_SLOT_CONFIRM_MS          600000u
 #define SS_SLOT_CONFIRM_ALONE_MS   1800000u
-bool ss_slot_confirm_due(uint32_t up_ms, bool contacted, bool recovery, bool supervisor_ok);
+/** 9015: and only while the SiteSentry task passes its loop (sitesentry_ok) and due check-ins are
+ *  attempted (checkins_ok). With check-ins expected (checkins_expected) time alone never confirms:
+ *  one must have been answered. */
+bool ss_slot_confirm_due(uint32_t up_ms, bool contacted, bool recovery, bool supervisor_ok,
+                         bool sitesentry_ok, bool checkins_ok, bool checkins_expected);
+/** 9015: the SiteSentry task passes its loop: it has passed once and within the last minute. */
+#define SS_SLOT_SITESENTRY_IDLE_MS   60000u
+bool ss_slot_sitesentry_ok(const ss_sup_slot_t *s, uint32_t now_ms);
+
+/* ---------- 9015: what the processor did before a watchdog restart (RTC backup registers) ---------- */
+
+/**
+ * Written once a second by a ThreadX timer (the highest priority, so it runs while tasks starve)
+ * and by the fault handlers; read at the next start. 12 words, so it fits TAMP BKP20R to BKP31R.
+ */
+#define SS_CRUMB_MAGIC   0x53534231u   /* "SSB1" */
+#define SS_CRUMB_WORDS   12
+typedef struct {
+    uint32_t magic;
+    uint32_t up_s;               /* uptime at the last tick */
+    uint32_t wdg_s;              /* wdgTask last ran its loop (uptime s, 0 never) */
+    uint32_t sup_s;              /* the supervisor's last pass (uptime s, 0 never) */
+    char hog[16];                /* the ready task above wdgTask while wdgTask was late ("" none) */
+    uint32_t info;               /* bits 0-7 the hog's ThreadX priority, 8-15 seconds wdgTask was late
+                                    (capped 255), 16-23 fault kind (0 none), bit 24 fault */
+    uint32_t fault_cfsr;
+    uint32_t fault_pc;
+    uint32_t fault_lr;
+} ss_crumb_t;
+
+#define SS_FAULT_HARD     1
+#define SS_FAULT_MEM      2
+#define SS_FAULT_BUS      3
+#define SS_FAULT_NMI      4
+#define SS_FAULT_SECURE   5
+
+bool ss_crumb_valid(const ss_crumb_t *c);
+/** The words in order (what the backup registers hold) and back. */
+void ss_crumb_to_words(const ss_crumb_t *c, uint32_t w[SS_CRUMB_WORDS]);
+void ss_crumb_from_words(ss_crumb_t *c, const uint32_t w[SS_CRUMB_WORDS]);
+/** "before the restart: up 24 s; wdgTask last ran at 7 s, the supervisor at 23 s;
+ *  wdgTask kept from running for 17 s by sl_net (priority 9)" or "... a hard fault stopped the
+ *  processor in ss_rec at pc 0x..., lr 0x..., cfsr 0x...". */
+void ss_crumb_detail(const ss_crumb_t *c, char *out, size_t n);
 /** 9014: last_restart for a rollback: { "reason": "rolled_back", "from_version", "to_version",
  *  "cause", "at_uptime_s": null, "detail" }. */
 cJSON *ss_rollback_json(const char *from_version, const char *to_version, ss_restart_t cause);

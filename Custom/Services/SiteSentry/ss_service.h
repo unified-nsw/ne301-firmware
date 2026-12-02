@@ -15,6 +15,7 @@
 #include "ss_proto.h"
 #include "nn.h"
 #include "mqtt_service.h"
+#include "ss_super.h"
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -74,6 +75,10 @@ uint32_t ss_service_contacts(void);
 bool ss_service_checkins_on(void);
 /** us-v4.3.1-13: the last check-in's result and how long ago (false when none yet; no lock). */
 bool ss_service_checkin_info(bool *ok, uint32_t *ago_s);
+/** 9015: what check-ins the settings expect and when the last was attempted (no lock). */
+void ss_service_attempt(ss_sup_attempt_t *out);
+/** 9015: the name of the task holding the SiteSentry lock ("" none; no lock, never blocks). */
+void ss_service_lock_holder(char *out, size_t n);
 
 /** Asks the SiteSentry task for a check-in within a second or so (a clip is ready or uploaded). */
 void ss_service_checkin_soon(void);
@@ -119,6 +124,8 @@ void ss_service_load_state(void);
  * (OSD) with a preview of its text, and the power source override. Caller owns the JSON.
  */
 cJSON *ss_settings_json(void);
+/** 9015: why the settings were not read or saved (the lock holder and where the task is). */
+const char *ss_settings_busy_text(void);
 /**
  * Changes the photo label from the camera's web page; each argument is -1 to keep it as it is.
  * enabled 0 or 1; size an ss_osd_size_t; live_view 0 or 1 (9003). The names and the other

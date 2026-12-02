@@ -389,6 +389,8 @@ aicam_result_t debug_set_console_output(aicam_bool_t enable);
  * @return aicam_result_t Operation result
  */
 aicam_result_t debug_flush_logs(void);
+/* SiteSentry fork (us-v4.3.1-15): lines not yet written to the log file */
+uint32_t debug_log_pending(void);
 
 /**
  * @brief Get log level string representation

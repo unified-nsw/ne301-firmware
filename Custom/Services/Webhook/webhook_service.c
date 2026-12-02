@@ -710,6 +710,13 @@ aicam_result_t webhook_service_wait_pending(uint32_t timeout_ms)
     return AICAM_OK;
 }
 
+/* SiteSentry fork (us-v4.3.1-15): the HTTP client's steps, for the hang report (webhook task only) */
+void http_client_note_stage(const char *stage)
+{
+    const char *me = osThreadGetName(osThreadGetId());
+    if (me && strcmp(me, "webhook_push") == 0) ss_super_where(SS_SUP_WEBHOOK, stage);
+}
+
 /* ==================== Push Task ==================== */
 
 static void webhook_push_task(void *arg)
@@ -734,6 +741,7 @@ static void webhook_push_task(void *arg)
 
         /* Wait for network connectivity before push.
          * After sleep wake-up the interface may not be up yet. */
+        ss_super_where(SS_SUP_WEBHOOK, "asking the network type");   /* SiteSentry fork (us-v4.3.1-15) */
         communication_type_t net_type = communication_get_current_type();
         LOG_SVC_INFO("Webhook: network type=%d", net_type);
         if (net_type == COMM_TYPE_NONE) {
@@ -752,6 +760,7 @@ static void webhook_push_task(void *arg)
                          communication_get_current_type());
         }
 
+        ss_super_where(SS_SUP_WEBHOOK, "push");
         aicam_result_t ret = webhook_do_push(msg->jpeg_data, msg->jpeg_size,
                                               &msg->metadata, msg->ai_result_json);
         LOG_SVC_INFO("Webhook: push result=%d", ret);
@@ -762,6 +771,7 @@ static void webhook_push_task(void *arg)
             msg->waiter = NULL;
         }
         g_webhook.push_in_progress = AICAM_FALSE;
+        ss_super_where(SS_SUP_WEBHOOK, "idle");
         ss_super_busy(SS_SUP_WEBHOOK, false);
         LOG_SVC_INFO("Webhook: push done (total=%lu, fail=%lu)",
                      (unsigned long)g_webhook.push_count, (unsigned long)g_webhook.fail_count);
@@ -846,6 +856,7 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
                                        const char *ai_result_json)
 {
     webhook_config_t cfg;
+    ss_super_where(SS_SUP_WEBHOOK, "reading the webhook settings");   /* SiteSentry fork (us-v4.3.1-15) */
     if (json_config_get_webhook_config(&cfg) != AICAM_OK || !cfg.enable) {
         LOG_SVC_DEBUG("Webhook: disabled, skipping push");
         return AICAM_OK;
@@ -889,6 +900,7 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
 
     device_info_config_t *dev_info = (device_info_config_t *)buffer_calloc(1, sizeof(device_info_config_t));
     if (dev_info) {
+        ss_super_where(SS_SUP_WEBHOOK, "device info");
         if (device_service_get_cached_info(dev_info) == AICAM_OK) {
             cJSON *dev = cJSON_CreateObject();
             if (dev) {
@@ -910,12 +922,15 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
     /* SiteSentry fork, patch 1: battery, power, signal, firmware, SD card and uptime, at the
      * top level beside device_info (where the portal reads it). Read at send time, so a retried
      * upload carries the camera's health now, not when the photo was taken. */
+    ss_super_where(SS_SUP_WEBHOOK, "health");
     cJSON *health = ss_health_build();
     if (health) cJSON_AddItemToObject(root, "health", health);
 
     /* SiteSentry fork, patch 2: report what was done with the portal's commands */
     ss_sent_t *ss_sent = (ss_sent_t *)buffer_calloc(1, sizeof(ss_sent_t));
+    ss_super_where(SS_SUP_WEBHOOK, "sitesentry block");
     ss_webhook_build_upload(root, ss_sent);
+    ss_super_where(SS_SUP_WEBHOOK, "building the body");
 
     char *meta_json = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -981,6 +996,7 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
     char *custom_ca_cert = NULL;
 
     if (use_https) {
+        ss_super_where(SS_SUP_WEBHOOK, "tls settings");
         if (webhook_build_tls_config(&tls_config, &custom_ca_cert) != AICAM_OK) {
             LOG_SVC_ERROR("Webhook: failed to build TLS config");
             if (custom_ca_cert) buffer_free(custom_ca_cert);
@@ -1005,6 +1021,7 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
         .tls_config = use_https ? (const http_client_tls_config_t *)&tls_config : NULL,
     };
 
+    ss_super_where(SS_SUP_WEBHOOK, "http: setting up");
     http_client_handle_t client = http_client_init(&http_cfg);
     if (!client) {
         LOG_SVC_ERROR("Webhook: failed to create HTTP client");
@@ -1020,6 +1037,7 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
         http_client_set_header(client, "Authorization", auth_header);
     }
 
+    ss_super_where(SS_SUP_WEBHOOK, "http: connect, send, answer");
     int ret = http_client_perform(client);
     int status_code = http_client_get_status_code(client);
     aicam_bool_t accepted = (ret == 0 && status_code >= 200 && status_code < 300);
@@ -1028,9 +1046,12 @@ static aicam_result_t webhook_do_push(const uint8_t *jpeg_data, uint32_t jpeg_si
      * A body that cannot be read is simply not acted on: the upload still counts as sent. */
     char *reply = NULL;
     int reply_len = 0;
+    ss_super_where(SS_SUP_WEBHOOK, "http: reading the answer");
     if (accepted) reply = webhook_read_reply(client, &reply_len);
 
+    ss_super_where(SS_SUP_WEBHOOK, "http: closing");
     http_client_cleanup(client);
+    ss_super_where(SS_SUP_WEBHOOK, "acting on the answer");
     if (custom_ca_cert) buffer_free(custom_ca_cert);
     buffer_free(body);
 

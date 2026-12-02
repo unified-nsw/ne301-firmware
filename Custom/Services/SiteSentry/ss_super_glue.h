@@ -23,6 +23,14 @@ void ss_super_start(void);
 void ss_super_beat(ss_sup_task_t t);
 /** A task became busy (or a stream started: true) or idle (false). */
 void ss_super_busy(ss_sup_task_t t, bool busy);
+/** 9015: where a watched task is now (a string constant: it is kept by pointer; no lock). It goes
+ *  into the hang report, so a restart says where the stalled task waited. */
+void ss_super_where(ss_sup_task_t t, const char *where);
+/** 9015: where a task said it was, and for how many seconds (NULL: not said). */
+const char *ss_super_where_now(ss_sup_task_t t, uint32_t *for_s);
+/** 9015: the fault handlers (stm32n6xx_it.c), first thing: kind SS_FAULT_*, the handler's
+ *  EXC_RETURN and stack pointer at entry. Writes the breadcrumb; never blocks, never faults. */
+void ss_crumb_fault(uint32_t kind, uint32_t exc_return, uint32_t entry_sp);
 /** main.c, at start-up, before the reset flags are cleared: the RCC reset status register. */
 void ss_super_note_reset_flags(uint32_t rsr);
 /** True while the serial console's "sitesentry_stall sitesentry" test holds the SiteSentry task. */

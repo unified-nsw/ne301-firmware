@@ -28,6 +28,10 @@ ss_power_t ss_health_power_source(void);
 
 /** The power source as the hardware reports it now (ignores the override). */
 ss_power_t ss_health_power_detected(void);
+/** 9015: the same, asked of the hardware without keeping it (ss_health_power_detected keeps it). */
+ss_power_t ss_health_power_detected_hw(void);
+/** 9015: the last reading kept, never the hardware (UNKNOWN before the first): for the web page. */
+ss_power_t ss_health_power_detected_cached(void);
 
 /**
  * The battery level 0 to 100 from the battery driver (read even while USB or solar power is in),

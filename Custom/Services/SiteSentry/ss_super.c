@@ -55,7 +55,56 @@ uint32_t ss_sup_checkin_limit_ms(uint8_t k)
 
 void ss_sup_beat(ss_sup_beats_t *b, ss_sup_task_t t, uint32_t now_ms)
 {
-    if (b && t < SS_SUP_TASKS) b->slot[t].last_ms = now_ms;
+    if (b && t < SS_SUP_TASKS) {
+        b->slot[t].last_ms = now_ms;
+        b->slot[t].beaten = 1;
+    }
+}
+
+uint32_t ss_sup_task_limit_ms(ss_sup_task_t t, uint8_t k, bool beaten, bool recovery)
+{
+    /* DECISION (9015): the back-off for restarts in a row is for a task that works but is slow on
+     * this site. A task that has never completed a pass since the start is not slow, it is stuck:
+     * the plain limit, so a firmware that hangs from the start restarts in 3 minutes and FSBL rolls
+     * it back after three starts (9014 gave such a task 6 then 12 minutes) */
+    uint32_t limit = ss_sup_limit_ms(t, beaten ? k : 0);
+    return recovery ? limit * 2u : limit;
+}
+
+ss_sup_result_t ss_sup_check_recovery(const ss_sup_beats_t *b, uint32_t now)
+{
+    ss_sup_result_t r = { SS_SUP_OK, SS_SUP_TASKS, 0 };
+    if (!b) return r;
+    const ss_sup_slot_t *s = &b->slot[SS_SUP_SITESENTRY];
+    if (!s->active) return r;
+    uint32_t idle = now - s->last_ms;
+    if ((int32_t)idle < 0) return r;
+    if (idle > ss_sup_task_limit_ms(SS_SUP_SITESENTRY, 0, s->beaten != 0, true)) {
+        r.verdict = SS_SUP_STALLED;
+        r.task = SS_SUP_SITESENTRY;
+        r.stalled_ms = idle;
+    }
+    return r;
+}
+
+uint32_t ss_sup_attempt_limit_ms(uint32_t interval_s)
+{
+    uint32_t base = interval_s > SS_SUP_ATTEMPT_BACKOFF_MAX_S ? interval_s : SS_SUP_ATTEMPT_BACKOFF_MAX_S;
+    if (base > 86400u) base = 86400u;
+    return 2u * base * 1000u + SS_SUP_ATTEMPT_SLACK_MS;
+}
+
+uint32_t ss_sup_attempt_late_ms(const ss_sup_attempt_t *a, uint32_t link_since_ms, bool link_up, uint32_t now)
+{
+    if (!a || !a->expected || !link_up) return 0;
+    /* counted from the latest of: check-ins becoming expected, the link coming up, the last try */
+    uint32_t from = a->expected_since_ms;
+    if ((int32_t)(link_since_ms - from) > 0) from = link_since_ms;
+    if (a->last_try_ms && (int32_t)(a->last_try_ms - from) > 0) from = a->last_try_ms;
+    uint32_t waited = now - from;
+    if ((int32_t)waited < 0) return 0;
+    uint32_t limit = ss_sup_attempt_limit_ms(a->interval_s);
+    return waited > limit ? waited : 0;
 }
 
 void ss_sup_card(ss_sup_beats_t *b, bool busy, uint32_t now_ms)
@@ -95,7 +144,7 @@ ss_sup_result_t ss_sup_check(const ss_sup_beats_t *b, ss_sup_ci_t *ci, uint32_t 
             if (b->card_ended && (int32_t)(b->card_end - from) > 0) from = b->card_end;
             uint32_t idle = now - from;
             if ((int32_t)idle < 0) continue;   /* a beat after "now" was read: progress */
-            if (idle > ss_sup_limit_ms((ss_sup_task_t)t, k) && idle > r.stalled_ms) {
+            if (idle > ss_sup_task_limit_ms((ss_sup_task_t)t, k, b->slot[t].beaten != 0, false) && idle > r.stalled_ms) {
                 r.verdict = SS_SUP_STALLED;
                 r.task = (ss_sup_task_t)t;
                 r.stalled_ms = idle;
@@ -139,6 +188,7 @@ const char *ss_restart_name(ss_restart_t r)
     case SS_RESTART_BROWNOUT: return "brownout";
     case SS_RESTART_LOCKUP: return "lockup";
     case SS_RESTART_TEST: return "test";
+    case SS_RESTART_NO_ATTEMPT: return "checkin_not_attempted";
     default: return "none";
     }
 }
@@ -147,14 +197,14 @@ void ss_hang_seal(ss_hang_t *h)
 {
     if (!h) return;
     h->magic = SS_HANG_MAGIC;
-    h->version = 1;
+    h->version = SS_HANG_VERSION;
     h->crc = crc32((const uint8_t *)h, offsetof(ss_hang_t, crc));
 }
 
 bool ss_hang_valid(const ss_hang_t *h)
 {
-    if (!h || h->magic != SS_HANG_MAGIC || h->version != 1) return false;
-    if (h->reason == SS_RESTART_NONE || h->reason > SS_RESTART_TEST) return false;
+    if (!h || h->magic != SS_HANG_MAGIC || h->version != SS_HANG_VERSION) return false;
+    if (h->reason == SS_RESTART_NONE || h->reason > SS_RESTART_NO_ATTEMPT) return false;
     return h->crc == crc32((const uint8_t *)h, offsetof(ss_hang_t, crc));
 }
 
@@ -174,7 +224,23 @@ void ss_hang_detail(const ss_hang_t *h, char *out, size_t n)
         PUT("%s made no progress for %lu s", ss_sup_task_name((ss_sup_task_t)h->task), (unsigned long)h->stalled_s);
     } else if (h->reason == SS_RESTART_NO_CHECKIN) {
         PUT("no check-in answered for %lu s with the network up", (unsigned long)h->stalled_s);
+    } else if (h->reason == SS_RESTART_NO_ATTEMPT) {
+        PUT("check-ins were due but none was attempted for %lu s", (unsigned long)h->stalled_s);
     }
+    /* 9015: where the stalled task was, and who held the SiteSentry lock */
+    if (h->where[0]) {
+        char wh[25];
+        memcpy(wh, h->where, 24);
+        wh[24] = '\0';
+        PUT("; at \"%s\" for %lu s", wh, (unsigned long)h->where_s);
+    }
+    if (h->holder[0]) {
+        char o[13];
+        memcpy(o, h->holder, 12);
+        o[12] = '\0';
+        PUT("; SiteSentry lock held by %s", o);
+    }
+    if (h->holder_s != 0xffffffffu) PUT("; SiteSentry task last passed %lu s before", (unsigned long)h->holder_s);
     PUT("; restart %u in a row", h->restarts_in_row);
     PUT("; free: RAM %lu KB, PSRAM %lu KB", (unsigned long)(h->heap_free / 1024u), (unsigned long)(h->psram_free / 1024u));
     PUT("; stack free low marks:");
@@ -195,7 +261,6 @@ void ss_hang_detail(const ss_hang_t *h, char *out, size_t n)
     PUT("; encoder %s, clips %s, live %s, wake %s, recorder %s", state_word(h->enc_running, on_off, 2),
         state_word(h->clips_state, clips, 4), state_word(h->live_state, live, 4), state_word(h->wake_state, wake, 4),
         state_word(h->rec_state, rec, 3));
-#undef PUT
 }
 
 ss_restart_t ss_restart_from_flags(bool iwdg, bool wwdg, bool brownout, bool lockup)
@@ -214,7 +279,7 @@ cJSON *ss_last_restart_json(ss_restart_t reason, const ss_hang_t *h)
     cJSON_AddStringToObject(j, "reason", ss_restart_name(reason));
     if (h) {
         cJSON_AddNumberToObject(j, "at_uptime_s", h->uptime_s);
-        char d[400];
+        char d[600];
         ss_hang_detail(h, d, sizeof(d));
         cJSON_AddStringToObject(j, "detail", d);
     } else {
@@ -291,11 +356,86 @@ const char *ss_reset_cause_name(uint32_t rsr)
     return "unknown";
 }
 
-bool ss_slot_confirm_due(uint32_t up_ms, bool contacted, bool recovery, bool supervisor_ok)
+bool ss_slot_confirm_due(uint32_t up_ms, bool contacted, bool recovery, bool supervisor_ok,
+                         bool sitesentry_ok, bool checkins_ok, bool checkins_expected)
 {
     if (recovery || !supervisor_ok) return false;
-    if (up_ms >= SS_SLOT_CONFIRM_ALONE_MS) return true;
-    return contacted && up_ms >= SS_SLOT_CONFIRM_MS;
+    /* DECISION (9015): never while the SiteSentry task is not passing its loop or due check-ins
+     * are not being attempted (9014 confirmed after 30 minutes on the supervisor's word alone) */
+    if (!sitesentry_ok || !checkins_ok) return false;
+    if (contacted) return up_ms >= SS_SLOT_CONFIRM_MS;
+    /* DECISION (9015): with check-ins expected, one must have been answered: a firmware that cannot
+     * reach the portal stays unconfirmed, so FSBL can still roll it back if it restarts */
+    if (checkins_expected) return false;
+    return up_ms >= SS_SLOT_CONFIRM_ALONE_MS;
+}
+
+bool ss_slot_sitesentry_ok(const ss_sup_slot_t *s, uint32_t now)
+{
+    if (!s || !s->beaten) return false;
+    uint32_t idle = now - s->last_ms;
+    return (int32_t)idle < 0 || idle <= SS_SLOT_SITESENTRY_IDLE_MS;
+}
+
+/* ---------- 9015: the breadcrumb in the RTC backup registers ---------- */
+
+bool ss_crumb_valid(const ss_crumb_t *c)
+{
+    return c && c->magic == SS_CRUMB_MAGIC;
+}
+
+void ss_crumb_to_words(const ss_crumb_t *c, uint32_t w[SS_CRUMB_WORDS])
+{
+    memset(w, 0, SS_CRUMB_WORDS * sizeof(uint32_t));
+    if (!c) return;
+    w[0] = c->magic; w[1] = c->up_s; w[2] = c->wdg_s; w[3] = c->sup_s;
+    memcpy(&w[4], c->hog, 16);
+    w[8] = c->info; w[9] = c->fault_cfsr; w[10] = c->fault_pc; w[11] = c->fault_lr;
+}
+
+void ss_crumb_from_words(ss_crumb_t *c, const uint32_t w[SS_CRUMB_WORDS])
+{
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+    c->magic = w[0]; c->up_s = w[1]; c->wdg_s = w[2]; c->sup_s = w[3];
+    memcpy(c->hog, &w[4], 16);
+    c->info = w[8]; c->fault_cfsr = w[9]; c->fault_pc = w[10]; c->fault_lr = w[11];
+}
+
+static const char *fault_name(uint32_t kind)
+{
+    switch (kind) {
+    case SS_FAULT_HARD: return "a hard fault";
+    case SS_FAULT_MEM: return "a memory fault";
+    case SS_FAULT_BUS: return "a bus fault";
+    case SS_FAULT_NMI: return "an NMI";
+    case SS_FAULT_SECURE: return "a secure fault";
+    default: return "a fault";
+    }
+}
+
+void ss_crumb_detail(const ss_crumb_t *c, char *out, size_t n)
+{
+    if (!out || !n) return;
+    out[0] = '\0';
+    if (!ss_crumb_valid(c)) return;
+    size_t at = 0;
+    char name[17];
+    memcpy(name, c->hog, 16);
+    name[16] = '\0';
+    PUT("before the restart: up %lu s", (unsigned long)c->up_s);
+    if (c->wdg_s) PUT("; wdgTask last ran at %lu s", (unsigned long)c->wdg_s);
+    else PUT("; wdgTask had not run");
+    if (c->sup_s) PUT(", the supervisor last passed at %lu s", (unsigned long)c->sup_s);
+    if (c->info & (1u << 24)) {
+        PUT("; %s stopped the processor in %s at pc 0x%08lx, lr 0x%08lx, cfsr 0x%08lx", fault_name((c->info >> 16) & 0xffu),
+            name[0] ? name : "an interrupt", (unsigned long)c->fault_pc, (unsigned long)c->fault_lr, (unsigned long)c->fault_cfsr);
+    } else if (name[0]) {
+        PUT("; wdgTask kept from running for %lu s while %s (priority %lu) was ready above it", (unsigned long)((c->info >> 8) & 0xffu),
+            name, (unsigned long)(c->info & 0xffu));
+    } else if (c->wdg_s && c->up_s >= c->wdg_s + 3u) {
+        PUT("; no task was seen above wdgTask: interrupts or the scheduler stopped");
+    }
 }
 
 cJSON *ss_rollback_json(const char *from_version, const char *to_version, ss_restart_t cause)
@@ -315,3 +455,4 @@ cJSON *ss_rollback_json(const char *from_version, const char *to_version, ss_res
     cJSON_AddStringToObject(j, "detail", d);
     return j;
 }
+#undef PUT

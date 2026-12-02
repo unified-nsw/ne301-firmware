@@ -60,7 +60,24 @@ ss_power_t ss_health_power_source(void)
     return o == SS_POWER_OVERRIDE_AUTO ? ss_health_power_detected() : ss_power_effective(SS_POWER_UNKNOWN, o);
 }
 
+/* 9015: the last reading, so the web page (the web server task) never asks the hardware */
+static volatile ss_power_t s_last_detected = SS_POWER_UNKNOWN;
+static volatile bool s_have_detected;
+
+ss_power_t ss_health_power_detected_cached(void)
+{
+    return s_have_detected ? s_last_detected : SS_POWER_UNKNOWN;
+}
+
 ss_power_t ss_health_power_detected(void)
+{
+    ss_power_t p = ss_health_power_detected_hw();
+    s_last_detected = p;
+    s_have_detected = true;
+    return p;
+}
+
+ss_power_t ss_health_power_detected_hw(void)
 {
     ss_power_t p = SS_POWER_UNKNOWN;
     device_info_config_t *info = (device_info_config_t *)buffer_calloc(1, sizeof(*info));

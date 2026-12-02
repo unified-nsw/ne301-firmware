@@ -69,10 +69,10 @@ typedef enum { DIES, HEALTHY, POWER_CUT, SLEEPS } run_t;
 static void app_run_9014(run_t r)
 {
     app_start();
-    if (r == HEALTHY && ss_slot_confirm_due(SS_SLOT_CONFIRM_MS, true, false, true)) confirm_active_slot(FIRMWARE_APP);
+    if (r == HEALTHY && ss_slot_confirm_due(SS_SLOT_CONFIRM_MS, true, false, true, true, true, false)) confirm_active_slot(FIRMWARE_APP);
     if (r == SLEEPS) confirm_active_slot(FIRMWARE_APP);   /* a planned sleep */
     /* DIES and POWER_CUT: the run ends before the rule is met */
-    if (r == DIES) EXPECT(!ss_slot_confirm_due(60000u, true, false, true), "a run that ends at 60 s never confirms");
+    if (r == DIES) EXPECT(!ss_slot_confirm_due(60000u, true, false, true, true, true, false), "a run that ends at 60 s never confirms");
 }
 
 /* stock and 9013: every start that reaches driver_core_init counts a success */
@@ -153,12 +153,28 @@ int main(void)
     EXPECT(get_system_state()->slot[FIRMWARE_APP][SLOT_A].status == ACTIVE, "once healthy it confirms itself again");
 
     printf("== The confirmation rule ==\n");
-    EXPECT(!ss_slot_confirm_due(SS_SLOT_CONFIRM_MS - 1, true, false, true), "not before 10 minutes");
-    EXPECT(ss_slot_confirm_due(SS_SLOT_CONFIRM_MS, true, false, true), "10 minutes with an answer");
-    EXPECT(!ss_slot_confirm_due(SS_SLOT_CONFIRM_MS, false, false, true), "no answer: not at 10 minutes");
-    EXPECT(ss_slot_confirm_due(SS_SLOT_CONFIRM_ALONE_MS, false, false, true), "no network: 30 minutes");
-    EXPECT(!ss_slot_confirm_due(SS_SLOT_CONFIRM_ALONE_MS, true, true, true), "never in recovery");
-    EXPECT(!ss_slot_confirm_due(SS_SLOT_CONFIRM_ALONE_MS, true, false, false), "never with the supervisor not passing");
+    EXPECT(!ss_slot_confirm_due(SS_SLOT_CONFIRM_MS - 1, true, false, true, true, true, false), "not before 10 minutes");
+    EXPECT(ss_slot_confirm_due(SS_SLOT_CONFIRM_MS, true, false, true, true, true, false), "10 minutes with an answer");
+    EXPECT(!ss_slot_confirm_due(SS_SLOT_CONFIRM_MS, false, false, true, true, true, false), "no answer: not at 10 minutes");
+    EXPECT(ss_slot_confirm_due(SS_SLOT_CONFIRM_ALONE_MS, false, false, true, true, true, false), "no network: 30 minutes");
+    EXPECT(!ss_slot_confirm_due(SS_SLOT_CONFIRM_ALONE_MS, true, true, true, true, true, false), "never in recovery");
+    EXPECT(!ss_slot_confirm_due(SS_SLOT_CONFIRM_ALONE_MS, true, false, false, true, true, false), "never with the supervisor not passing");
+    printf("== The confirmation rule, 9015 ==\n");
+    EXPECT(!ss_slot_confirm_due(SS_SLOT_CONFIRM_ALONE_MS, true, false, true, false, true, true),
+           "never while the SiteSentry task is not passing its loop (9014 confirmed a hung task after 30 minutes)");
+    EXPECT(!ss_slot_confirm_due(SS_SLOT_CONFIRM_ALONE_MS, true, false, true, true, false, true),
+           "never while due check-ins are not attempted");
+    EXPECT(!ss_slot_confirm_due(4u * SS_SLOT_CONFIRM_ALONE_MS, false, false, true, true, true, true),
+           "check-ins expected and none answered: never by time alone");
+    EXPECT(ss_slot_confirm_due(SS_SLOT_CONFIRM_ALONE_MS, false, false, true, true, true, false),
+           "no check-ins expected (not set up yet): 30 minutes alone, as 9014");
+    {
+        ss_sup_slot_t sl = { 0, 1, 0 };
+        EXPECT(!ss_slot_sitesentry_ok(&sl, 1000u), "a task that never passed its loop is not ok");
+        sl.beaten = 1; sl.last_ms = 100000u;
+        EXPECT(ss_slot_sitesentry_ok(&sl, 100000u + SS_SLOT_SITESENTRY_IDLE_MS), "passed within the last minute: ok");
+        EXPECT(!ss_slot_sitesentry_ok(&sl, 100001u + SS_SLOT_SITESENTRY_IDLE_MS), "more than a minute since its last pass: not ok");
+    }
 
     printf("== The reset cause on every start ==\n");
     EXPECT(strcmp(ss_reset_cause_name(0x00e00000u), "power_on") == 0 && ss_restart_from_rsr(0x00e00000u) == SS_RESTART_NONE,

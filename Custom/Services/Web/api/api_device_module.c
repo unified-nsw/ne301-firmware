@@ -2280,12 +2280,16 @@ static aicam_result_t sitesentry_settings_handler(http_handler_context_t *ctx) {
             }
         }
         cJSON_Delete(req);
+        /* SiteSentry fork (us-v4.3.1-15): busy says who holds it, rather than the page waiting */
+        if (r == AICAM_ERROR_BUSY) return api_response_error(ctx, API_ERROR_SERVICE_UNAVAILABLE, ss_settings_busy_text());
         if (r != AICAM_OK) return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Could not save the setting");
     } else if (!web_api_verify_method(ctx, "GET")) {
         return api_response_error(ctx, API_ERROR_METHOD_NOT_ALLOWED, "Only GET and POST methods are allowed");
     }
+    /* SiteSentry fork (us-v4.3.1-15): never waits more than about 2 s; NULL: busy, and why */
     cJSON *json = ss_settings_json();
-    char *str = json ? cJSON_Print(json) : NULL;
+    if (!json) return api_response_error(ctx, API_ERROR_SERVICE_UNAVAILABLE, ss_settings_busy_text());
+    char *str = cJSON_Print(json);
     cJSON_Delete(json);
     if (!str) return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Serialize failed");
     return api_response_success(ctx, str, "OK");
@@ -2308,7 +2312,8 @@ static aicam_result_t sitesentry_checkin_handler(http_handler_context_t *ctx) {
     }
     if (r != AICAM_OK) return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Could not ask for a check-in");
     cJSON *json = ss_settings_json();
-    char *str = json ? cJSON_Print(json) : NULL;
+    if (!json) return api_response_error(ctx, API_ERROR_SERVICE_UNAVAILABLE, ss_settings_busy_text());
+    char *str = cJSON_Print(json);
     cJSON_Delete(json);
     if (!str) return api_response_error(ctx, API_ERROR_INTERNAL_ERROR, "Serialize failed");
     return api_response_success(ctx, str, "Check-in requested");
