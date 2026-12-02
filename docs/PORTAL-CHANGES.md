@@ -1,4 +1,4 @@
-# Portal changes needed for SiteSentry firmware us-v4.3.1-13
+# Portal changes needed for SiteSentry firmware us-v4.3.1-14
 
 For the SiteSentry portal team. The firmware fork (`docs/SITESENTRY.md` has the full detail and
 every payload) adds things the portal does not handle yet. Until these are made, a fork camera
@@ -1401,3 +1401,134 @@ OS04C10 (9013)"). No command changes. In `sitesentry.image`:
   false stays.
 
 Tests (`parse.ts`): `sensor` with each value; `wb_profile` `"TL84+D65"` kept as text; `null`.
+
+## 23. Recovery after a restart loop, and a card the camera does not use (us-v4.3.1-14)
+
+us-v4.3.1-14 fixes the bench camera's restart loop of 2 Dec (`docs/SITESENTRY.md`, "The restart loop
+and the damaged card (9014)"). No new command. Three additions in `sitesentry`:
+
+**`recovery`** (new, only while it is on). A camera restarted by the watchdog or a fault twice or
+more in a row starts in recovery: Recording mode, clips and its SD card are off and its own hang
+checks are relaxed, while detect mode, uploads, check-ins and its web page keep working, so it can be
+seen and updated. Instant wake is off too (`wake` `failed` with `wake_reason` "off while the camera
+recovers after restarting in a loop"), so check-ins are at the plain 10 s or 60 s interval. It ends
+by itself after 10 minutes without a restart.
+
+```json
+"sitesentry": { "...": "...",
+  "recovery": { "restarts_in_row": 3, "clears_in_s": 412,
+    "detail": "restarted by the watchdog or a fault twice or more in a row: recording, clips and the SD card are off and the watchdog is fed as before 9013; check-ins and the web page work; it ends after 10 minutes without a restart" } }
+```
+
+- `restarts_in_row`: watchdog, lock-up and hang recovery restarts in a row (2 or more here).
+- `clears_in_s`: seconds until it ends if there is no further restart.
+- `detail`: plain words; do not parse it.
+- Absent when the camera is not in recovery (the field going away is the "ended" signal).
+- In recovery a stored white balance preset is not used: the camera runs the tuning's automatic white
+  balance, while `sitesentry.image.wb` still shows the stored setting (it comes back when recovery
+  ends). Say so beside the Image card while `recovery` is present.
+
+**`last_restart`** gains two fields, on every report from us-v4.3.1-14:
+
+```json
+"last_restart": { "reason": "watchdog", "at_uptime_s": null, "detail": "...",
+  "restarts_in_row": 2, "recovery": true }
+```
+
+- `restarts_in_row`: as above, including this restart (0 after a brown-out on its own: a brown-out
+  is reported but not counted).
+- `recovery`: whether this start is in recovery.
+
+**`sd` on every camera with a card problem.** Until now `sitesentry.sd` came only in Recording mode
+or from a card with recordings. From us-v4.3.1-14 it also comes whenever the camera is not using a
+card that is in it, with `status` `"error"` and a plain `reason`, for example "the camera restarted
+while opening the SD card, so it is left alone; take it out and put it back to try again, or format
+it (exFAT)". Other reasons: the card stopped answering; an operation on it took too long and the
+camera restarted; it could not be opened; it is held back during recovery. The camera carries on
+without it (photos are kept on its flash until uploaded).
+
+What the portal should do:
+
+1. **Parse** `recovery` (object or absent), `last_restart.restarts_in_row` (number) and
+   `last_restart.recovery` (boolean), all optional (older firmware has none of them).
+2. **Staff camera page**: while `recovery` is present, a warning at the top of the System tab and an
+   amber dot: "Recovering after restarting N times in a row. Recording, clips and the SD card are off
+   for about M minutes. The camera still checks in and can be updated." Show `sd.reason` under the SD
+   card line whenever `sd.status` is `error`.
+3. **Alert staff** once when a camera reports `recovery` (it restarted in a loop), and once when
+   `sd.status` turns `error`.
+4. **Nothing to send.**
+
+Tests (`parse.ts`): a check-in with `recovery`; one without; `last_restart` with and without the two
+new fields; `sd` with `status` `error` and a `reason` on a camera not in Recording mode.
+
+## 24. Why every start happened, the supply, and rollbacks (us-v4.3.1-14)
+
+**In `health`, on every upload and check-in:**
+
+- `reset_cause`: `"power_on"`, `"brownout"`, `"watchdog"`, `"lockup"`, `"software"`, `"low_power"`
+  or `"reset_pin"` (the camera's own `reboot` resets it through the power controller's pin).
+- `reset_flags`: the processor's raw reset register, as `"0x00e00000"`; keep it, do not parse it.
+- `supply_mv`, `supply_min_mv`: the voltage on the battery input now and the lowest since the start.
+  On a camera powered through the battery module's input that is the supply; with batteries in, the
+  battery. Absent when it cannot be read.
+
+Before 9014, `last_restart` `brownout` was also sent after any power-on (a clean power-on sets the
+brown-out flag too). From 9014 a power-on sends no `last_restart`, and `brownout` means a real dip.
+
+**`last_restart` `rolled_back`.** A new firmware that does not stay up (three starts in a row that
+each end within 10 minutes before it has confirmed itself) is replaced by the one before it, by the
+camera alone. That one, if it is us-v4.3.1-14 or later, says so once:
+
+```json
+"last_restart": { "reason": "rolled_back", "from_version": "4.3.1.9015", "to_version": "4.3.1.9014",
+  "cause": "watchdog", "at_uptime_s": null, "restarts_in_row": 1, "recovery": false,
+  "detail": "firmware 4.3.1.9015 did not stay up for three starts in a row, so the camera went back to 4.3.1.9014 by itself" }
+```
+
+Show it on the camera page and alert staff once. `health.fw_version` then shows the older version.
+
+**`wake_reason`** has two new values: "off while the camera recovers after restarting in a loop"
+and "off for this start: the camera restarted while connecting instant wake last time".
+
+Tests (`parse.ts`): each `reset_cause`; `supply_mv` present and absent; `rolled_back` with both
+versions.
+
+## 25. Safe mode is reported on every upload and never stops check-ins (us-v4.3.1-14)
+
+Field finding, 2 Dec: the bench camera (on 9012 after the loop) was in the start-up guard's safe mode
+and, as 9012 and 9013 did in safe mode, stopped regular check-ins after the first one. Its web page
+and live view worked, so staff saw it as "frozen". From us-v4.3.1-14:
+
+- **Check-ins carry on in safe mode and in recovery**, at the normal interval. Commands queued by the
+  portal reach the camera within one interval as usual.
+- **Safe mode ends by itself** after 10 minutes up (or at once on `set_detect` or `set_schedule`).
+- **The first start of a new firmware clears the start-up guard's count**, so a camera updated from
+  a build that left it in safe mode starts clean.
+- **Every upload and check-in says so**, in `sitesentry`:
+
+```json
+"sitesentry": { "...": "...",
+  "safe_mode": true, "guard_starts": 3, "safe_mode_reason": "unstable_starts",
+  "safe_mode_detail": "the camera restarted three times in a row soon after starting, so detect, recording, clips and instant wake are off until it has stayed up 10 minutes (or the portal sends set_detect or set_schedule); check-ins carry on" }
+```
+
+- `safe_mode`: always present from 9014 (true or false). Before 9014 it was present only when true.
+- `guard_starts`: the start-up guard's count of short starts in a row (0 to 3).
+- `safe_mode_reason`: `"unstable_starts"` (the start-up guard: detect mode is off), `"restart_loop"`
+  (recovery, section 23: detect mode stays on), or null when off.
+- `safe_mode_detail`: plain words, present only while it is on; do not parse it.
+
+What the portal should do:
+
+1. **Parse** the four fields, all optional (older firmware sends `safe_mode` true only).
+2. **Staff camera page**: while `safe_mode` is true, an amber banner: "Safe mode: the camera restarted
+   several times soon after starting. Detect mode is off until it has stayed up 10 minutes. It still
+   checks in. Send detect mode again to end it now." Use `safe_mode_reason` to pick the wording.
+3. **Do not treat a camera on 9012 or 9013 that has stopped checking in but answers live view as
+   offline for good**: it may be in safe mode. Sending `set_detect` (on its next check-in or photo)
+   ends it; loading 9014 ends it for good.
+4. **Alert staff** once when `safe_mode` turns true.
+
+Tests (`parse.ts`): a check-in with `safe_mode` true and each reason; one with `safe_mode` false and
+`guard_starts` 0; an older upload with only `safe_mode` true.

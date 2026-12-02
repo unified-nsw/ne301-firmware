@@ -14,8 +14,9 @@ release `us-v4.3.1-7`, fixes its certificate checks; build 9008, release `us-v4.
 instant wake, and build 9009, release `us-v4.3.1-9`, makes it read NanoMQ's refusals; build 9010,
 release `us-v4.3.1-10`, fixes live video quality and adds `set_video`; build 9011, release
 `us-v4.3.1-11`, adds `set_image` and reports the ISP; build 9012, release `us-v4.3.1-12`, fixes
-automatic white balance; build 9013, release `us-v4.3.1-13`, adds Recording mode and hang recovery; none of 9008 to
-9013 has run on a camera yet).
+automatic white balance; build 9013, release `us-v4.3.1-13`, adds Recording mode and hang recovery
+and restarted in a loop on the bench after a brown-out; build 9014, release `us-v4.3.1-14`, fixes that
+loop and guards against a damaged SD card; none of 9008 to 9012 or 9014 has run on a camera yet).
 Everything was compiled with CamThink's own toolchain and the parts that do not need hardware
 were tested on a computer. Every item in the bench test plan below must pass before a second
 camera gets this firmware.
@@ -44,13 +45,14 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 17. [Recording mode (9013)](#recording-mode-9013)
 18. [The label on top of the AI boxes (9013)](#the-label-on-top-of-the-ai-boxes-9013)
 19. [Hang recovery (9013)](#hang-recovery-9013)
-20. [What the camera stores](#what-the-camera-stores)
-21. [Building](#building)
-22. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-23. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-24. [Bench test plan](#bench-test-plan)
-25. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-26. [Licence](#licence)
+20. [The restart loop and the damaged card (9014)](#the-restart-loop-and-the-damaged-card-9014)
+21. [What the camera stores](#what-the-camera-stores)
+22. [Building](#building)
+23. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+24. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+25. [Bench test plan](#bench-test-plan)
+26. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+27. [Licence](#licence)
 
 ## What the fork does
 
@@ -311,7 +313,10 @@ on; 9002 on), `osd_size` and `osd_live_view` (9003 on), `clips` (alarm clips are
 quality](#live-video-quality-9010)), `image` (9011, see [Image colour and
 exposure](#image-colour-and-exposure-9011)), `record_mode`, `recording`, `sd` and `recording_upload`
 (9013, see [Recording mode](#recording-mode-9013)), `last_restart` once after an unexpected restart
-(9013, see [Hang recovery](#hang-recovery-9013)), and `live` and `safe_mode` when they apply. The block is
+(9013, see [Hang recovery](#hang-recovery-9013)), `live` when it applies, and (9014) `safe_mode` (true or
+false), `guard_starts` (the start-up guard's count), `safe_mode_reason` (`unstable_starts`,
+`restart_loop` or null) and `safe_mode_detail` (a plain sentence, while it is on) in every upload and
+check-in. The block is
 also sent while `live_stream` or `wake` is not `off`, while the camera runs (9010 and 9011), and once
 `set_video` or `set_image` changed a setting.
 For staff screens and the ingest log; nothing depends on it.
@@ -435,10 +440,14 @@ minute, so a fault cannot spin or fill the log.
 
 **Start-up guard.** On a mains camera with detect mode or a schedule on, each start is counted;
 the count is cleared once the camera has stayed up 10 minutes. After 3 starts in a row that did
-not last 10 minutes, the detect loop and check-ins stay off for that start (`"safe_mode": true`
-in uploads) and the camera behaves as stock, so a fault in the new code cannot keep a camera on
-a pole restarting forever. The portal's next `set_detect` or `set_schedule` turns them back on.
-On the bench, three quick power cycles in a row will trip it: that is expected.
+not last 10 minutes, the camera starts in safe mode (`"safe_mode": true`, `safe_mode_reason`
+`unstable_starts` in uploads): detect mode, Recording mode, clips and instant wake are off, so a
+fault in the new code cannot keep a camera on a pole restarting forever. **Check-ins are never
+turned off by safe mode (9014)**: they are how the portal reaches the camera to fix it, so they
+carry on at the normal interval, and the web page and live view keep working. Safe mode ends by
+itself once that start has stayed up 10 minutes (9014; 9013 waited for the portal), or at once on
+the portal's next `set_detect` or `set_schedule`. The first start of a new firmware version clears
+the count (9014). On the bench, three quick power cycles in a row will trip it: that is expected.
 
 **An NE303 with a PIR** (not in this repository's hardware list; nothing built for it): the
 same gate fits. A PIR wake would take a photo with AI as stock does, and the gate would drop it
@@ -2587,8 +2596,8 @@ never restarted for this: the fault is the network's.
 45 minutes, and after three restarts in a row it is off until the portal answers again; (a)'s limits
 double after two and are four times as long after three. The count goes back to 0 once the camera
 has been up 30 minutes and the portal has answered (or nothing asks it to). The start-up guard works
-alongside: three starts in a row that did not last 10 minutes turn detect mode and check-ins off
-(`safe_mode`), and with check-ins off (b) does not apply. Checked on the build computer: a portal
+alongside: three starts in a row that did not last 10 minutes turn detect mode off (`safe_mode`;
+in 9013 check-ins too, and with check-ins off (b) did not apply; from 9014 check-ins carry on). Checked on the build computer: a portal
 that stays down a whole day gives exactly three restarts.
 
 **Firmware updates.** While the web page's firmware update runs (`ota_is_upload_in_progress`),
@@ -2671,6 +2680,331 @@ cleared one refused, the detail line, `last_restart` and the reset flags. Not ch
 camera: the IWDG, the restart through the U0, NVS, ThreadX's stack marks, the tcpip probe (bench
 section Y).
 
+## The restart loop and the damaged card (9014)
+
+**Bench, 2 Dec.** 9013 ran normally for 481 s. At 00:50:13 UTC it reported `last_restart`
+`brownout` (the 1 A supply dipped), at 8 s of uptime. From then on it restarted about every 27 s:
+each start sent one upload at 8 s of uptime with `last_restart` `watchdog` and `at_uptime_s` null,
+then the hardware watchdog (IWDG) restarted it. The camera's web page stayed on "Loading the
+SiteSentry settings...". Lucas then loaded 9012 back and moved to a 2.4 A supply: **9012 also
+stopped**, 11 to 18 s after every start, **with the SD card taken out too** (`sd_status`
+"missing"). In each of those starts the camera stopped right after carrying out a portal `capture`
+(`count` 1) sent soon after the start (01:03:40, photo uploaded at 14 s of uptime, then silence;
+01:07:03, photo at 18 s, then silence; 01:17:27 at 11 s, no photo, then silence). The same camera on
+9012 took portal photos without trouble earlier that day; since then a white balance preset was
+set (`set_image` `wb` `neutral`, then `office`, kept in NVS), 9013 ran, and the supply changed.
+Then **the capture was ruled out too**: at about 01:24:50 the camera got one check-in at 11 s of
+uptime with an empty reply (no command at all) and then went silent. So 9012 stops 10 to 18 s after
+every start whatever it is sent, with no card. The same 9012 ran for about 56 minutes that morning
+with instant wake connected; instant wake has reported `failed` since 00:55. Its first try after a
+start is 15 s after the SiteSentry service starts (`ss_wake.h:179`), which fits the timing, so the
+wake connection is now the leading suspect. The coordinator queued `set_wake` `enabled` false to
+test that on the bench. With wake turned back on by the portal, 9012 (card out, a 2.4 A USB supply
+that ran the camera for days) then reset about every 35 s, checking in at 8 to 11 s of uptime each
+time. That fits the wake's first connect (about 20 s of uptime) stopping the processor or the
+watchdog's feeder, and the IWDG firing 16 s later.
+
+**The 00:50:13 "brownout" was most likely a plain power-on.** A clean power-on sets the brown-out
+flag too (RCC_RSR 0x00e00000, `main.c:421`), and 9013 named any start with that flag a brown-out
+(`ss_super.c:175`, from `ss_super_glue.c:244`). So that report says only that the camera lost power
+or was power cycled at 00:50; 9014 tells them apart (`health.reset_cause`, below).
+
+**Nothing 9013 left on the camera explains a loop on 9012** (checked because the loop survived
+reflashing and unplugging):
+- *The U0.* 9013 sends the U0 only what the stock `reboot` command sends (clear the wake flag, then
+  reset the main processor: `ss_super_glue.c:144`, as `ss_service.c:870`), and only when the
+  supervisor itself restarts the camera, which never happened on the bench (every report was the
+  IWDG or a power-on). It sets no sleep mode, timer, alarm or power switch; those are only in
+  CamThink's low power code (`system_service.c`), unchanged.
+- *NVS.* 9013 wrote `ss_hang` and `ss_supk`. NVS keys are whole names (up to 24 characters,
+  compared in full, `nvs.c`), so they cannot collide with a stock key, and 9012 never reads them.
+- *Files.* The state file's `record` key and `/ssrec.json`: 9012 ignores both. `ss_image` has the
+  same format in 9012 and 9013.
+- *RTC backup registers, backup SRAM.* 9013 writes none (only CamThink's own RTC flag in `drtc.c`).
+- *The firmware slots (OTA info).* 9013 did not change them. 9012's slot became "active" after three
+  starts that reached `driver_core_init`, the stock rule; FSBL then boots it every time.
+What does persist across a reflash and an unplug, and differs from the morning, is the instant wake
+setting (kept in `/sitesentry.json` and sent again by the portal) and the wake server's behaviour
+since 00:55.
+
+**Steps for Lucas, keeping the AI model:**
+1. In the portal, turn instant wake off for this camera and make sure the portal does not turn it
+   back on (it re-sends `set_wake` by itself). The camera takes it at its first check-in (8 to 11 s),
+   before the wake's first try (about 20 s).
+2. Power the camera on and wait 2 minutes: it should stay up. Open its web page and load
+   `ne301_App_signed_v4.3.1.9014_pkg.bin` (a firmware update keeps the AI model).
+3. If it does not stay up long enough for step 2, connect the serial console and type
+   `flashfile` and then `rm /sitesentry.json` (the SiteSentry settings file on the internal flash,
+   wake included; the portal sends the settings again), then restart. A factory reset (button held 10 s) also clears it but clears the AI model too.
+4. On 9014 this cannot loop again: a start after a crash during the wake's first connect does not
+   connect at all, two crashes in a row start recovery (wake off), and a firmware that does not stay
+   up rolls itself back.
+
+### The cause
+
+What the code proves (line numbers are 9013's, commit `3f3e127`, unless 9012's `3a9b378` is named):
+
+1. **9013's watchdog hand-over had no slack.** Once the supervisor started, `wdgTask` stopped
+   feeding the IWDG (`Custom/Hal/wdg.c:80`, set by `ss_super_glue.c:160`); only the supervisor's own
+   passes fed it (`ss_super_glue.c:173`, `:207`). The supervisor starts inside the SiteSentry
+   service's start (`ss_service.c:1598`), part way through start-up, while `wdgTask` still ran at
+   real-time priority (`main.c:411` lowers it only afterwards). So any 16 s in which the supervisor
+   made no pass restarted the camera with no report; the supervisor runs at high priority
+   (`ss_super_glue.c:250`), below the camera's thread, the encoder, the U0 and the system threads
+   (real-time) and the codec (high 7). On 9012 the same freeze leaves `wdgTask` feeding, so the
+   camera sits frozen instead of restarting: the two builds' different symptoms.
+2. **Nothing counted those restarts.** The restarts-in-a-row count is written only by the
+   supervisor's own restart (`ss_super_glue.c:141`); a start after the IWDG reads it
+   (`ss_super_glue.c:234`) but never adds to it. The start-up guard counts a start only when the
+   power source already reads mains or solar (`ss_service.c:1122`) and is cleared by any
+   `set_schedule` or `set_detect` (`ss_service.c:486`, `:498`). So a watchdog loop never ended.
+3. **The supervisor's own rules did not fire** (its shortest limit is 60 s, it writes its report
+   first at `ss_super_glue.c:139`, and the bench saw `at_uptime_s` null), and **the card is ruled
+   out** (9012 stops with no card in). The first hypothesis, FileX's fault tolerant recovery
+   blocking a task the supervisor waits on, is wrong: the supervisor waits on no task and no lock.
+4. **The instant wake path could hold a task for ever, in 9012 and 9013** (the leading suspect):
+   - stopping the wake client waits for the MQTT client's task with no time-out
+     (`ms_mqtt_client.c:1119`, called from `ss_wake_mqtt.c:143`), and every new try stops the
+     last one first (`ss_wake_glue.c:139`, `:145`);
+   - that task's TLS handshake loop (`ms_network.c:465`) had no overall limit: each read waits at
+     most 10 s, but a server (or a proxy, or a half-open path) that sends a byte now and then keeps
+     the handshake, the client's task and so the wake task going for ever. On the build computer
+     (`wakestall`, below) a server sending one byte every 4 s held the old handshake past every
+     limit and the client had to be abandoned;
+   - every upload and check-in asks the Wi-Fi driver for the network type
+     (`device_service.c:1218`, `:1264`, through `communication_get_current_type`), and the driver
+     answers only under `sl_net_mutex` with no time-out (`sl_net_netif.c:3402`), the lock a
+     connect or a stuck Wi-Fi module call holds: if the Wi-Fi side stalls, uploads, check-ins and
+     the web page all wait behind it.
+   None of this is proven to be what stopped the bench camera (no serial log); the bench test with
+   wake off will say. 9014 bounds all of it.
+5. **The capture path races the ISP, in 9012 and 9013** (ruled out as the trigger on the bench by
+   the empty-reply start, but a real race, fixed). A capture stops and restarts the camera's
+   pipes and the sensor (`camera_stop` and `camera_start`, `camera.c:1408`, `:1359`, through
+   `CMW_CAMERA_Stop` and `CMW_CAMERA_Start`, which stop and start the OS04C10 over I2C), from the
+   capture's thread, under the camera mutex only. At the same time the camera's own real-time
+   thread runs ST's ISP algorithms (`CMW_CAMERA_Run`, `camera.c:1487` in 9012, with no lock at
+   all; `camera.c:1494` in 9013, under an ISP lock that `camera_start` and `camera_stop` never
+   take). Those algorithms read the statistics of the pipe being stopped and write the sensor's
+   exposure and gain over the same I2C bus; the board's I2C lock is compiled out
+   (`BSP_USE_CMSIS_OS` is not defined, `BSP/STM32N6570-DK/stm32n6570_discovery_bus.c:152`). With a
+   preset stored, every start goes through the 9011 white balance overlay (`camera_fill_isp_iq_scene`)
+   and the ISP starts with the automatic white balance off and fixed gains. In 9013 every wait for
+   the ISP lock was without a time-out (`camera.c:1494`, `:1984`), and the 9011 frame hook wrote
+   its once-a-minute log line from inside the camera's real-time thread while holding that lock
+   (`ss_image_glue.c:176` in 9012, then inside the lock in 9013): a thread that must never wait could
+   wait for ever on the console's lock or the ISP lock.
+
+**Not proven:** what exactly stopped the bench camera. There is no serial log from those starts,
+and the card and the capture have been ruled out on the bench. The instant wake path fits the
+timing best and is being tested; the ISP race and the SD driver faults are real and fixed too. 9014
+bounds every wait found in these paths and, whatever the cause, stops a loop after 2 restarts and
+then runs with instant wake, recording, clips, the card and a stored white balance preset off.
+
+**The SD card.** Before the card was ruled out, the SD driver was examined too, and three faults
+were found that would freeze or stop a camera on a failing card (they are fixed in 9014 as well):
+the driver spins without yielding for up to 1 s per request while the card is busy
+(`fx_stm32_sd_driver.c:40`); the SD error interrupt prints (`sd_file.c:217`; CamThink's own note at
+`camera.c:1139` says printf in an interrupt can fault); every failing request waits 1 s with the
+card's lock (`sd_file.c:222`, no time-out) and FileX's lock held, so uploads, check-ins and the web
+page queue behind a dying card. FileX itself does not loop on a damaged card: on the build computer
+FileX as 9013 and 9014 build it and as 9012 builds it opened and used cards with 14 kinds of damage
+on FAT32 and exFAT (a chain looping, a cluster pointing to itself, cross-linked files, a folder
+pointing past the end of the FAT, a looping folder or root, exFAT bitmap mismatches, a fault
+tolerant log left by a cut, a log cut mid-write, a damaged log pointer or size), as the camera uses
+a card: no hang and no crash in 94 cases; at worst it refuses the card.
+
+**Settings 9013 left behind** (checked for 9012 misreading them): NVS `ss_hang` and `ss_supk` (9012
+never reads them), the state file's `record` key and `/ssrec.json` (9012 reads its state file by
+name and ignores the rest), the `ss_image` key (the same format in 9012 and 9013), and nothing for
+FileX (its fault tolerance lives on the card). None is misread.
+
+### The fix
+
+**The watchdog (never during start-up or a long legitimate job).** `wdgTask` keeps running and feeds
+the IWDG by the supervisor's rule (`ss_wdg_feed_ok`): as stock for the first 2 minutes of uptime,
+then while the supervisor has completed a pass in the last 30 s. The supervisor also feeds it on each
+good pass, and once more as it starts a restart (so the report, NVS and the U0 get the full 16 s).
+If the supervisor stops, the IWDG fires 30 to 46 s later instead of 16. A card being opened (with
+its fault tolerant log replayed), formatted, or its recordings index replayed is "card work": tasks
+waiting on the card are not judged while it runs, for at most 5 minutes (`ss_sup_card`), and their
+wait counts as progress up to its end. The card's own work runs in the SD task (low priority) and
+the recorder's writer (low priority 2), never in a task anything else waits for.
+
+**Instant wake and the network (the leading suspect).**
+- The TLS layer (`ms_network.c`, used by the wake, MQTT and the other TLS clients) ends a whole
+  handshake within 30 s however the server paces it (`MS_NETWORK_HANDSHAKE_MAX_MS`).
+- Stopping the wake client waits at most 45 s for its task (`ms_mqtt_client_stop_wait`, new; the
+  stock `ms_mqtt_client_stop` is unchanged for the stock MQTT service). If the task has still not
+  stopped, the client is left to it (a little memory) and the wake task carries on.
+- The wake task shares no lock with check-ins or the web server (its own lock is never held across a
+  network call); the supervisor still watches it (120 s).
+- A question to the Wi-Fi driver (state, info), which every upload, check-in and the web page asks,
+  waits at most 2 s for `sl_net_mutex` and otherwise answers busy (the network type then reads as
+  not known for that upload); changes (connect, scan) wait as before.
+- In recovery instant wake is off ("off while the camera recovers after restarting in a loop"), so a
+  camera whose wake connection is what kills it recovers, checks in and can be updated.
+
+**Every start says why it happened.** `health.reset_cause` on every upload: `power_on`, `brownout`
+(the brown-out flag without the power-on flag), `watchdog`, `lockup`, `software`, `low_power` or
+`reset_pin` (the U0's reset, as `reboot`), with the raw `reset_flags`. `last_restart` uses the same
+rule, so a power-on is no longer reported as a brown-out. `health.supply_mv` is the voltage the
+battery input reads now, and `supply_min_mv` the lowest seen since the start (every 2 s). On a
+camera powered through the battery module's input (as the bench camera is, USB through the battery
+socket) that is the supply; with batteries fitted it is the battery.
+
+**Instant wake after a crash.** The first connect of each start is marked in NVS (`ss_wakeb`)
+until it settles. A start after a watchdog or fault restart that finds the mark does not connect at
+all that start (`wake_reason` "off for this start: the camera restarted while connecting instant
+wake last time"), so one crash costs one restart, not a loop.
+
+**Automatic rollback.** CamThink's FSBL already rolls back: a slot waiting for verification is
+counted at every start (`check_and_select_boot_slot`, `upgrade_manager.c`, run by FSBL `boot.c:115`)
+and after 3 starts (`MAX_BOOT_TRY`) it is marked unbootable and the other slot is booted, if that one
+is bootable; if not, the same slot keeps booting (FSBL ignores the result), so it cannot brick. But
+the App counted its slot good a few seconds into every start (`set_slot_boot_success` at the end of
+`driver_core_init`, `driver_core.c:90`): three starts made any firmware "active", so one that dies
+10 to 60 s after starting never rolled back. 9014 removes that call. Its slot is confirmed
+(`confirm_active_slot`, new) only when the camera has proven healthy, checked once a second from
+the main loop (`ss_super_slot_step`):
+- 10 minutes up with an upload or check-in answered, or 30 minutes up without (no network), never
+  in recovery and only while the supervisor is passing; or
+- a start that ends in a planned sleep (a battery camera's normal cycle), so wakes never roll back.
+So a new firmware that cannot stay up 10 minutes rolls back by itself on its fourth start. A single
+power cut, or two, before it confirms does not roll it back; three starts in a row that each end
+within 10 minutes (power cuts included) do. Once confirmed, it is never rolled back. After a
+rollback the older firmware, if it is 9014 or later, reports it once as `last_restart`
+`{ "reason": "rolled_back", "from_version", "to_version", "cause", ... }` (NVS `ss_rbv` keeps
+which one it reported). A rollback to 9012 or 9013 is not reported (they do not know how). FSBL is
+not changed.
+
+**The capture and the ISP.** The ISP lock is now also taken by the
+camera's start and stop and by the pipe start and stop commands (a capture's restart), as well as by
+the hot-swap and the camera's thread (`camera.c`), always after the camera mutex, so ST's algorithms
+never run while a pipe or the sensor is being stopped or started. Every wait for it is bounded: the
+camera's thread waits at most 200 ms and otherwise skips that frame's algorithms (the next frame
+runs them); a start or stop waits at most 2 s and then goes ahead (counted,
+`camera_isp_lock_missed`); a hot-swap waits at most 2 s and then says busy. The once-a-minute image
+log line is written after the lock is let go. A capture runs in the SiteSentry task, which the
+supervisor watches (180 s): a capture that never ends restarts the camera with a report naming it,
+and two in a row start recovery. In recovery a stored white balance preset is not used (the
+tuning's automatic white balance is, the setting is kept) until the camera has run 10 minutes
+cleanly; it is put back by a hot-swap when recovery ends.
+
+**Restart loop protection.** Every start, before the card is opened, works out why the last start
+ended (the supervisor's report, else the reset flags) and keeps a count in NVS (`ss_loop`, one
+byte; NVS keeps it through the IWDG, brown-outs and power cuts). Watchdog, lock-up and supervisor
+restarts add one; a brown-out, a power cut, the reset pin, `reboot` and a firmware update change
+nothing. **After 2 in a row the camera starts in recovery:**
+- the IWDG is fed as before 9013 and the supervisor judges nothing;
+- the SD card is not opened, recording, clips and instant wake are off, and a stored white balance
+  preset is not used;
+- detect mode, uploads, check-ins and the web page work, so a firmware update can be loaded;
+- every upload says so (`sitesentry.recovery`, and `last_restart` gains `restarts_in_row` and
+  `recovery`; see `docs/PORTAL-CHANGES.md` section 23);
+- after 10 minutes without a restart it ends on its own (the card is opened, recording and clips
+  come back) and the count steps down to 1; another 10 minutes and it is 0. A fault soon after
+  recovery ends goes straight back into recovery, so a camera that keeps failing restarts at most
+  about once every 11 minutes, never every 27 s.
+
+The start-up guard (`safe_mode`) now also counts every start that followed a watchdog, lock-up or
+supervisor restart, whatever the power source reads that early. Neither it nor recovery turns
+check-ins off (see "Safe mode left the bench camera silent" below).
+
+**Safe mode left the bench camera silent (field finding, 2 Dec).** After the loop, the bench camera
+(back on 9012) was left in the start-up guard's safe mode by the 9013 restarts plus Lucas's power
+cycles. In safe mode 9012 and 9013 forced regular check-ins off (`checkin_wanted` needed
+`!guard_tripped`, `ss_service.c` `checkin_step`, and `ss_checkin_due` returned false for
+`guard_tripped`, `ss_checkin.c`), so the camera checked in once at start-up and then went silent to
+the portal for good, while its web page and live view kept working. Staff saw it as "frozen". The
+guard's count was also kept in `/sitesentry.json` across a firmware change, so a count left by
+9013's loop could carry over. 9014:
+- **Safe mode and recovery never turn check-ins off.** `ss_checkin_due` has no safe mode input any
+  more; check-ins carry on at the normal interval (10 s on mains by default). Only detect mode,
+  Recording mode, clips and instant wake are off.
+- **It is reported in every upload and check-in**: `sitesentry.safe_mode` (true or false),
+  `guard_starts`, `safe_mode_reason` (`unstable_starts` for the start-up guard, `restart_loop` for
+  recovery, null when off) and `safe_mode_detail` (a plain sentence). See `docs/PORTAL-CHANGES.md`
+  section 25.
+- **It ends by itself**: once the start has stayed up 10 minutes, safe mode is over for that start
+  (detect, recording and clips come back) and the count goes to 0, with no restart and no portal
+  command. `set_detect` or `set_schedule` still end it at once.
+- **A new firmware starts with a clean count**: the state file now says which firmware wrote it
+  (`"fw"`). At the first start of a different version (or of 9014 over 9013 or 9012, which did not
+  write it) the count is set to 0 and saved, so a count left by 9013 cannot trap a camera after the
+  update. The other state 9013 left (NVS `ss_hang` and `ss_supk`, a one-off report) is read once and
+  cannot hold a camera back; nothing else 9013 kept is used by 9014.
+- **For Lucas**: if a camera on 9012 is in this state now, loading 9014 from its web page ends it at
+  the first start; until then, sending detect mode again from the portal (or one press of "Check in
+  now" followed by turning detect off and on) ends it for that start.
+
+**The card's guard** (`Custom/Hal/sd_guard.c`, used by `sd_file.c` and the driver):
+- the busy wait yields every millisecond, and its time-out counts against the card;
+- the error interrupt no longer prints: it notes the error and ends the wait at once with an error;
+- after 8 failed requests in a row the card counts as dead and every later request fails at once,
+  so a card that stops answering costs at most about 8 s in all, not 1 s per sector for ever;
+- the card is marked in NVS (`sd_state`) while it is opened; a start that finds the mark (the last
+  one was cut during the open) leaves the card alone;
+- if the supervisor restarts the camera while a card operation has held the card more than 20 s,
+  the card is left alone at the next start;
+- the health report and the web page never wait more than 2 s for a card another task holds;
+- a card left alone is reported as `sitesentry.sd` `status` `error` with a plain `reason`, on every
+  camera (not only in Recording mode). Taking it out and putting it back, or a format, tries it
+  again. Without the card, photos are kept on the camera's flash as stock does, check-ins carry on
+  and the web page works.
+
+**Brown-out.** Still reported (`last_restart` `brownout`), and not counted as a loop. A brown-out
+during a card write is finished or undone by FileX's fault tolerance when the card is next opened,
+in the SD task, under the 2 minute start-up feed and the card's 5 minute grace, with nothing
+waiting for it (the card is only used once it is open). If the camera restarts during that open,
+the card is left alone next time and reported.
+
+**For Lucas:** load 9014 (card in or out). If the camera ever restarts in a loop again it settles in
+recovery within a minute and can be updated from its web page. If the card is reported `error`,
+format it as exFAT on a computer (or with `sdformat` on the serial console) and put it back.
+
+### Memory and size
+
+About 9 KB more code than 9013 (about 21 KB left); no new buffers (the counts and marks are a few bytes; NVS gains
+`ss_loop` and `sd_state`, one byte each). See `docs/SITESENTRY-BUILD.md` for the exact size.
+
+### Checked on the build computer
+
+- `super` (81 checks, 30 new): the 2 Dec loop replayed on a simulated clock with a simulated IWDG
+  (16 s), `wdgTask`, the supervisor and a long card job after the cut holding the supervisor: 9013's
+  rule gives a restart every 26 s for ever (138 in an hour); 9014's gives none for a 20 s or 100 s
+  hold, none for a 20 s hold after start-up, and for a supervisor that never passes again 2
+  restarts, then recovery, then at most one restart every 10 minutes and more; the IWDG still fires
+  within 46 s when the supervisor stops after start-up; the feed rule; the card's grace and its 5
+  minute limit; the count kept in NVS (each kind of restart, recovery at 2, the step down) and
+  `sitesentry.recovery`.
+- `super9013`: the same checks with 9013's rule must fail, and do (9 of them): the loop is reproduced.
+- `cardfault` (110 checks): the damaged cards above, each used in a child process with a time limit,
+  with FileX as 9013 and 9014 build it and as 9012 builds it (cards with a fault tolerant log made
+  by the first, opened by the second); the guard's rules; and a card that stops answering part way:
+  100 uses cost 102 to 152 s of time-outs as stock, 8 s with the guard.
+- `imagesites`: the white balance overlay is still only in `camera_fill_isp_iq_scene`.
+- `wakestall` (8 checks): the camera's own MQTT client, TLS layer and wake code against a server
+  that accepts and says nothing (failed after 10.5 s), and one that sends a byte every 4 s (failed
+  after 30.3 s, the handshake's limit); a stop during the stalled try returns in 8 and 28 s, and no
+  client is left behind. With the old TLS layer the trickling server held the handshake until the
+  45 s stop limit gave up on the client (and the stock stop would have waited for ever).
+- `wakee2e` against mosquitto and NanoMQ, as before (the wake still connects, refuses and recovers).
+- `checkin` (91 checks, safe mode ones new): three unstable starts trip safe mode, and over the next 10 minutes
+  a camera in safe mode still checks in every 10 s (9013 sent one and then none); the reason and
+  sentence; safe mode ends after 10 clean minutes and the count goes to 0; a battery camera's wakes
+  are not counted; a count saved by another firmware (or by 9013 and before, which wrote no version)
+  is cleared at the first start, and the same build keeps it.
+- `slot` (49 checks): CamThink's own `upgrade_manager.c` (the file FSBL is built from) on a
+  simulated flash: an update that dies at 60 s rolls back on its fourth start and the old firmware
+  sees it (`rolled_back`, both versions); under the stock rule the same firmware was never rolled
+  back; a healthy update confirms and stays; one or two power cuts before it confirms do not roll
+  it back; a battery camera confirms at its first planned sleep; with no other slot the same slot
+  keeps booting; the confirmation rule; the reset cause for each set of flags (a power-on is not a
+  brown-out).
+- Not checked without a camera: the IWDG itself, the ISP, DCMIPP and sensor (the capture race cannot
+  be run on a computer), the SD hardware, NVS.
+
 ## What the camera stores
 
 One file on the camera's internal flash, `/sitesentry.json`, written only when something
@@ -2687,14 +3021,16 @@ changes (a command arrives or is reported), never on a timer:
   "clips": { "enabled": true, "duration_s": 10, "pre_s": 2, "max_mb": 4 },
   "video": { "quality": "hd" },
   "record": { "mode": "recording", "pre_s": 2, "post_s": 5, "max_s": 300 },
-  "guard_starts": 0 }
+  "guard_starts": 0,
+  "fw": "us-v4.3.1-14" }
 ```
 
 Alarm clips (9004) are kept in `/clips/` on the SD card or flash, see [Alarm clips](#alarm-clips).
 Recordings (9013) are kept on the SD card only, in `/rec/` (the journal `index.log` and a folder per
 UTC day holding each recording's `.mp4` and `.idx`), see [Recording mode](#recording-mode-9013); the
 id of the card used last is in `/ssrec.json` on the flash. Hang recovery (9013) keeps its last report (`ss_hang`) and its
-restarts in a row (`ss_supk`) in NVS.
+restarts in a row (`ss_supk`) in NVS. 9014 adds two bytes there: `ss_loop` (watchdog and fault restarts
+in a row) and `sd_state` (the card is being opened, or left alone).
 The live video address and stream key (9006) are never stored: they live in memory for one stream.
 Instant wake (9008) keeps `"wake": { "enabled", "host", "port", "username", "topic" }` here, and its
 key in the camera's NVS beside the webhook secret (`ss_wake_key`), never in this file.
@@ -2920,7 +3256,10 @@ ingest log. Stop at the first failure.
 **K. Start-up guard**
 
 46. With detect mode on, power-cycle the camera 3 times within a few minutes: on the fourth start
-    uploads show `safe_mode` true and detect mode is off. Send `set_detect` again: it comes back.
+    uploads show `safe_mode` true, `safe_mode_reason` `unstable_starts`, `guard_starts` 3, and
+    detect mode is off. Check-ins carry on every 10 s (9014; the portal's last seen time keeps
+    moving). Send `set_detect` again: it comes back. Repeat, and this time wait 10 minutes instead:
+    safe mode ends by itself (`safe_mode` false, `guard_starts` 0) and detect mode runs again.
 
 **L. Photo label (9002; from 9003 small by default, the band only behind the text)**
 
@@ -3457,8 +3796,9 @@ on; the serial console connected for 185 and 186)
      sitesentry made no progress for 181 s; ..." and the camera restarts by itself. The first
      check-in after the start has `sitesentry.last_restart` with `reason` `test`, `at_uptime_s`, and
      the detail (free memory, stack low marks, the states). The next check-ins do not have it.
-186. **The supervisor itself**: `sitesentry_stall supervisor`. About 16 s later the hardware
-     watchdog restarts the camera; `last_restart` `reason` `watchdog`, `at_uptime_s` null.
+186. **The supervisor itself**: `sitesentry_stall supervisor`. 30 to 46 s later (9014; 16 s in
+     9013) the hardware watchdog restarts the camera; `last_restart` `reason` `watchdog`,
+     `at_uptime_s` null, `restarts_in_row` 1, `recovery` false.
 187. **The portal not answering, Wi-Fi up**: on the Webhook page set a URL on a host that does not
      answer (or block the portal at the router) and press Save. After 5 minutes the camera restarts
      (`no_checkin` in the log). Leave it blocked: the next restart comes after 15 minutes, then 45,
@@ -3512,12 +3852,56 @@ mode Indoor)
      colours stay right. Repeat with a preset set (`office`): it stays `office` after the restart and
      after the scene switch.
 
+**AB. The restart loop and the damaged card (9014)** (bench camera on the 2.4 A supply, mains, Full
+speed, check-ins every 10 s, detect mode on; the serial console connected; a spare card that may be
+lost)
+
+200. **Load 9014 with the bench card taken out.** The camera starts and checks in; no restart for
+     15 minutes; `sitesentry` has no `recovery`. The web page opens and shows the SiteSentry settings.
+201. **Recovery on purpose**: `sitesentry_stall supervisor` twice in a row (wait for the camera to
+     come back between them). After the second restart the first check-in has `last_restart`
+     `watchdog` with `restarts_in_row` 2 and `recovery` true, and `sitesentry.recovery` with
+     `clears_in_s` about 600. The log says "RECOVERY". Check-ins carry on; the web page works; a
+     firmware update from the web page works (load 9014 again). 10 minutes later the log says
+     "recovery ended" and `sitesentry.recovery` is gone.
+202. **Brown-out, then start** (adjustable supply): with a card in and Recording mode on, lower the
+     supply until the camera resets, then back. `last_restart` `brownout`, `restarts_in_row` 0 or as
+     before, no loop: the camera is up 10 minutes later and `sd.status` is `ok` (FileX finished or
+     undid the cut write when the card was opened).
+203. **The bench card (the one from 2 Dec), as it is**: put it in and restart. Either the camera uses
+     it, or it reports `sitesentry.sd` `status` `error` with a plain `reason` and carries on: photos
+     upload, check-ins every 10 s, the web page opens. At no time does it restart more than twice in a
+     row. Copy the log for Claude.
+204. **A capture soon after the start, with a preset stored** (the 2 Dec trigger): with `set_image`
+     `wb` `office` stored and detect mode on, restart the camera and press Take photo in the portal
+     within 10 s of the first check-in, ten times over ten restarts. Every photo arrives, check-ins
+     carry on, no restart. Then the same with Live video running, and with the card out.
+205. **Pull the card while it is used** (Recording mode, a recording running): uploads and check-ins
+     carry on; `sd.status` `missing`. **Reinsert it**: it is opened again and `sd.status` returns to
+     `ok` (or `error` with a reason, and the camera carries on).
+206. **A card left alone comes back**: after step 203 left the card alone, take it out, format it as
+     exFAT on a computer, put it back: `sd.status` `ok`, no restart.
+207. **Safe mode keeps check-ins** (detect mode on, mains, Full speed): power-cycle 3 times quickly so
+     the fourth start is in safe mode. The portal's last seen time keeps moving every 10 s, the
+     uploads say `safe_mode` true with `safe_mode_reason` `unstable_starts`, and a portal command
+     (Check in now, a photo) still reaches the camera. After 10 minutes up, safe mode ends by itself.
+208. **A count left by an older build is cleared**: on 9013 or 9012, trip safe mode (step 207), then
+     load 9014 from the web page: the first start of 9014 says `guard_starts` 0 and `safe_mode` false,
+     and the camera log says the count was cleared.
+
 Not tested on the bench for now (not built): the SD archive and `upload_original`, battery
 check-ins on a timed wake, the NE303 PIR gate.
 
 ## Known limits and what is not built
 
 - **Not tested on hardware.** Everything above is the plan to find out.
+- **The 2 Dec loop (9014)**: which of the SD driver's three paths stopped the bench camera is not
+  proven without the card or the serial log (see "The restart loop and the damaged card"). A
+  FileX operation already running on a card that hangs inside FileX cannot be stopped part way; the
+  camera then restarts (the supervisor, or the IWDG) and leaves that card alone next time.
+- **Recovery keeps detect mode and live video on**: Recording mode, clips, instant wake, the card,
+  a stored white balance preset and the supervisor's judging are turned off. A fault in another part restarts the camera at
+  most about once every 11 minutes.
 - **Live video quality** (9010):
   - **Not measured on a camera**: the real frame sizes, QP and bit rate of the dim scene, the
     encoder restart on `set_video`, heat and memory over time (bench section U). The cause of the 1

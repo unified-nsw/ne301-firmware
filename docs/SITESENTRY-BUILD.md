@@ -586,3 +586,36 @@ the test's bit rate) handed to the writer were lost at a cut. With the fault tol
 finds the card damaged after hundreds of the 241 cuts, and before the fault tolerance a FAT32 run
 at every sector write left 3 cuts with a day's folder FileX could not read. Commits made inside the
 image, with CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-14 (2026-12-02)
+
+Branch `sitesentry`, built the same way from a clean tree with `make clean` then
+`make pkg VERSION_BUILD=9014`, behind the build sandbox's proxy. No warnings (the App is built with
+`-Werror`). New in 9014: the restart loop fix (the watchdog fed by `wdgTask` by the supervisor's
+rule, a 2 minute start-up feed, the restart count in NVS and the recovery state), the SD card's
+guard, the bounded ISP lock, the bounded instant wake and Wi-Fi waits, automatic rollback, and the
+reset cause and supply voltage in `health`, and safe mode that never stops check-ins (reported on every upload, ended by itself after 10 minutes, its count cleared by a new firmware). The web pages are unchanged: the web package is still
+`1.5.0.9005` (rebuilt, same size).
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9014_pkg.bin` (load this) | 4173216 | `cd79bc62966e3956197a0bb26d2e8f057ee8a91c1a7833dda1e4ed9b749ea28a` |
+| `ne301_Web_v1.5.0.9005_pkg.bin` (unchanged web pages) | 330304 | `0c2c6fed9c197da05b7e10a0bfb1dfbca3cdd5928e3506fc60074fffb49d2c33` |
+| `ne301_App.bin` | 4171140 | `f600b8ca46e1838e5e58cabc7117a5babe90dba6c231833fc886407fba2aed48` |
+| `ne301_Web.bin` | 329280 | `ad113b912e54054835addfef2d8e424bf6181deca821e9ba9106a180ba2c457c` |
+
+The App grew by 9,472 bytes over 9013 and may use 4,193,280 bytes, so **22,140 bytes (about 21 KB)
+are left**; nothing had to be taken out (the IMX335 tuning tables, unused with the OS04C10, remain
+the first place to make room). Memory: internal RAM pool 920,480 bytes (160 more), the PSRAM section
+unchanged at 58,624,576. `Script/verify_ota_package.py` passes on both packages (it prints the App as
+`4.3.1.54`, the low byte of 9014; the description carries the full `4.3.1.9014`).
+
+Host-side tests at the same commit (`make -C Custom/Services/SiteSentry/test NANOMQ=<path to
+nanomq>`): every suite of 9013 again, all passing, plus **81 hang recovery checks (30 new: the 2 Dec
+loop replayed with a simulated IWDG, the feed rule, the card's grace, the restart count and
+recovery)**, **`super9013` (the same checks with 9013's rule fail, 9 of them)**, **49 slot checks
+(new, `slot`: CamThink's own `upgrade_manager.c`, the rollback and the reset cause)**, **110 damaged
+card checks (new, `cardfault`: 14 kinds of damage on FAT32 and exFAT, FileX as 9013/9014 and as
+9012 build it, the card's guard, a card that stops answering)** and **8 stalled wake server checks
+(new, `wakestall`)**, and the check-in suite now runs safe mode (91 checks: a camera in safe mode
+keeps checking in, safe mode ends after 10 clean minutes, a count from another firmware is cleared). Commits made inside the image, with CamThink's commit hooks on.
