@@ -15,6 +15,8 @@
 
 #define MS_NETWORK_RECV_IDLE_TIMEOUT_MS  (10)
 #define MS_NETWORK_DEFAULT_TIMEOUT_MS    (3000)
+/* SiteSentry fork (us-v4.3.1-14): the whole TLS handshake, however the server paces it */
+#define MS_NETWORK_HANDSHAKE_MAX_MS      (30000)
 #define MS_NETWORK_LAST_SEND_TIMEOUT_MS  (1000)
 // #define MS_NETWORK_ONCE_MAX_SEND_SIZE    (4 * 1024)
 
@@ -71,6 +73,10 @@ typedef struct
     mbedtls_pk_context pkey;
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context ctr_drbg;
+    /* SiteSentry fork (us-v4.3.1-14): while the TLS handshake runs, every read and write ends by
+     * this tick (0: none). Each read already waited at most rx_timeout_ms, but a server that sends a
+     * byte now and then kept a handshake, and the task doing it, going for ever. */
+    uint32_t deadline_tick;
 } ms_network_t;
 
 /// @brief Network handle

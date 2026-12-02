@@ -35,6 +35,7 @@ extern "C" {
 #define SS_WAKE_MQTT_TIMEOUT_MS      10000    /* TCP connect, TLS reads and writes */
 #define SS_WAKE_MQTT_STACK_WORDS     4096     /* 16 KB, as the stock MQTT client (TLS handshake) */
 #define SS_WAKE_MQTT_PRIORITY        32       /* the stock MQTT client's own task priority */
+#define SS_WAKE_STOP_MS              45000    /* us-v4.3.1-14: the longest a stop waits for the client's task */
 
 /** Called from the MQTT client's task for every message on the camera's own topic. */
 typedef void (*ss_wake_heard_fn)(void *arg);
@@ -59,6 +60,8 @@ ss_wake_link_t ss_wake_mqtt_link(char *reason, size_t reason_len);
 
 /** Messages heard on the topic since the camera started (for the log and the tests). */
 uint32_t ss_wake_mqtt_heard_count(void);
+/** us-v4.3.1-14: clients left to their task because it did not stop within SS_WAKE_STOP_MS. */
+uint32_t ss_wake_mqtt_abandoned(void);
 
 #ifdef __cplusplus
 }

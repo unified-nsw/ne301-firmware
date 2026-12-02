@@ -3399,7 +3399,15 @@ int sl_net_netif_ctrl(const char *if_name, netif_cmd_t cmd, void *param)
     if (sl_net_thread_ID == NULL) return SL_STATUS_INVALID_STATE;
     if (sl_net_is_recovering == 1) return SL_STATUS_BUSY;
 
-    osMutexAcquire(sl_net_mutex, osWaitForever);
+    /* SiteSentry fork (us-v4.3.1-14): a question (state, info) waits at most 2 s for the Wi-Fi
+     * driver. Every upload and check-in asks (the health's network type), as does the web page; a
+     * connect, a scan or a stuck Wi-Fi module call holds this lock, and with no time-out the
+     * uploads, check-ins and web page all waited behind it. Changes still wait as before. */
+    if (cmd == NETIF_CMD_INFO || cmd == NETIF_CMD_STATE) {
+        if (osMutexAcquire(sl_net_mutex, 2000) != osOK) return SL_STATUS_BUSY;
+    } else {
+        osMutexAcquire(sl_net_mutex, osWaitForever);
+    }
     if (remote_wakeup_mode == WAKEUP_MODE_NORMAL || cmd == NETIF_CMD_INFO || cmd == NETIF_CMD_STATE) {
         switch (cmd) {
             case NETIF_CMD_CFG:

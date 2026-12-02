@@ -187,6 +187,8 @@ int ms_mqtt_client_disconnect(ms_mqtt_client_handle_t client);
 /// @param client Client handle
 /// @return Error code
 int ms_mqtt_client_stop(ms_mqtt_client_handle_t client);
+/* SiteSentry fork (us-v4.3.1-14): ms_mqtt_client_stop with a bounded wait; MQTT_ERR_TIMEOUT: leave the client alone */
+int ms_mqtt_client_stop_wait(ms_mqtt_client_handle_t client, uint32_t wait_ms);
 
 /// @brief Subscribe to single topic
 /// @param client Client handle

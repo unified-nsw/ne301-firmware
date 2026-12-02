@@ -8,6 +8,19 @@
 #include "ms_network.h"
 #include "ss_tls_why.h"   /* SiteSentry fork: refused certificate reasons in words */
 
+/* SiteSentry fork (us-v4.3.1-14): the milliseconds left before the handshake's deadline, 0 when
+ * it has passed; *timeout_ms unchanged when there is none */
+static int ms_network_deadline_left(ms_network_handle_t network, uint32_t *timeout_ms)
+{
+    if (network->deadline_tick == 0) return 1;
+    int32_t left = (int32_t)(network->deadline_tick - (uint32_t)xTaskGetTickCount());
+    if (left <= 0) return 0;
+    uint32_t ms = (uint32_t)pdTICKS_TO_MS((uint32_t)left);
+    if (ms == 0) ms = 1;
+    if (ms < *timeout_ms) *timeout_ms = ms;
+    return 1;
+}
+
 /// @brief Network receive data
 /// @param network_ Network handle
 /// @param buf Receive buffer
@@ -36,6 +49,10 @@ static int ms_network_base_recv(void *network_, uint8_t *buf, size_t len)
         FD_ZERO(&readfds);
         FD_SET(network->sock_fd, &readfds);
         if (all_rlen > 0) timeout_ms = MS_NETWORK_RECV_IDLE_TIMEOUT_MS;
+        if (!ms_network_deadline_left(network, &timeout_ms)) {   /* SiteSentry fork (us-v4.3.1-14) */
+            if (all_rlen == 0) ret = NET_ERR_TIMEOUT;
+            goto ms_network_recv_end;
+        }
         tv.tv_sec = timeout_ms / 1000;
         tv.tv_usec = (timeout_ms % 1000) * 1000;
         ret = select(network->sock_fd + 1, &readfds, NULL, NULL, &tv);
@@ -109,6 +126,7 @@ static int ms_network_base_send(void *network_, const uint8_t *buf, size_t len)
     ms_network_handle_t network = (ms_network_handle_t)network_;
     if (network == NULL || buf == NULL || len == 0) return NET_ERR_INVALID_ARG;
     if (network->tx_timeout_ms > 0) timeout_ms = network->tx_timeout_ms;
+    if (!ms_network_deadline_left(network, &timeout_ms)) return NET_ERR_TIMEOUT;   /* SiteSentry fork (us-v4.3.1-14) */
 
     xSemaphoreTake(network->tx_lock, portMAX_DELAY);
     start_tick = xTaskGetTickCount();
@@ -462,7 +480,17 @@ int ms_network_connect(ms_network_handle_t network, const char *host, uint16_t p
             network->tx_timeout_ms = timeout_ms;
         }
 
+        /* SiteSentry fork (us-v4.3.1-14): the whole handshake ends within MS_NETWORK_HANDSHAKE_MAX_MS */
+        network->deadline_tick = (uint32_t)xTaskGetTickCount() + (uint32_t)pdMS_TO_TICKS(MS_NETWORK_HANDSHAKE_MAX_MS);
+        if (network->deadline_tick == 0) network->deadline_tick = 1;
         while ((ret = mbedtls_ssl_handshake(&network->ssl)) != 0) {
+            uint32_t left_ms = 0xffffffffu;
+            if ((ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) &&
+                !ms_network_deadline_left(network, &left_ms)) {
+                LOG_DRV_ERROR("TLS handshake with %s took longer than %d s.", host, MS_NETWORK_HANDSHAKE_MAX_MS / 1000);
+                ret = NET_ERR_TIMEOUT;
+                goto ms_network_connect_end;
+            }
             if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
                 LOG_DRV_ERROR("TLS handshake failed(ret = %d).", ret);
                 /* SiteSentry fork: say why when the server's certificate was refused, in
@@ -481,6 +509,7 @@ int ms_network_connect(ms_network_handle_t network, const char *host, uint16_t p
     }
 
 ms_network_connect_end:
+    network->deadline_tick = 0;   /* SiteSentry fork (us-v4.3.1-14) */
     if (ret < 0 && network->sock_fd >= 0) {
         close(network->sock_fd);
         network->sock_fd = -1;

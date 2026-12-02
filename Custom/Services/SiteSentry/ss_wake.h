@@ -103,6 +103,8 @@ void ss_wake_wipe(void *p, size_t n);
 #define SS_WAKE_WHY_BATTERY   "the camera is on battery power, instant wake needs mains or solar power"
 #define SS_WAKE_WHY_LOW_POWER "the camera is in low power mode, set Power mode to Full speed"
 #define SS_WAKE_WHY_SAFE      "the camera is in safe mode after restarting several times"
+#define SS_WAKE_WHY_HELD            "off for this start: the camera restarted while connecting instant wake last time"
+#define SS_WAKE_WHY_RECOVERY        "off while the camera recovers after restarting in a loop"
 #define SS_WAKE_WHY_WEBHOOK   "the camera's webhook is not set up"
 #define SS_WAKE_WHY_KEY       "the wake key is missing on the camera, send set_wake again"
 

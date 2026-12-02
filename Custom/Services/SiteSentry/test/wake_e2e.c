@@ -24,6 +24,9 @@
  *   wake_e2e lost <ca> <host> <port> <user> <pass> <topic>
  *       connected, the broker stopped ($WAKE_BROKER_STOP), failed "lost" with a notice, the broker
  *       started again ($WAKE_BROKER_START), connected again after the 5 s back-off.
+ *   wake_e2e stall <ca> <silent|trickle>
+ *       us-v4.3.1-14: a server that accepts and then says nothing, or sends one byte every 4 s: the
+ *       wake fails within the handshake's limit and a stop returns within SS_WAKE_STOP_MS.
  * Not part of the firmware.
  */
 #define _GNU_SOURCE
@@ -42,6 +45,7 @@
 #include "FreeRTOS.h"
 #include "ss_wake.h"
 #include "ss_wake_mqtt.h"
+#include "ms_network.h"     /* MS_NETWORK_HANDSHAKE_MAX_MS */
 #include "MQTTPacket.h"
 #include "gen_ca.h"   /* WEBHOOK_CA_BUNDLE, the camera's built-in roots, from webhook_service.c */
 
@@ -509,6 +513,78 @@ static int run_foreign(char **av)
     return 0;
 }
 
+/* ---------- us-v4.3.1-14: a wake server that stalls (no broker needed) ---------- */
+
+/* accepts one connection and then either says nothing ("silent") or starts a TLS record and sends
+ * one byte of it every 4 s ("trickle"), each byte inside the 10 s read time-out */
+static volatile int g_stall_port;
+static volatile bool g_stall_run = true;
+static const char *g_stall_kind;
+
+static void *stall_server(void *arg)
+{
+    (void)arg;
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    int one = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    if (bind(srv, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(srv, 4) != 0) { perror("stall server"); exit(2); }
+    socklen_t al = sizeof(a);
+    getsockname(srv, (struct sockaddr *)&a, &al);
+    g_stall_port = ntohs(a.sin_port);
+    while (g_stall_run) {
+        int c = accept(srv, NULL, NULL);
+        if (c < 0) continue;
+        if (strcmp(g_stall_kind, "trickle") == 0) {
+            static const uint8_t head[] = { 0x16, 0x03, 0x03, 0x3f, 0xff, 0x02 };   /* a ServerHello record, 16 KB long */
+            for (size_t i = 0; g_stall_run; i++) {
+                uint8_t b = i < sizeof(head) ? head[i] : 0x00;
+                if (send(c, &b, 1, MSG_NOSIGNAL) != 1) break;
+                for (int k = 0; k < 40 && g_stall_run; k++) usleep(100000);   /* 4 s */
+            }
+        } else {
+            char buf[256];
+            while (g_stall_run && recv(c, buf, sizeof(buf), 0) > 0) { }
+        }
+        close(c);
+    }
+    close(srv);
+    return NULL;
+}
+
+/* wake_e2e stall <ca> <silent|trickle> */
+static int run_stall(char **av)
+{
+    g_stall_kind = av[2];
+    pthread_t srv;
+    pthread_create(&srv, NULL, stall_server, NULL);
+    while (!g_stall_port) usleep(10000);
+    uint64_t t0 = mono_us();
+    camera_start(av[1], "localhost", g_stall_port, "6f1c2a7e-0b3d-4c55-9a71-3c2e8d9f1a20", "k", "ss/6f1c2a7e-0b3d-4c55-9a71-3c2e8d9f1a20/wake");
+    char reason[SS_WAKE_REASON_LEN];
+    ss_wake_state_t s = wait_settled(MS_NETWORK_HANDSHAKE_MAX_MS + 15000, reason, sizeof(reason));
+    double took = (mono_us() - t0) / 1e6;
+    CHECK(s == SS_WAKE_FAILED, "a %s server: failed \"%s\" after %.1f s (the handshake's limit is %d s)", av[2], reason, took,
+          MS_NETWORK_HANDSHAKE_MAX_MS / 1000);
+    CHECK(took <= MS_NETWORK_HANDSHAKE_MAX_MS / 1000.0 + 5.0, "within the handshake's limit");
+    /* the next try is under way (the back-off is 5 s): stopping waits only for the step it is in */
+    usleep(7000000);
+    uint64_t t1 = mono_us();
+    camera_stop();
+    double stop = (mono_us() - t1) / 1e6;
+    CHECK(stop <= SS_WAKE_STOP_MS / 1000.0 + 1.0, "stopping the wake during a stalled try took %.1f s (at most %d s)", stop,
+          SS_WAKE_STOP_MS / 1000);
+    CHECK(ss_wake_mqtt_abandoned() == 0, "no client had to be left to its task");
+    g_stall_run = false;
+    pthread_cancel(srv);
+    pthread_join(srv, NULL);
+    return 0;
+}
+
 int main(int ac, char **av)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -521,6 +597,7 @@ int main(int ac, char **av)
     else if (ac == 11 && strcmp(av[1], "foreign") == 0) r = run_foreign(av + 1);
     else if (ac == 11 && strcmp(av[1], "rounds") == 0) r = run_rounds(av + 1);
     else if (ac == 8 && strcmp(av[1], "takeover") == 0) r = run_takeover(av + 1);
+    else if (ac == 4 && strcmp(av[1], "stall") == 0) r = run_stall(av + 1);
     else {
         fprintf(stderr, "usage: see the top of wake_e2e.c\n");
         return 2;

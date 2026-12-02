@@ -48,6 +48,9 @@ void ss_wake_glue_status(cJSON *st);
 /** For the camera's own web page (GET /api/v1/sitesentry/settings): state, reason, server; no key. */
 void ss_wake_glue_settings(cJSON *obj);
 
+/** us-v4.3.1-14: wake held off this start (the last one stopped while connecting it). */
+bool ss_wake_glue_held(void);
+
 #ifdef __cplusplus
 }
 #endif

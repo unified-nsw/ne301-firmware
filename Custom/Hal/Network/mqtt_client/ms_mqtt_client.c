@@ -1098,6 +1098,14 @@ int ms_mqtt_client_disconnect(ms_mqtt_client_handle_t client)
 
 int ms_mqtt_client_stop(ms_mqtt_client_handle_t client)
 {
+    return ms_mqtt_client_stop_wait(client, portMAX_DELAY);
+}
+
+/* SiteSentry fork (us-v4.3.1-14): stop, waiting at most wait_ms for the client's task to end its
+ * current step (a name lookup, a connect, a TLS handshake: each bounded). MQTT_ERR_TIMEOUT: the
+ * task has not ended; the client must then be left alone (not destroyed), its task still owns it. */
+int ms_mqtt_client_stop_wait(ms_mqtt_client_handle_t client, uint32_t wait_ms)
+{
     if (client == NULL) return MQTT_ERR_INVALID_ARG;
 
     MS_MQTT_CLIENT_LOCK(client);
@@ -1116,7 +1124,10 @@ int ms_mqtt_client_stop(ms_mqtt_client_handle_t client)
         client->run = 0;
         client->state = MQTT_STATE_DISCONNECTED;
         MS_MQTT_CLIENT_UNLOCK(client); 
-        xEventGroupWaitBits(client->status_bits, STOPPED_BIT, true, true, portMAX_DELAY);
+        TickType_t wait = wait_ms == portMAX_DELAY ? portMAX_DELAY : pdMS_TO_TICKS(wait_ms);
+        if ((xEventGroupWaitBits(client->status_bits, STOPPED_BIT, true, true, wait) & STOPPED_BIT) == 0) {
+            return MQTT_ERR_TIMEOUT;
+        }
         vTaskDelete(client->task_handle);
         client->task_handle = NULL;
     } else {

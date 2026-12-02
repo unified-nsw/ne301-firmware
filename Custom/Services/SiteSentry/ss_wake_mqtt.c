@@ -24,6 +24,7 @@ static struct {
     ss_wake_heard_fn heard;
     void *heard_arg;
     volatile uint32_t heard_count;
+    volatile uint32_t abandoned;        /* us-v4.3.1-14: clients whose task did not stop in time */
 } g_wm;
 
 static void copy_str(char *dst, size_t size, const char *src)
@@ -140,7 +141,13 @@ void ss_wake_mqtt_stop(void)
             vTaskDelay(pdMS_TO_TICKS(20));
         }
     }
-    ms_mqtt_client_stop(c);
+    /* us-v4.3.1-14: never waits for ever. The client's task ends its current step within
+     * SS_WAKE_STOP_MS (name lookup, a 10 s connect, a handshake of at most 30 s); if it has not, the
+     * client is left to its task (a little memory) rather than the wake task waiting for ever */
+    if (ms_mqtt_client_stop_wait(c, SS_WAKE_STOP_MS) == MQTT_ERR_TIMEOUT) {
+        g_wm.abandoned++;
+        return;
+    }
     /* the client's own copy of the wake key: wiped before it is freed */
     if (c->config && c->config->authentication.password) {
         ss_wake_wipe(c->config->authentication.password, strlen(c->config->authentication.password));
@@ -218,4 +225,9 @@ ss_wake_link_t ss_wake_mqtt_link(char *reason, size_t reason_len)
 uint32_t ss_wake_mqtt_heard_count(void)
 {
     return g_wm.heard_count;
+}
+
+uint32_t ss_wake_mqtt_abandoned(void)
+{
+    return g_wm.abandoned;
 }

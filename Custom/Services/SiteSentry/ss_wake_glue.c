@@ -19,6 +19,7 @@
 #include "debug.h"
 #include "cmsis_os2.h"
 #include "common_utils.h"
+#include "storage.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -37,6 +38,19 @@ static struct {
     uint32_t gen;                /* goes up whenever the settings change */
     ss_wake_t w;                 /* the state machine (ss_wake.c) */
 } g_wg;
+
+/* us-v4.3.1-14: the first connect of a start is marked in NVS ("ss_wakeb") until it settles. A
+ * start after a watchdog or fault restart that finds the mark (the camera stopped while connecting)
+ * does not connect at all; a later clean start tries again, and a loop is caught by recovery. */
+#define WAKE_NVS_MARK "ss_wakeb"
+static volatile bool g_wake_held;
+
+bool ss_wake_glue_held(void) { return g_wake_held; }
+
+static void wake_mark(uint8_t v)
+{
+    (void)storage_nvs_write(NVS_USER, WAKE_NVS_MARK, &v, sizeof(v));
+}
 
 static uint8_t wake_task_stack[WAKE_TASK_STACK] __attribute__((aligned(32))) IN_PSRAM;
 static ss_wake_cfg_t g_try IN_PSRAM;   /* the settings being connected with; wiped after use */
@@ -106,6 +120,14 @@ static void wake_task(void *arg)
     }
     ss_wake_state_t shown = SS_WAKE_OFF;
     char shown_reason[SS_WAKE_REASON_LEN] = "";
+    uint8_t mark = 0;
+    if (storage_nvs_read(NVS_USER, WAKE_NVS_MARK, &mark, sizeof(mark)) != (int)sizeof(mark)) mark = 0;
+    if (mark == 1 && ss_super_start_was_fault()) {
+        g_wake_held = true;
+        LOG_SVC_WARN("SiteSentry: instant wake not started: the camera restarted while connecting it last time");
+    }
+    bool marking = false;      /* the first connect of this start is marked until it settles */
+    bool first_done = g_wake_held;
 
     ss_super_busy(SS_SUP_WAKE, true);   /* us-v4.3.1-13: hang recovery watches this loop */
     while (g_wg.running) {
@@ -131,6 +153,16 @@ static void wake_task(void *arg)
             unlock();
         }
 
+        /* us-v4.3.1-14: the first connect's mark is cleared once it has settled either way */
+        if (marking && (link == SS_WAKE_LINK_UP || link == SS_WAKE_LINK_DOWN)) {
+            wake_mark(0);
+            marking = false;
+        }
+        if (todo == SS_WAKE_DO_CONNECT && !first_done) {
+            first_done = true;
+            if (mark != 1) wake_mark(1);
+            marking = true;
+        }
         if (todo == SS_WAKE_DO_CONNECT) {
             char line[SS_WAKE_HOST_MAX + SS_WAKE_USER_MAX + SS_WAKE_TOPIC_MAX + 48];
             ss_wake_describe(&g_try, line, sizeof(line));
