@@ -13,7 +13,9 @@ Solar power setting, and build 9006, release `us-v4.3.1-6`, adds live video on d
 release `us-v4.3.1-7`, fixes its certificate checks; build 9008, release `us-v4.3.1-8`, adds
 instant wake, and build 9009, release `us-v4.3.1-9`, makes it read NanoMQ's refusals; build 9010,
 release `us-v4.3.1-10`, fixes live video quality and adds `set_video`; build 9011, release
-`us-v4.3.1-11`, adds `set_image` and reports the ISP; none of 9008 to 9011 has run on a camera yet).
+`us-v4.3.1-11`, adds `set_image` and reports the ISP; build 9012, release `us-v4.3.1-12`, fixes
+automatic white balance; build 9013, release `us-v4.3.1-13`, adds Recording mode and hang recovery; none of 9008 to
+9013 has run on a camera yet).
 Everything was compiled with CamThink's own toolchain and the parts that do not need hardware
 were tested on a computer. Every item in the bench test plan below must pass before a second
 camera gets this firmware.
@@ -38,13 +40,17 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 13. [Live video quality (9010)](#live-video-quality-9010)
 14. [Image colour and exposure (9011)](#image-colour-and-exposure-9011)
 15. [Automatic white balance fixed (9012)](#automatic-white-balance-fixed-9012)
-16. [What the camera stores](#what-the-camera-stores)
-17. [Building](#building)
-18. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-19. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-20. [Bench test plan](#bench-test-plan)
-21. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-22. [Licence](#licence)
+16. [Automatic white balance on the OS04C10 (9013)](#automatic-white-balance-on-the-os04c10-9013)
+17. [Recording mode (9013)](#recording-mode-9013)
+18. [The label on top of the AI boxes (9013)](#the-label-on-top-of-the-ai-boxes-9013)
+19. [Hang recovery (9013)](#hang-recovery-9013)
+20. [What the camera stores](#what-the-camera-stores)
+21. [Building](#building)
+22. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+23. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+24. [Bench test plan](#bench-test-plan)
+25. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+26. [Licence](#licence)
 
 ## What the fork does
 
@@ -67,8 +73,12 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 | Lucas, 30 Nov | Solar power setting (`set_power` `solar`, web page): detect mode and clips keep running at night, the battery is reported, check-ins at the battery interval, clips pause below 30% battery until 40% (`sitesentry.clips_state`) | Built (9005), compiled, host tested |
 | Lucas, 30 Nov | Live video on demand (`live_stream`): the camera's RTMP push to an address the portal gives, only while someone watches, stopping by itself; `rtmps://` with the webhook's certificate checks (`sitesentry.live_stream`) | Built (9006), compiled, host tested (the camera's own RTMP code published a real H.264 stream over `rtmp://` and `rtmps://` to an RTMP server on the build computer) |
 | Bench, 1 Dec | Live video quality: an encoder output buffer the worst frame fits, QP 18 to 40, a QP-floor ladder that comes back down, `set_video` `standard` (2 Mbit/s) or `hd` (4 Mbit/s), and the encoder's numbers in `sitesentry.video` and the log | Built (9010), compiled, host tested (with a simulated encoder) |
-| Bench, 1 Dec | Image colour: the cause of the warm cast found (the IMX335 tuning stops ST's automatic white balance from starting, so no white balance is applied), white balance presets on the tuning's own profiles, anti-flicker 50 Hz by default, Indoor or Outdoor, all through `set_image`; the ISP's numbers and the sensor's frame rate in `sitesentry.image` and the log | Built (9011), compiled, host tested (ST's own white balance and exposure code on the camera's own tuning) |
-| Bench, 1 Dec | Automatic white balance works on the IMX335: the profile without a reference colour (D65) is left out of the list the automatic white balance is given (wb auto, built-in tunings only), so ST's code starts; presets and the custom tuning unchanged; `awb_ok` true, a plain log line if it ever fails | Built (9012), compiled, host tested (ST's own white balance run frame by frame on the camera's tuning) |
+| Bench, 2 Dec | Automatic white balance on the OS04C10, the bench camera's real sensor (9011 and 9012 worked on CamThink's IMX335 table, unused in this build): `auto` turns ST's algorithm on with the profiles warmest first; presets mix neighbouring profiles by mired; `wb_profile` named; `sitesentry.image.sensor` | Built (9013), compiled, host tested (ST's algorithm frame by frame on the OS04C10 tuning) |
+| Bench, 1 Dec | Image colour (corrected in 9013: the analysis below was of the IMX335 table, not the bench camera's OS04C10): the cause of the warm cast found (the IMX335 tuning stops ST's automatic white balance from starting, so no white balance is applied), white balance presets on the tuning's own profiles, anti-flicker 50 Hz by default, Indoor or Outdoor, all through `set_image`; the ISP's numbers and the sensor's frame rate in `sitesentry.image` and the log | Built (9011), compiled, host tested (ST's own white balance and exposure code on the camera's own tuning) |
+| Bench, 1 Dec | (Corrected in 9013: not the bench camera's sensor) Automatic white balance works on the IMX335: the profile without a reference colour (D65) is left out of the list the automatic white balance is given (wb auto, built-in tunings only), so ST's code starts; presets and the custom tuning unchanged; `awb_ok` true, a plain log line if it ever fails | Built (9012), compiled, host tested (ST's own white balance run frame by frame on the camera's tuning) |
+| Lucas, 2 Dec | Recording mode (`set_record_mode`, `upload_recording`): on a detection the camera records to its SD card from 2 s before until 5 s after the last detection, at most 5 minutes a file, kept in a crash-safe index on the card with the oldest overwritten when full; a recording is uploaded (index first, plays on phones) only when someone plays it; `recordings_new`, `recordings_gone`, `sitesentry.sd`; and a check-in at once when mains power goes or comes back (decision 229) | Built (9013), compiled, host tested (FileX itself, FAT32 and exFAT, with power cuts at every sector write; recordings from a real H.264 stream checked with ffprobe and ffmpeg frame by frame and played in Chrome) |
+| Lucas, 2 Dec | The photo label is drawn on top of everything: the live stream's AI boxes stop at the top of the label's rows on every path (the camera draws no zone or grid); the band's size for the portal | Built (9013), compiled, host tested (the draw order on a synthetic frame) |
+| Bench, 1 Dec | Hang recovery: a supervisor, the only feeder of the hardware watchdog, restarts the camera cleanly when a key task stops making progress or no check-in is answered for 5 minutes with the network up, backing off so it cannot loop; a hang report in NVS sent once as `sitesentry.last_restart`, with unexpected resets (watchdog, brown-out, lock-up) from the reset flags; the ISP hot-swap no longer races the ISP's own algorithms | Built (9013), compiled, host tested (the rules, the back-off, the report) |
 | Lucas, 1 Dec | Instant wake (`set_wake`): a mains or solar camera keeps an MQTT-over-TLS connection to the portal's wake server; a message on its own topic means "check in now" and nothing else (`sitesentry.wake`) | Built (9008), compiled, host tested (the camera's own MQTT client and TLS code against mosquitto over TLS on the build computer) |
 
 The code is in `Custom/Services/SiteSentry/` (new files) with small, marked hooks in the webhook
@@ -105,9 +115,22 @@ service, the capture path (`system_service.c`), the upload queue and the service
   Its log line "Connecting to ..." now hides the stream key.
 
 - **Instant wake is off** (9008) until the portal sends `set_wake`: no connection is made.
-- **The colours are white balanced** (9012): `wb` stays `auto`, and on the IMX335 the automatic
-  white balance now starts (stock CamThink's never did, so the picture had the sensor's own warm
-  colours); anti-flicker is 50 Hz (9011). See "Automatic white balance fixed (9012)".
+- **Recording mode is off** (9013) until the portal sends `set_record_mode`: nothing is written to
+  the SD card and no `/rec` folder is made. A camera that had clips on is in mode `clips`.
+- **FileX's fault tolerance is on for every SD card** (9013): each change to the card's FAT and
+  folders is logged on the card first, so a power cut cannot leave the card unreadable (photos and
+  clips stored on the card included). The card gains one small log cluster; see "Recording mode
+  (9013)", writing.
+- **A check-in follows a power source change** (9013, decision 229), but only on a camera that
+  checks in at all (something turned on).
+- **Hang recovery is always on** (9013): a camera whose SiteSentry task, uploads, video stream,
+  network stack or wake loop stops making progress restarts itself (see "Hang recovery (9013)");
+  the 5 minute no-answer rule applies only once check-ins are on. After an unexpected restart the
+  next upload carries `sitesentry.last_restart`.
+- **The colours are white balanced** (9013 on the OS04C10, the bench camera's sensor; 9012 did this
+  only for the IMX335, which this build does not use): `wb` stays `auto`, and the automatic
+  white balance now runs (CamThink ship the OS04C10 tuning with it off and fixed daylight gains, so
+  indoor pictures came out warm); anti-flicker is 50 Hz (9011). See "Automatic white balance on the OS04C10 (9013)".
 
 No detect loop, no check-ins, no live view, no live video and no wake connection run until the
 portal turns them on.
@@ -152,6 +175,8 @@ Rules the camera keeps:
 | `set_clips` | `enabled` (required), `duration_s` 5 to 15 (10), `pre_s` 0 to 3 (2), `max_mb` 1 to 8 (4) (9004) | Turns alarm clips on or off, see [below](#alarm-clips). A field left out takes its default | a value outside its range; turning clips on while the camera acts on battery power ("the camera is on battery power, clips need mains power"); accepted on solar (9005), even with the battery low (clips then wait for 40%) |
 | `live_stream` | start: `url` (`rtmp://` or `rtmps://`, host and app), `key` (1 to 255 characters), `duration_s` 30 to 600 (120); or `stop: true` (9006) | Streams the camera's live video to that address until `duration_s` runs out or a stop arrives, see [below](#live-video-on-demand-9006). A new start replaces a running one and restarts the timer | the camera acts on battery, or is in Low power mode; the installer's own RTMP stream is running; a field outside its limits |
 | `set_image` | `wb` (`auto`, `warm`, `office`, `neutral`, `daylight`), `anti_flicker` (`off`, `50`, `60`), `scene` (`indoor`, `outdoor`), each optional, at least one (9011) | Sets the white balance preset, anti-flicker and the stock Indoor or Outdoor ISP mode, kept and applied live, see [below](#image-colour-and-exposure-9011). A field left out keeps the camera's value | a value not in its list; `max_exposure` (not built); `wb` or `anti_flicker` without `scene` while the installer's custom tuning is in use |
+| `set_record_mode` | `mode` (`off`, `clips`, `recording`; required), `pre_s` 0 to 3 (2), `post_s` 2 to 30 (5), `max_s` 30 to 600 (300) (9013) | Sets the mode, see [Recording mode](#recording-mode-9013). Recording turns clips off and back; kept across restarts | a value outside its range; clips or recording on battery; recording in Low power mode; recording with no card ("no SD card") or one that cannot be written ("no SD card: the card in the camera cannot be written") |
+| `upload_recording` | `recording_id` (required), `url` (https, required), `headers`, `expires_at`, `max_bytes` (9013) | Sends that recording from the SD card to the address, index first; the outcome is `recording_done` or `recording_failed` | a field that cannot be read; 4 uploads already waiting |
 | `set_wake` | `enabled` (required); with true: `host`, `port`, `username`, `password`, `topic` (9008) | Keeps the wake server's settings (the key in NVS) and holds an MQTT-over-TLS connection to it while on mains or solar in Full speed; a message on the topic means "check in now", see [below](#instant-wake-9008). `enabled: false` disconnects and forgets them | a field outside its limits; the key could not be saved. Accepted on battery (it then does not connect) |
 
 Examples, as the portal would send them:
@@ -173,7 +198,11 @@ Examples, as the portal would send them:
     "key": "cam-7f3a?user=cam&pass=<one-time token>", "duration_s": 120 },
   { "id": "c-13", "type": "set_wake", "enabled": true, "host": "video.unifiedsec.com.au",
     "port": 8883, "username": "<camera_id>", "password": "<wake key>", "topic": "ss/<camera_id>/wake" },
-  { "id": "c-14", "type": "set_image", "wb": "office", "anti_flicker": "50", "scene": "indoor" }
+  { "id": "c-14", "type": "set_image", "wb": "office", "anti_flicker": "50", "scene": "indoor" },
+  { "id": "c-15", "type": "set_record_mode", "mode": "recording", "pre_s": 2, "post_s": 5, "max_s": 300 },
+  { "id": "c-16", "type": "upload_recording", "recording_id": "20261202T031522Z_a3f10007",
+    "url": "https://<project>.supabase.co/storage/v1/object/upload/sign/recordings/...?token=...",
+    "headers": { "x-upsert": "true" }, "expires_at": 1796184922, "max_bytes": 167772160 }
 ] }
 ```
 
@@ -280,7 +309,9 @@ on; 9002 on), `osd_size` and `osd_live_view` (9003 on), `clips` (alarm clips are
 `wake` (9008 on: `off`, `connecting`, `connected` or `failed`) with `wake_reason` when failed (see
 [Instant wake](#instant-wake-9008)), `video_quality` and `video` (9010, see [Live video
 quality](#live-video-quality-9010)), `image` (9011, see [Image colour and
-exposure](#image-colour-and-exposure-9011)), and `live` and `safe_mode` when they apply. The block is
+exposure](#image-colour-and-exposure-9011)), `record_mode`, `recording`, `sd` and `recording_upload`
+(9013, see [Recording mode](#recording-mode-9013)), `last_restart` once after an unexpected restart
+(9013, see [Hang recovery](#hang-recovery-9013)), and `live` and `safe_mode` when they apply. The block is
 also sent while `live_stream` or `wake` is not `off`, while the camera runs (9010 and 9011), and once
 `set_video` or `set_image` changed a setting.
 For staff screens and the ingest log; nothing depends on it.
@@ -1707,7 +1738,14 @@ log line. The encoder itself, the restart and the real frame sizes need a camera
 
 ## Image colour and exposure (9011)
 
-**Bench, 1 Dec (9010, IMX335, an office under white LED panels, Image Management ISP mode
+> **Correction (9013): the bench camera and this build use the OmniVision OS04C10 sensor, not the
+> IMX335.** `Appli/Makefile` defines `USE_OS04C10_SENSOR`, so the tuning in force is CamThink's
+> `ISP_IQParamCacheInit_OS04C10` (`Appli/Core/Inc/isp_param_conf.h`, lines 260 to 342); the IMX335
+> table this section analyses is in the build but unused. The section is kept as written for the
+> record; what really happens on the bench camera, and the fix, are in "Automatic white balance on
+> the OS04C10 (9013)" below.
+
+**Bench, 1 Dec (9010, OS04C10 (9011 said IMX335, see the correction), an office under white LED panels, Image Management ISP mode
 "Indoor"):** the live video and photos have a strong warm yellow-orange cast ("the colour looks
 off", Lucas); the stream runs at 16 to 17 frames a second instead of 30 (`sitesentry.video.fps`);
 the corners are dark; "Outdoor" looks blurrier. 9011 reports what the ISP is doing, adds
@@ -1794,12 +1832,14 @@ has no reference colour"`, `"wb_gains": null`, `"ccm": false`.
 
 **Not the exposure.** From the code:
 
-- The IMX335 runs at a fixed 30 frames a second: `CAMERA_FPS` 30, the sensor's frame length (VMAX)
-  set once for 30 fps (`imx335.c`, 4500 lines), and nothing in the firmware changes it afterwards.
+- The sensor runs at a fixed 30 frames a second: `CAMERA_FPS` 30. On the bench camera's OS04C10 the
+  frame length (VTS) is set once to 3150 lines (`0x380E` and `0x380F` = `0x0C4E`, marked "30fps" in
+  `os04c10.c`), and `OS04C10_SetFramerate` does nothing (its body is commented out), so nothing changes
+  it afterwards. (9011 wrote this for the IMX335: 4500 lines, `imx335.c`; the conclusion is the same.)
 - ST's exposure control (`isp_ae_algo.c`) caps the exposure at the sensor's `exposure_max`, which
-  is **33,266 us** for the IMX335 at 30 fps (`imx335_reg.h`), inside one frame of 33,333 us; above
-  that it raises the gain instead (up to 72 dB). The driver would refuse a longer exposure anyway
-  (`IMX335_SetExposure` needs at least 9 lines of the 4500 left).
+  is **33,266 us** for the OS04C10 at 30 fps (`OS04C10_EXPOSURE_MAX`, `os04c10_reg.h`, reported by
+  `cmw_os04c10.c`; the IMX335's is the same figure), inside one frame of 33,333 us; above that it raises
+  the gain instead (up to 72 dB, `OS04C10_GAIN_MAX`).
 - **There is no frame-rate floor or "slow shutter" setting** in this ISP library: no setting lets the
   exposure control lengthen the frame, and none caps the exposure below `exposure_max` (the
   tuning's `sensorExposureStatic` only applies with exposure control off).
@@ -1973,6 +2013,13 @@ exposure control on the camera's tuning (never past one frame, whole flicker per
 
 ## Automatic white balance fixed (9012)
 
+> **Correction (9013): the bench camera and this build use the OmniVision OS04C10 sensor, not the
+> IMX335.** `Appli/Makefile` defines `USE_OS04C10_SENSOR`, so the tuning in force is CamThink's
+> `ISP_IQParamCacheInit_OS04C10` (`Appli/Core/Inc/isp_param_conf.h`, lines 260 to 342); the IMX335
+> table this section analyses is in the build but unused. The section is kept as written for the
+> record; what really happens on the bench camera, and the fix, are in "Automatic white balance on
+> the OS04C10 (9013)" below.
+
 **9012 lets the automatic white balance start, with no new colour numbers.** It is the change 9011
 proposed (above, "The fix"), and the default stays `wb` `auto`: with the fix, auto is the right
 default for new cameras. The manual presets are exactly as in 9011.
@@ -2098,6 +2145,524 @@ every profile and `daylight` is still D65; a custom tuning as saved is still ref
 `camera_fill_isp_iq_scene`, and both custom tuning paths (device service and quick snapshot) build
 their tuning without it. The ISP itself, the hot-swap and the colours need a camera (bench section W).
 
+## Automatic white balance on the OS04C10 (9013)
+
+**The bench camera's sensor is the OmniVision OS04C10, not the IMX335.** `Appli/Makefile` defines
+`USE_OS04C10_SENSOR`; the tuning in force is CamThink's `ISP_IQParamCacheInit_OS04C10`
+(`Appli/Core/Inc/isp_param_conf.h`, lines 260 to 342). 9011 and 9012 analysed and fixed CamThink's
+IMX335 table, which is in the build but unused, so on the bench they changed nothing for `auto`. From
+9013 `sitesentry.image.sensor` says which sensor the camera found.
+
+### What really happened on the bench (9010 to 9012)
+
+- **The automatic white balance is off in CamThink's OS04C10 tuning** (`AWBAlgo.enable` 0) and the
+  fixed gains are daylight's, D65: red 2.19, green 1.00, blue 1.45. Under the office's 4000 K LED panels
+  that gives the warm yellow-orange cast Lucas saw. 9011's `wb` `auto` changed nothing (the fork never
+  turned the algorithm on: `ss_image_overlay_iq` left it as the tuning had it), and 9012's fix (taking an
+  unmeasured profile out of the list) did not apply: the OS04C10 profiles all have reference colours.
+- **Even turned on, ST's `ISP_AWB_Init` would refuse the list**: CamThink lists the profiles coolest
+  first (D65 6500 K, TL84 3800 K, A 2500 K), so their red to blue ratios rise along the list; ST's code
+  needs them falling (warmest first).
+- **`sitesentry.image.wb_profile` was always null**: the gains read back from the ISP have been through
+  its registers (1/128 steps) and were compared with the tuning's exactly, so they never matched.
+- The host test reproduces the bench numbers on 9012's code: `wb` `auto` reported `"awb_enabled":
+  false`, `"wb_profile": null`, `"color_temp": 6500`, `"wb_gains": [2.19, 1, 1.45]`; `office` and
+  `neutral` both landed on TL84 (3800 K), the same white balance.
+
+### The fix (9013)
+
+- **`wb` `auto`** (built-in Indoor and Outdoor tunings only, as 9012): the unmeasured profiles are left
+  out (none on the OS04C10), the rest are put warmest first, the list is checked with ST's own
+  `ISP_AWB_Init` rules, and the automatic white balance is turned on (`ss_image_iq_awb_auto`). If the
+  list would still fail, nothing is changed and the reason is reported. The installer's custom tuning
+  is never touched (`test/image_sites.sh`). CamThink's own numbers are used as they are.
+- **The presets mix neighbouring profiles by mired** (the reciprocal colour temperature), gains and
+  matrix alike, so each preset is its own white balance: `warm` A+TL84 2850 K, `office` TL84+D65
+  4000 K, `neutral` TL84+D65 5000 K, `daylight` D65 6500 K.
+- **The report** compares the gains as the registers hold them, so `wb_profile` is named, for example
+  `TL84`, or `TL84+D65` for a mixed preset (in auto: the profile it sits on, `null` while it blends).
+
+Checked on the build computer (`awb`, 154 checks: ST's own `ISP_Algo_AWB_Process` frame by frame on
+the OS04C10 tuning with the ISP simulated): under the tuning's A, TL84 and D65 whites auto settles by
+frame 6 on 2500 K (gains 1.18, 1.00, 2.34), 3800 K (1.80, 1.00, 1.90) and 6500 K (2.19, 1.00, 1.45),
+with CamThink's own matrices; from every preset back to auto it settles by frame 6. The presets:
+
+| `wb` | Profiles | K | Gains R, G, B (as reported) |
+|---|---|---|---|
+| `warm` | A+TL84 | 2850 | 1.40, 1.00, 2.19 |
+| `office` | TL84+D65 | 4000 | 1.85, 1.00, 1.84 |
+| `neutral` | TL84+D65 | 5000 | 2.03, 1.00, 1.63 |
+| `daylight` | D65 | 6500 | 2.19, 1.00, 1.45 |
+
+Not checked without a camera: the colours themselves, ST's algorithm on the real statistics, and the
+hot-swap on the running ISP (bench section AA).
+
+## Recording mode (9013)
+
+**Lucas, 2 Dec** (the shared contract, `docs/PORTAL-CHANGES.md` section 19): each camera has a mode
+set by staff. **Clips** is 9004's alarm clip per detection, uploaded at once. **Recording** is new:
+on a detection of a person or vehicle the camera records to its SD card, from 2 s before, while
+anything is still detected, until a few seconds after, at most 5 minutes a file; nothing is
+uploaded unless someone asks to play a recording in the portal. **Off** is photos only. Alarms are
+the same in every mode: while armed, the burst's photos upload at once.
+
+### The command
+
+`set_record_mode` `{ "mode": "off" | "clips" | "recording", "pre_s": 0 to 3 (2), "post_s": 2 to 30
+(5), "max_s": 30 to 600 (300) }`, kept across restarts. `recording` turns clips off and `clips`
+turns recording off (the clip length and lead-in `set_clips` gave are kept). `set_clips`
+`enabled: true` (from the portal or the web page) also means mode `clips`; `enabled: false` sets
+`off` only from `clips`. A camera updated from 9012 with clips on starts in mode `clips`.
+
+Refused, with these words: on battery (after the power override; solar is fine) "the camera is on
+battery power, recording needs mains power"; in Low power mode "the camera is in low power mode, set
+Power mode to Full speed"; with no card "no SD card"; with a card that failed the camera's write check
+"no SD card: the card in the camera cannot be written". `off` is never refused. Once accepted the
+mode stays; if the power or the card changes later the camera pauses and says why
+(`sitesentry.recording.state`).
+
+### When it records
+
+The recorder follows detect mode's own results, so detect mode must be on (`set_detect`). It keeps
+recording **while armed** (no schedule counts as armed), or while disarmed when `record_while_disarmed`
+("Record during business hours") is ticked; on mains or solar, Full speed, not in safe mode, not
+while live snapshots run, not while a solar battery is low (the 9005 clips rule), and with a card
+that works.
+
+1. **Pre-roll.** While recording is wanted the camera follows the live view's H.264 stream (the video
+   hub, as clips do, label included) and keeps the last `pre_s` seconds in memory, always from a key
+   frame (one a second).
+2. **Start.** Every look of detect mode (a photo and an AI run, once a second) that sees a `person`,
+   `car`, `truck`, `bus`, `motorcycle` or `bicycle` at or above the confidence threshold is a
+   detection (`person`, or `vehicle` for the other five). The first one starts a recording at the
+   latest key frame at least `pre_s` before it: 2 to 3 s of lead-in.
+3. **Extend.** Every later detection moves the end. **During the cooldown after an alarm burst**
+   (`cooldown_s`, 30 s by default) detect mode does not look for alarms; in Recording mode it now
+   keeps looking every `interval_ms` anyway, but those looks are only for the recording: their
+   photos are never kept or uploaded (`PROBE_WATCH`), and the alarms' timing is unchanged.
+   DECISION: without them a person standing in view would be recorded for `post_s` after the first
+   burst and then not again until the cooldown ends.
+4. **Stop** with the first frame `post_s` after the last detection.
+5. **Cap and roll.** A file never passes `max_s`: at a key frame, when one more second would pass it,
+   the file is closed and the next one starts with that very frame (no gap, every file starts with a
+   key frame). The new file carries on the classes being seen. A file is also rolled before it
+   would pass 159 MB (never at 5 minutes and 4 Mbit/s), and when the encoder restarts with new
+   settings (`set_video`), since its parameter sets change.
+6. While the card is missing or failing, nothing is recorded (`no_card`, `card_error`).
+
+### The file on the card, and the upload
+
+DECISION: **on the card, the moov (index) goes at the end; the upload is made index first on the
+fly.** The ways to write a growing MP4 that were weighed:
+
+- **Index first on the card**: needs the whole index before the first byte, which only exists once
+  the recording ends. Writing it first means either holding the whole recording in memory (5 minutes
+  at 4 Mbit/s is 150 MB; the PSRAM pool is 52 MB) or rewriting the whole file on the card after it
+  ends to move the index to the front (150 MB read and written again per recording: card wear, a
+  minute of card time, and a second copy's worth of free space). Not done.
+- **Fragmented MP4** (moof and mdat every second): survives a power cut by itself, but a plain
+  `<video>` tag on iPhone Safari does not know the length or seek well in a progressive fragmented
+  file without an index of the fragments, and Chrome shows no duration until the end. Not done.
+- **Index at the end on the card, index first in the upload** (built): the card file is a standard
+  MP4 (`ftyp`, `mdat` written as frames come, `moov` appended when it closes) that plays on any
+  computer from the card. For playback the camera works out the moov for the upload's layout (the
+  same boxes; only the chunk offsets move by the moov's size), sends `ftyp` and `moov` from memory,
+  then the `mdat` bytes straight from the card, 8 KB at a time. Nothing is rewritten, the upload is
+  the card file's exact size, and phones get the index first, so they play at once and seek as it
+  downloads. Checked: Chrome seeks at once in the upload; in the card file it could not seek until
+  the whole file was loaded (moov at the end), which is why the upload is reordered.
+
+The muxer is 9004's (`ss_mp4.c`'s NAL parsing; new `ss_recmp4.c` for the growing file): H.264
+only, 4-byte NAL lengths, SPS and PPS in `avcC` (from the file's first key frame), frame times from
+when each frame arrived (90 kHz), every key frame listed for seeking, one chunk per second (per key
+frame). Files: `/rec/<UTC day>/<id>.mp4` and `<id>.idx` on the SD card, `id` as in the index
+(below). One file per recording, never split (the contract allowed splitting over about 60 MB;
+DECISION: not needed, one PUT streams any size, and one file per recording keeps playback simple);
+the most a file can be is 160 MiB, so the portal's `max_bytes` and its bucket limit must allow
+167,772,160 bytes.
+
+### Writing
+
+- **A bounded queue and a writer task.** The encoder's thread only copies each frame into the
+  recorder's queue (8 MB of PSRAM: the pre-roll and the frames waiting for the card) and returns;
+  the gate only notes a detection. A writer task at low priority (above uploads and clips, below the
+  SiteSentry task, detection and the encoder) takes the frames, converts them to MP4 samples into a
+  384 KB staging buffer and writes. 8 MB is 32 s at `standard` and 16 s at `hd` of slack for a card
+  that stalls (SD cards pause for their own housekeeping, sometimes for hundreds of milliseconds).
+  If the queue is full anyway, new frames are dropped up to the next key frame (so the file stays
+  decodable; the picture holds still across the gap), counted in `sitesentry.recording.dropped_frames`.
+  Neither the encoder nor detection ever waits for the card (`test/rec_sites.sh` checks the code).
+- **Large aligned writes.** Writes are whole multiples of 32 KB (sector aligned from the start of
+  the file), at least once 256 KB is staged and also once a second (so a quiet scene's low bit rate
+  reaches the card within a second). FileX hands whole sectors to the card with no read-modify-write,
+  and CamThink's SD layer flushes the file system once per write, not per frame: about one write a
+  second at `standard`. Measured on the build computer: a 30 s recording in 30 writes.
+- **The card's own structure survives a power cut: FileX's fault tolerance (new in 9013, for
+  every file on the card).** The power cut test found that FileX as CamThink ships it is not safe
+  on FAT32: its flush writes a file's directory entry before the FAT (a cut between the two left a
+  size running past the cluster chain), and a directory growing into a new cluster could be left
+  with a long file name running past its last cluster, so the whole day's folder could no longer be
+  read (FileX's own media check could not repair it, and the camera would have shown the card as
+  failing until it was formatted). With nothing changed, FileX's media check found the card damaged
+  after almost every cut on exFAT too (lost clusters, wrong sizes), harmless to a recording but
+  space lost each time. DECISION: the camera turns on FileX's fault tolerance
+  (`FX_ENABLE_FAULT_TOLERANT`, `sd_file.c`) on every card it opens: each change to the FAT, the
+  exFAT bitmap and the directories is written to a small log on the card first (one cluster, noted
+  in the boot sector, the exFAT boot checksum kept right) and opening the card finishes or undoes
+  whichever change a cut interrupted. With it, after every cut tested, FileX's media check finds
+  the card whole on FAT32 and exFAT. File data is not logged (the side file says what reached the
+  card). The cost is a few more small writes per file change: a 30 s recording takes 9,556 sector
+  writes on FAT32 where it took about 10,500 with the cluster reservation it replaces, and 8,712 on
+  exFAT. A computer reading the card sees one cluster in use by no file (the log); its disk check
+  may offer to free it, which is harmless (the camera makes a new one).
+- **A bug in FileX fixed.** With the fault tolerance on, FileX 6.4.0 lost one cluster on every
+  delete of a contiguous exFAT file (`fx_file_delete.c` gave the end of the cluster run one short;
+  `fx_file_extended_truncate_release.c` has it right): 200 deletes lost 200 clusters, and on a
+  128 GB card (128 KB clusters) the ring overwrite would have lost 256 KB per recording removed.
+  Fixed in the fork's copy of FileX (marked SiteSentry fork); the test makes and removes a file 200
+  times and checks every byte comes back, and fails without the fix.
+- **Crash safety.** Beside each .mp4 the side file (.idx) gets a 512 byte header (size, start, SPS,
+  PPS) and 8 bytes per frame (size, key frame, time) and per change of classes, appended after each
+  data write, describing only frames already wholly on the card. While recording, the .mp4's `mdat`
+  has size 0 ("to the end of the file") and no moov. At the next start, or when the card is put back,
+  the camera finishes every recording its journal says is still open: it reads the side file, keeps
+  every frame wholly on the card, appends the moov and sets the `mdat` size (a part frame at the cut
+  stays inside the `mdat`, unused). The recording then plays up to the cut and is reported with
+  `cut_short: true`. A recording cut before any frame reached the card is removed and reported gone.
+  A cut while it was being closed is found whole or finished the same way.
+
+**Power cuts, checked on the build computer** (`test/recfs_test.c`): the camera's own FileX on a RAM
+disk formatted FAT32 and exFAT, a power cut simulated by copying the disk as it was after exactly N
+sector writes (part way through a multi-sector write too), then the camera starting on that copy.
+241 cuts spread over a 15 s recording on each file system (and one run with a cut at every single
+sector write: see "Checked on the build computer"): FileX's own media check finds the card whole,
+the recording is either whole, recovered with every frame byte-for-byte as recorded, or reported
+gone, never left half done; a second start finds nothing more to do; and the card takes new
+recordings, after which the media check again finds it whole.
+At most 40 frames (1.3 s) of what the camera had handed to the writer were lost at a cut, at the
+test's bit rate; at the camera's 2 Mbit/s about a second.
+
+### The index on the card
+
+DECISION: the card holds its own index, `/rec/index.log`, a journal of 64 byte records with a CRC
+each, only appended: OPEN (before a recording's first byte), CLOSE (its facts), GONE, and the
+portal's acknowledgements. Read back at every start and whenever a card is put in; a damaged
+record is skipped; rewritten in one go (to `index.tmp`, then renamed over the old one) when it holds
+twice what it describes or was damaged. A cut while rewriting leaves the old journal or the new one:
+tested at every sector write of a rewrite. In memory each recording takes 24 bytes (32,768 at most,
+768 KB; past that the oldest is overwritten). A recording's id is its start and a counter:
+`20261202T031522Z_a3f10007` (start in UTC, a random 4 hex tag per camera start-up, a 4 digit counter),
+or `00000000T000000Z_...` with `start` null when the camera's clock was not set.
+
+**Card swaps.** Each card has its own random id (the journal's first record). When the camera sees
+another card than the one in it before, every recording of the old card is reported gone (from
+memory: not kept across a restart), and when a card is not the one the camera used last (kept on
+flash, `/ssrec.json`), all its recordings are listed new again (the portal upserts by id). Put the
+first card back and its recordings come back. A card from another camera is used as it is
+(Known limits).
+
+### When the card is full
+
+DECISION: keep 5% of the card free (Lucas's brief; at least 64 MB) plus room for one more file
+(160 MB). Before each file starts, and every 16 MB while it is written, the oldest recordings are
+removed until that much is free, never the one being uploaded and never an open one; each is
+reported in `recordings_gone`. Then `sd.status` reads `full_cycling` ("The card is full. The oldest
+recordings are being replaced by new ones."). If nothing of the camera's own is left to remove (the
+card is full of other files), recording stops with `error` and says so. On a 128 GB card that leaves
+about 121 GB for recordings: about 134 hours of recording at `standard`, so on a site where someone
+is in view an hour a day, four months.
+
+### FAT32 and exFAT on the 128 GB card
+
+The file system is Microsoft's FileX 6.4.0 (`Middlewares/ST/filex`), built **with exFAT**
+(`-DFX_ENABLE_EXFAT=1` in `Appli/Makefile`). The camera mounts FAT12, FAT16, FAT32 and exFAT;
+formatting from the camera's web page always makes exFAT (one FAT, 128 KB clusters). A 128 GB
+card is SDXC and comes formatted exFAT, so it works as it is.
+
+| | FAT32 | exFAT |
+|---|---|---|
+| Largest file | 4 GiB less one byte (FileX refuses a write past it, `fx_file_write.c`; the directory entry holds 32 bits) | no practical limit (64-bit sizes) |
+| Largest card | 2 TiB (FileX's FAT32 format takes a 32-bit sector count; the camera's card info adds up in 32-bit KB, 4 TiB) | 2 TiB on this camera (the SD driver's 32-bit block count), the SDXC limit |
+| A recording (160 MiB at most) | fits | fits |
+
+Both were tested on the build computer (above). The camera reports which one in `sd.fs`.
+
+### The card's health (`sitesentry.sd`)
+
+`status`: `ok`; `missing` (no card); `error` (it cannot be read, a write failed, or it is full of
+other files); `read_only` (it reads but a 32 KB file cannot be written and read back: a worn out card
+goes read only at the end of its life); `full_cycling` (above). The camera writes and reads back a
+32 KB probe file in `/rec` when a card is mounted in Recording mode (or has recordings), and again
+once a minute while it is in `error` or `read_only`, so a card that recovers is used again. Plain
+words for staff in `reason`. `size_mb`, `free_mb`, `fs`, `oldest`, `newest` (the span kept:
+"from Mon 3pm to now") and `count`. A card that never held recordings and a camera not in Recording
+mode is left alone: no `/rec` folder is made.
+
+### Playback (`upload_recording`)
+
+The portal gives a one-time Storage upload address, as for clips. **The recording goes in
+`recording_id`**, not `id` (in the commands list `id` is the command's own id). The command is
+acknowledged when taken, and always ends in one `recording_done` or `recording_failed` for that
+recording and command. Up to 4 wait at a time, sent one at a time in order. The PUT, TLS, header
+rules and the pause for an alarm burst are the clips' (9004). The upload's SHA-256 is worked out as
+it is sent. No answer: the same address again from the start (DECISION: simpler than resuming part
+way, and Storage keeps nothing of a PUT that did not finish) after 15 s, 30 s, 1, 2, 4, then every
+5 minutes, until 30 s before `expires_at`. Refused by Storage: `refused` (or `too_big` for 413), and
+the portal asks again. A recording overwritten, lost or on a card that is not in: `gone` (or
+`no_card`). Progress: a check-in as it starts, then `sitesentry.recording_upload` (`sent_bytes`,
+`total_bytes`) in every check-in.
+
+### What uploads and check-ins carry
+
+`recordings_new` (closed recordings not yet acknowledged, newest first, 50 at most, until an upload
+carrying them is answered 2xx), `recordings_gone` (ids, the same rules), `recording_done` and
+`recording_failed` (up to 4), and in `sitesentry`: `record_mode`, `recording` (`state`, `pre_s`,
+`post_s`, `max_s`, `dropped_frames`, `recorded`, `memory_kb`), `sd` and `recording_upload`. The exact
+fields are in `docs/PORTAL-CHANGES.md` section 19. **A check-in is sent within a second when a
+recording closes**, at most one every 10 s for this reason, and when a card is put in or taken out.
+
+### Power source check-in (decision 229)
+
+Every 2 seconds the SiteSentry task reads the hardware's power source (`power_detected`: the U0
+"USB in" flag). When it changes between mains and battery, and the next reading agrees, the camera
+checks in at once (at most once every 30 s for this reason), so the portal sees a mains cut within
+about 5 s instead of at the next battery-interval check-in (up to 30 minutes). Detect mode, clips and
+recording follow the change at once. It needs the camera awake (Full speed), which a mains camera
+is; a camera with no battery simply goes off.
+
+### Memory, heat and the card
+
+| What | Where | Size |
+|---|---|---|
+| The queue (pre-roll and frames waiting for the card) | PSRAM pool, only in Recording mode | 8 MB (halved down to 2 MB if the pool cannot spare it; `memory_kb`) |
+| Its frame table, the staging buffer, the open file's frame list | PSRAM pool, only in Recording mode | 32 KB, 384 KB, `max_s` x 40 x 8 bytes (96 KB at 300 s) |
+| The index | PSRAM pool, grown as needed | 24 bytes a recording, 768 KB at most |
+| An upload | PSRAM pool, while it runs | about 16 bytes a frame (150 KB for 5 minutes) |
+| Task stacks, scratch, the 4 upload requests and results | fixed, PSRAM | 77 KB (the PSRAM section is 58,620,480 bytes, was 58,541,824) |
+
+The clips' 4 MB rolling buffer is not taken in Recording mode (the modes are exclusive), so Recording
+mode costs about 4.6 MB more of the 52 MB pool than clips, alongside the encoder (about 2 MB), pipe
+1's frames (5.5 MB) and, while live video runs, the RTMP queue (6 MB). Everything goes back 10 s after
+the mode is turned off and the queue is written. Heat and power: the video pipeline runs while the
+site is armed, as with clips' lead-in, and the AI looks continue through the cooldown (the same as
+looking for alarms the rest of the time); the card adds about 0.25 MB/s of writes while recording
+(0.5 at `hd`). Bench step 178 is a 24 hour soak. Card wear: at `standard` about 0.9 GB an hour of
+recording, one write a second; a 128 GB high endurance card is rated for tens of thousands of hours
+of continuous recording.
+
+### On the camera's web page
+
+Read only for now: `GET /api/v1/sitesentry/settings` has a `record` block (the same as
+`sitesentry`'s `record_mode`, `recording` and `sd`). The page itself is unchanged (no new web
+package). The Alarm clips switch still works: on switches to clips mode.
+
+### The camera's log
+
+- "SiteSentry: record mode recording (2s before, 5s after, files up to 300s)"
+- "SiteSentry recording: SD card known 5b0c21a7, 412 recordings (9830 MB); 1 finished after a cut, 0 whole, 0 dropped"
+- "SiteSentry recording: 8192 KB for the pre-roll and write queue, 512 KB for the writer (PSRAM pool N KB used of M KB)"
+- "SiteSentry recording: detection, recording from the pre-roll", "SiteSentry recording 20261202T031522Z_a3f10007 started"
+- "SiteSentry recording 20261202T031522Z_a3f10007: 1261 frames, 42033 ms, 10511622 bytes, 43 writes, closed in N ms"
+- "SiteSentry recording: 3 oldest recordings overwritten to make room", "... no SD card", "... the SD card failed its check (read_only)", "... the SD card works again"
+- "SiteSentry recording 2026...: upload asked for", "...: N bytes in N ms", "... not uploaded: gone (the camera no longer has this recording)"
+- "SiteSentry: power now battery, checking in at once"
+
+### Checked on the build computer
+
+`make -C Custom/Services/SiteSentry/test` runs `rec`, `recfs`, `recmp4` and `recsites`:
+
+- **`rec`** (1264 checks): `set_record_mode` and `upload_recording` (fields, limits, every refusal's
+  words, in a reply), mode switching (clips, recording, off, `set_clips`, start-up), when recording
+  is wanted and every `state`; the recorder: pre-roll from a key frame, start, extend, stop `post_s`
+  after the last detection, the cap and roll with no gap, the size limit, new parameter sets, no
+  pre-roll, a writer that falls behind (frames dropped to the next key frame, counted, the file goes
+  on), not wanted any more, the stream stopping, a second recording behind an unwritten first; the
+  check-in rules (a closed recording, the power watch with its confirmation and rate limit); the moov
+  in both layouts, the side file and damage to it; ids, paths, the journal records, `recordings_new`
+  and `recordings_gone` and their confirmation, the index's limit.
+- **`recfs`** (164 checks) on FileX itself (built with the fault tolerance on, as the camera; `RECFS_NO_FT=1` leaves it off to show why it is on), FAT32 and exFAT: a 30 s recording (whole 32 KB writes,
+  the card file `ftyp mdat moov` holding exactly the frames, the side file, the upload `ftyp moov
+  mdat` with the same frames, the journal); the power cuts above; the journal surviving restarts,
+  its rewrite, a cut at every sector write of the rewrite, a damaged record; the card full (60
+  recordings on a 64 MB card: the oldest go first, the free space is kept, the one being uploaded is
+  never removed, a card full of other files is said so, FileX's media check finds no cluster lost,
+  and a file made and removed 200 times gives every cluster back); the card check (good, read only, failing);
+  a write failing mid-recording (what reached the card is kept); card swaps.
+- **`recmp4`**: a 60 s H.264 stream shaped like the camera's (1280x720, 30 fps, baseline, an IDR
+  every second, 2 Mbit/s) through the camera's recorder and writer onto exFAT: someone in view from
+  8 s to 44 s with a 30 s cap gives a 30.0 s file (900 frames) and a 12.5 s file (375 frames, the
+  roll with no frame lost), and a third recording cut by a power cut 4 s in is recovered with 3.0 s.
+  ffprobe reads all six files (card and upload of each) as h264 1280x720 with the right frame count,
+  length and box order, ffmpeg decodes each with no errors, and every frame of each is exactly the
+  source's frame. They were also played to the end in Chrome (headless, plain `<video>` tag), with
+  seeks to 60% and 25%: every upload seeked at once.
+- **`recsites`**: the encoder's callback and the gate's calls never touch the card, the index lock
+  or the network, and wait at most 20 and 50 ms for the queue.
+
+Not checked without a camera: the camera's own encoder output in the recorder, the real card's speed
+and stalls, the video hub with the recorder subscribed for hours, the PSRAM pool's real headroom,
+heat, Safari on an iPhone, the real Supabase PUT of a big file over 4G, and the hardware's power
+reading on a mains cut. All are in bench section X.
+
+## The label on top of the AI boxes (9013)
+
+**Lucas, 2 Dec:** "configure so the OSD overlay sits on top of everything, e.g. person detected box,
+intrusion zone grid."
+
+- **What draws on a frame.** The photo label (the fork's, `ss_osd_*`), and the stock AI boxes and
+  their captions (`ai_draw_service.c`, through the DMA2D), which the camera node draws on the live
+  stream when the AI and "overlay results" are on. **The camera draws no zone or grid** (nothing in
+  the stock or fork code draws one). Photos get no boxes (the capture path draws only the label, and
+  holds the frame while it encodes); the AI's own frames (pipe 2) get neither.
+- **What was wrong.** On the live stream (and so the web page's live view, RTSP, RTMP, clips and
+  recordings, which all take that stream) the label was already drawn after the boxes. But a frame a
+  photo had labelled first is not labelled again (the label is blended, so twice would darken it:
+  the frame-id rule of 9003), and the boxes were then drawn over that photo's label.
+- **The fix.** Just before the boxes, the camera keeps a copy of the label's rows (from `bar_y` to the
+  bottom, the whole width), and puts them back just after; then the label is drawn as before (or
+  skipped when a photo drew it). The boxes stop at the top of the label's rows and the label is
+  exactly as drawn, on every path. DECISION: rows rather than clipping the boxes, because CamThink's
+  drawer has no clip and the boxes are drawn by the DMA2D; the cost is one copy each way of the band
+  (26 to 48 rows at 1280 x 720: 67 to 123 KB), only on frames with boxes, in the camera node's
+  thread; the frame-id rules are unchanged.
+- **The band**: at 1280 x 720 rows 694 to 719 (`small`), 685 to 719 (`medium`), 672 to 719 (`large`);
+  the other sizes are in `docs/PORTAL-CHANGES.md` section 21, so the portal stops its own boxes and
+  zones there too.
+- **Checked on the build computer** (`osdorder`, 24 checks): on a synthetic 1280 x 720 frame with the
+  camera's own label code at each size, boxes overlapping the band (one through the bottom, one
+  straddling its top) leave the band's pixels exactly as the label drew them, on a frame the live
+  path labels and on one a photo labelled first; the boxes remain above the band; and without the
+  copy the boxes do cover a photo's label (the old behaviour).
+
+## Hang recovery (9013)
+
+**Bench, 1 Dec**: the camera, on us-v4.3.1-10, froze after 4156 s of uptime (last check-in
+21:56:53 UTC). Wi-Fi was strong (-35 dBm) to the end, no command was pending, no live video ran,
+detect mode was on and the clips' pre-roll probably running. It never checked in again and never
+restarted by itself; Lucas power cycled it about 70 minutes later.
+
+### What was there, and why it did not fire
+
+- **The hardware watchdog (IWDG)** is on: CamThink's `wdgTask` (`Custom/Hal/wdg.c`) starts it at
+  boot with a 16 s timeout (`Appli/Core/Src/iwdg.c`: 32 kHz / 256, reload 2048) and refreshes it
+  **every second, unconditionally**, at real-time priority during start-up and Normal afterwards
+  (`main.c`). The flash erase loop (`storage.c`) also refreshes it.
+- So the IWDG only fires when the scheduler itself stops (a hard fault, whose handler waits
+  forever; interrupts off for 16 s; a higher priority task spinning). A task that is blocked for
+  ever (a deadlock, a wait with no time-out, a driver that never answers) leaves `wdgTask` running
+  and feeding: the camera stays "alive" and useless. That is what the bench saw: nothing supervised
+  whether the camera was doing its job. There was no other software supervision (the start-up guard
+  only counts restarts).
+
+### What 9013 adds
+
+A **supervisor task** (`ss_super_glue.c`, high priority, once a second). From the moment the
+SiteSentry service starts it is the only feeder of the IWDG (`wdgTask` keeps feeding only during
+start-up, and its console `wdg stop` still works). It feeds only while every watched task makes
+progress, and restarts the camera cleanly (as the `reboot` command does: through the U0, then a
+system reset) with a hang report kept in NVS when:
+
+**(a) a watched task stops making progress.** Each task reports a heartbeat (a 32-bit store, no
+lock); a task that is idle, waiting for work, is not watched; a busy one, or a stream that should be
+running, is.
+
+| Watched | Progress is | Watched while | Limit | Why that long |
+|---|---|---|---|---|
+| `sitesentry` (detect loop, check-ins) | each pass of its loop | always | 180 s | its longest legal wait is a capture command (3 photos, up to about 50 s) or a check-in (30 s time-out) plus a burst; 180 s leaves a wide margin |
+| `webhook` (uploads and check-ins) | an upload or check-in finishing | one is being sent | 180 s | HTTP time-out 15 s per step, a 10 s wait for the network, a TLS handshake over 4G; the clips and recordings PUTs are their own tasks and not limited |
+| `video_clips`, `video_recording` (the camera and encoder) | an encoded frame arriving | the clips' pre-roll or the recorder follows the stream | 60 s | 30 frames a second; a `set_video` restart takes well under a second and a stream start a few seconds |
+| `network` (lwIP's tcpip thread) | a probe posted to the tcpip thread every 10 s is run | the link is up | 60 s | a stuck network stack or a driver holding the lwIP core lock; six missed probes |
+| `wake` (instant wake loop) | each pass of its loop (every 250 ms) | the wake task runs | 120 s | CamThink's MQTT client waits without a time-out for its task to stop (`ms_mqtt_client_stop`, below); a connect try takes at most about 30 s |
+
+**(b) no answer for 5 minutes.** Check-ins on, the network reporting a link (Wi-Fi, 4G or
+Ethernet up), and no upload or check-in answered 2xx for 5 minutes (counted from the later of: the
+start, check-ins coming on, the link coming up, the last answer). A camera whose link is down is
+never restarted for this: the fault is the network's.
+
+**No restart loop.** The supervisor counts its restarts in a row (in NVS): (b) waits 5, then 15, then
+45 minutes, and after three restarts in a row it is off until the portal answers again; (a)'s limits
+double after two and are four times as long after three. The count goes back to 0 once the camera
+has been up 30 minutes and the portal has answered (or nothing asks it to). The start-up guard works
+alongside: three starts in a row that did not last 10 minutes turn detect mode and check-ins off
+(`safe_mode`), and with check-ins off (b) does not apply. Checked on the build computer: a portal
+that stays down a whole day gives exactly three restarts.
+
+**Firmware updates.** While the web page's firmware update runs (`ota_is_upload_in_progress`),
+nothing is judged: it stops the camera and keeps the processor busy writing flash.
+
+**The last resort.** If the supervisor itself stops (or the processor stops in a fault), nothing
+feeds the IWDG and the hardware restarts the camera 16 s later. The flash erase loop's own refresh
+is kept: an erase holds the processor with preemption off and is bounded by the erase itself.
+
+### The hang report
+
+Written to NVS (`ss_hang`, 168 bytes with a CRC; NVS keeps the old value whole if the write is cut)
+just before the restart: the reason, which task stalled and for how long, the uptime, the free
+internal RAM and PSRAM pool, the lowest free stack ever (ThreadX's high-water mark) of
+`sitesentry`, `webhook_push`, `ss_clip`, `ss_rec`, `ss_recup`, `ss_wake`, `encTask` and
+`tcpip_thread`, the last check-in's result and age, and whether the encoder was delivering, clips,
+live video, instant wake and the recorder's states. It is sent once, in the first upload or check-in
+after the start, as `sitesentry.last_restart` (`reason`, `at_uptime_s`, `detail`), and cleared once
+an upload carrying it is answered 2xx:
+
+```json
+"last_restart": { "reason": "task_stalled", "at_uptime_s": 4337,
+  "detail": "webhook made no progress for 181 s; restart 1 in a row; free: RAM 123 KB, PSRAM 31744 KB; stack free low marks: sitesentry 9300 webhook_push 1200; last check-in not answered 190 s before; encoder running, clips on, live off, wake connected, recorder off" }
+```
+
+With no report, an **unexpected reset** is reported from the processor's reset flags (`main.c` now
+hands them over and clears them at every start, so each start shows only its own cause; stock
+cleared them only after a watchdog reset): `watchdog` (the IWDG: the supervisor stopped, or a hard
+fault, whose handler waits for the IWDG), `brownout`, `lockup` (CPU lock-up), with `at_uptime_s`
+null. A power cut, the reset pin, the `reboot` command and waking from low power are not reported.
+Reasons from the supervisor: `task_stalled`, `no_checkin`, and `test` (the bench's console command).
+
+### Looking for the cause of the 1 Dec freeze
+
+There is no log from the frozen camera, so the cause is not proven. The paths changed in 9008 to
+9012 were read for anything that can block forever:
+
+- **A real bug, fixed: the ISP hot-swap raced the ISP's own algorithms.** CamThink's
+  `CAM_CMD_APPLY_ISP_IQ` (`camera.c`) says "Mutex is already held, serializing against
+  cameraProcess/ISP background processing", but `cameraProcess` never takes that mutex (the lock
+  around `CMW_CAMERA_Run` is commented out). So a change of anti-flicker or ISP mode on the stock
+  web page, or `set_image` (9011, 9012: which also replaces the white balance profile list and
+  restarts the automatic white balance), rewrote the tuning cache and the ISP's blocks while ST's
+  automatic white balance and exposure were part way through a frame on another thread. 9013 adds
+  an ISP lock taken around `CMW_CAMERA_Run` (and the 9011 frame hook) and around the hot-swap; the
+  order is always the camera mutex, then the ISP lock (`cameraProcess` takes only the ISP lock), so
+  it cannot deadlock. Whether this caused the freeze is not known: Lucas may have changed
+  anti-flicker or the ISP mode on the stock page around then, which fits.
+- **Instant wake (9008):** CamThink's `ms_mqtt_client_stop` closes the TLS connection under the
+  client's own task and then waits for that task with no time-out (`portMAX_DELAY`). If the client
+  task is stuck, the wake task stops with it. The wake task holds no lock anyone else needs, so this
+  would not stop check-ins; it is now watched (120 s). Not changed in CamThink's client.
+- **The encoder (9010):** the encode runs under `hw_mtx` with the hardware's own time-out
+  (`H264ENC_HW_TIMEOUT`); `sitesentry.video` waits at most 200 ms for it; the quality restart and
+  the QP ladder run inside the same lock. Two failed restarts leave the encoder failing every frame
+  (no frames, no hang): now the video heartbeat restarts the camera after 60 s.
+- **Lock order `hw_mtx` and `state_mtx`:** never nested (each is released before the other is
+  taken), in `encProcess`, `enc_start`, `enc_stop` and the report. No inversion.
+- **The clips' pre-roll (9004):** the encoder's callback waits at most 20 ms for the clip lock; the
+  clip task never holds it across file or network calls; the webhook task takes it with no other
+  lock held. No inversion found.
+- **Reads without a lock:** `sitesentry.image` (9011) reads the ISP's state from the webhook task
+  with no lock: torn numbers are possible, a hang is not.
+
+### Memory and size
+
+The supervisor's stack is 4 KB in PSRAM; the report and its buffers about 1 KB. Code: about 8 KB.
+
+### Checked on the build computer
+
+`super` (51 checks): each watched task and its limit, idle tasks not watched, a stream starting,
+the clock wrapping, the bench freeze replayed (the SiteSentry task stops at 4156 s: a restart at
+4337 s); (b) with the link up and down, check-ins off, the back-off (5, 15, 45 minutes, then off; a
+day without the portal gives three restarts); the report written and read back, a damaged or
+cleared one refused, the detail line, `last_restart` and the reset flags. Not checked without a
+camera: the IWDG, the restart through the U0, NVS, ThreadX's stack marks, the tcpip probe (bench
+section Y).
+
 ## What the camera stores
 
 One file on the camera's internal flash, `/sitesentry.json`, written only when something
@@ -2113,10 +2678,15 @@ changes (a command arrives or is reported), never on a timer:
   "power": { "power": "mains" },
   "clips": { "enabled": true, "duration_s": 10, "pre_s": 2, "max_mb": 4 },
   "video": { "quality": "hd" },
+  "record": { "mode": "recording", "pre_s": 2, "post_s": 5, "max_s": 300 },
   "guard_starts": 0 }
 ```
 
 Alarm clips (9004) are kept in `/clips/` on the SD card or flash, see [Alarm clips](#alarm-clips).
+Recordings (9013) are kept on the SD card only, in `/rec/` (the journal `index.log` and a folder per
+UTC day holding each recording's `.mp4` and `.idx`), see [Recording mode](#recording-mode-9013); the
+id of the card used last is in `/ssrec.json` on the flash. Hang recovery (9013) keeps its last report (`ss_hang`) and its
+restarts in a row (`ss_supk`) in NVS.
 The live video address and stream key (9006) are never stored: they live in memory for one stream.
 Instant wake (9008) keeps `"wake": { "enabled", "host", "port", "username", "topic" }` here, and its
 key in the camera's NVS beside the webhook secret (`ss_wake_key`), never in this file.
@@ -2750,6 +3320,9 @@ red, green and blue object, in the middle of the picture; the lights as they nor
 mode Indoor, Grayscale off, the office under the white LED panels, the white paper and the coloured
 objects in the middle of the picture)
 
+> 9013: sections V and W expect the IMX335 table's numbers; the bench camera is an OS04C10. For the
+> white balance numbers use section AA; V's anti-flicker, scene and frame rate steps stand.
+
 157. **Before loading 9012**: set the camera to `wb` `auto` (`set_image`), start live video and take a
      screenshot with the paper in view (the 9011 picture: yellow-orange). Keep it and step 146's
      `office` screenshot for the comparison.
@@ -2794,6 +3367,143 @@ objects in the middle of the picture)
 167. Leave the camera on `wb` `auto` with anti-flicker 50 if step 160 looked right; if `office` looked
      clearly better, leave it on `office` and note why for Lucas.
 
+**X. Recording mode (9013)** (bench camera on mains with Power source Mains, Full speed, detect mode
+on, check-ins every 10 s, instant wake on, the site armed unless a step says otherwise; the 128 GB
+high-endurance card as bought. The portal's side may not be built yet: then send the commands by
+hand in a reply and read the camera's uploads in the ingest log.)
+
+168. **The card**: send `set_record_mode` `{ "mode": "recording" }`: acknowledged. Within a few
+     seconds a check-in has `sitesentry.record_mode` `recording`, `recording.state` `waiting`,
+     `sd.status` `ok`, `fs` `exFAT`, `size_mb` about 121,000, `count` 0. The log has "SD card new"
+     and the memory line (8192 KB, and how full the PSRAM pool is: note it).
+169. **Refusals**: Power source Battery, send it again: refused "the camera is on battery power,
+     recording needs mains power" (and `state` `paused_on_battery` meanwhile). Back to Mains. Take
+     the card out: `sd.status` `missing` within about 2 s (a check-in), and `set_record_mode` is
+     refused "no SD card". Card back in: `ok` again.
+170. **Walking past**: walk through the view for about 10 s and out. The alarm burst uploads as
+     before. Log: "recording ... started", then about 5 s after you left "... closed", and within a
+     second a check-in with one `recordings_new` entry: `duration_ms` about 2 to 3 s plus your time in
+     view plus 5 s, `classes` `["person"]`, `peak_confidence`, `bytes` about 0.25 MB a second.
+171. **Staying in view**: stand in view, moving a little, for 90 s (past the 30 s cooldown). One
+     recording covers the whole time (not three), the alarm bursts still come every 30 s, and
+     `dropped_frames` stays 0. Drive or push a vehicle through: `classes` has `vehicle`.
+172. **The cap**: with `max_s` 60 (send it), stay in view 2.5 minutes: three files, the first two
+     60.0 s (within a second), each starting where the last ended (their `start` 60 s apart). Put
+     `max_s` back to 300.
+173. **The index**: the recordings are in the portal's timeline (or in the check-ins); once
+     acknowledged they are not sent again; `sd.oldest`, `newest` and `count` move.
+174. **Playback**: press play in the portal (or send `upload_recording` with a signed address):
+     acknowledged, a check-in with `recording_upload` (`total_bytes` equal to the entry's `bytes`),
+     `sent_bytes` growing in the next check-ins, then `recording_done` with the same `bytes` and a
+     `sha256` that matches the stored object (download it, `sha256sum`). Play it on an iPhone in
+     Safari and on Android in Chrome: it starts within a couple of seconds, seeks, and the label's
+     time matches `start`. Note how long the upload took over 4G and its size.
+175. **Playing while recording**: start a playback of a long recording and walk in view while it
+     uploads: the new recording is made (`dropped_frames` 0), the alarm photos go first (the upload
+     may pause, "gave way" in the log), and the playback finishes.
+176. **A recording that is not there**: send `upload_recording` with a made-up id
+     `20260101T000000Z_00000000`: acknowledged, then `recording_failed` `gone`.
+177. **The card on a computer**: after a recording has closed, take the card out and read it on a
+     computer: `/rec/<day>/<id>.mp4` plays in VLC (index at the end). The computer's disk check
+     (Windows "Scan and fix", macOS First Aid) may report one cluster used by no file: that is
+     FileX's fault tolerance log, let it be (or let it free it; the camera makes a new one). Put it
+     back: "SD card known", nothing listed gone or new again, no "SD fault tolerance not on" line in
+     the log.
+178. **24 hour soak**: leave it armed in Recording mode for 24 hours where people or traffic pass
+     (or walk past every hour). At the start and the end note: the case temperature (an IR
+     thermometer, same spot), `sd.free_mb` and `count`, `dropped_frames` (must stay 0), the PSRAM
+     pool line, and `health.uptime` (no restarts). Free space should fall by about the recorded time
+     x 0.25 MB a second. If there is a spare small card (8 to 16 GB), fill it the same way to see
+     `full_cycling`: the oldest recordings go, `recordings_gone` lists them, and `free_mb` stays above
+     5% of the card plus 160 MB.
+179. **Power cut while recording**: walk in view and pull the power 10 s into the recording. Power
+     back on: the log says "1 finished after a cut", and the recording is listed with `cut_short`
+     true and a length up to the cut less about a second; it plays on the phone up to the cut. Do it
+     again pulling the power just after you leave view (while it waits `post_s`). Wait 10 minutes
+     between cuts, or the third quick restart trips the start-up guard (safe mode, expected).
+     After the last cut, check the card on a computer as in 177: no damage beyond the one log
+     cluster. Also note how long a photo upload takes before and after this build (the fault
+     tolerance adds a few small writes to every file change on the card).
+180. **Card pulled while recording**: walk in view and pull the card 10 s in: "the SD card was taken
+     out", `sd.status` `missing` and `state` `no_card` within a couple of seconds, no restart, the
+     alarm photos still upload. Card back: "SD card known ... 1 finished after a cut", that recording
+     listed `cut_short`, and the next walk past records again.
+181. **Another card**: put in a different card (empty, or formatted FAT32 on a computer): the 128 GB
+     card's recordings appear in `recordings_gone`, the new one works (`fs` `FAT32` if so) and gets
+     recordings. Put the 128 GB card back: its recordings are listed new again.
+182. **Power source check-in (decision 229)**: with the camera on its USB-C supply and batteries in,
+     Power source Auto, unplug the supply: within about 5 s a check-in has `health.power_detected`
+     `battery`, and `recording.state` `paused_on_battery`. Plug it back: another within 5 s with
+     `mains`. Unplug and plug quickly 5 times: no more than one such check-in every 30 s.
+183. **Switching**: `set_record_mode` `clips`: the next detection gives a clip upload and no
+     recording; the log gives the recorder's memory back after 10 s. `recording` again, then `off`:
+     no clips, no recordings, the alarm photos still upload. Restart the camera: the mode is kept.
+184. Leave it in Recording mode with the defaults for Lucas, and note for him the upload time, the
+     sizes and the case temperature from 174 and 178.
+
+**Y. Hang recovery (9013)** (bench camera on mains, Full speed, check-ins every 10 s, detect mode
+on; the serial console connected for 185 and 186)
+
+185. **A stalled task**: on the serial console type `sitesentry_stall sitesentry`. Check-ins stop;
+     about 3 minutes later (180 s) the log says "SiteSentry supervisor: restarting the camera (test):
+     sitesentry made no progress for 181 s; ..." and the camera restarts by itself. The first
+     check-in after the start has `sitesentry.last_restart` with `reason` `test`, `at_uptime_s`, and
+     the detail (free memory, stack low marks, the states). The next check-ins do not have it.
+186. **The supervisor itself**: `sitesentry_stall supervisor`. About 16 s later the hardware
+     watchdog restarts the camera; `last_restart` `reason` `watchdog`, `at_uptime_s` null.
+187. **The portal not answering, Wi-Fi up**: on the Webhook page set a URL on a host that does not
+     answer (or block the portal at the router) and press Save. After 5 minutes the camera restarts
+     (`no_checkin` in the log). Leave it blocked: the next restart comes after 15 minutes, then 45,
+     then no more (note the times; the start-up guard may turn on `safe_mode` first, which also ends
+     it). Put the right URL back: `last_restart` arrives, and after 30 minutes up the log says
+     "restarts in a row cleared".
+188. **Wi-Fi down**: switch the access point off for 20 minutes: no restart (the link is down). Back
+     on: check-ins resume with no `last_restart`.
+189. **Firmware update**: with detect mode and clips on, load this same App again from the web page:
+     no restart during the update (only the update's own at the end, with no `last_restart`).
+190. **Changing the ISP while it runs** (the race fixed in 9013): with live video running, change
+     anti-flicker and the ISP mode on the stock web page ten times, quickly, and send `set_image` `wb`
+     `office` then `auto`: no freeze, no restart, the picture settles each time.
+191. **The 24 hour soak** (with step 178): `health.uptime` keeps growing and no `last_restart`
+     arrives. If one does, copy its `detail` for Claude.
+192. **Brown-out** (only with an adjustable bench supply): lower the supply until the camera resets,
+     then back: `last_restart` `brownout`.
+
+**Z. The label on top of the AI boxes (9013)** (live view open on the camera's web page, AI and
+"overlay results" on, the label on with `live_view`)
+
+193. Walk towards the camera until your box reaches the bottom of the picture: the green box and its
+     caption stop at the top of the label's rows; the label (logo, names, time) is never covered, at
+     `small`, `medium` and `large`.
+194. While walking past, take photos from the portal (`capture` 3): the photos have the label and no
+     boxes; the live view's label never flickers or darkens.
+
+**AA. White balance on the OS04C10 (9013)** (bench camera under the office's 4000 K LED panels, live
+video on the web page, a white sheet of paper filling the middle of the picture, Image Management ISP
+mode Indoor)
+
+195. **Auto under the panels**: send `set_image` `wb` `auto` (or leave it). Within a second or two the
+     paper looks white, not yellow-orange. A check-in has `sitesentry.image` `"sensor": "OS04C10"`,
+     `"awb": "auto"`, `"awb_enabled": true`, `"awb_ok": true`, `color_temp` near 3800 and `wb_profile`
+     `TL84` (or `null` while it blends), `wb_gains` near `[1.80, 1, 1.90]`, `ccm` true. 9012 showed
+     `awb_enabled` false, `color_temp` 6500 and `[2.19, 1, 1.45]` here.
+196. **Each preset's gains**: send `wb` `warm`, `office`, `neutral`, `daylight` in turn. Each check-in:
+     `"awb": "manual"`, `wb_profile` `A+TL84`, `TL84+D65`, `TL84+D65`, `D65`, `color_temp` 2850, 4000,
+     5000, 6500, `wb_gains` `[1.40, 1, 2.19]`, `[1.85, 1, 1.84]`, `[2.03, 1, 1.63]`, `[2.19, 1, 1.45]`.
+     The paper goes from blue-ish (`warm` under these panels) to warm (`daylight`), each a visibly
+     different white.
+197. **Flipping live**: with live video running, send `office`, then `auto`, then `daylight`, then
+     `auto` again, a few seconds apart: no restart of the stream; after each `auto` the paper is white
+     again within a second or two and `awb_enabled` is true.
+198. **Daylight and tungsten**: point the camera at a daylit window area for 30 s: `color_temp` rises
+     towards 6500 and the picture stays neutral; light the paper with a warm lamp (incandescent or warm
+     white LED) close to it: `color_temp` falls towards 2500 and the paper stays white.
+199. **After a restart and a scene switch**: restart the camera with `auto` set: the first photo and
+     the live video already have step 195's colours and `awb_enabled` is true. Then switch Image
+     Management to Outdoor and back to Indoor (or `set_image` `scene`): `awb_enabled` stays true and the
+     colours stay right. Repeat with a preset set (`office`): it stays `office` after the restart and
+     after the scene switch.
+
 Not tested on the bench for now (not built): the SD archive and `upload_original`, battery
 check-ins on a timed wake, the NE303 PIR gate.
 
@@ -2824,6 +3534,36 @@ check-ins on a timed wake, the NE303 PIR gate.
     reports `sensor_fps` so the bench can see where frames are lost.
   - **`max_exposure` is not built** (it cannot raise the frame rate on this camera).
   - **Dark corners**: no lens shading correction exists in this ISP.
+- **Recording mode** (9013):
+  - **Not tested on a camera** (bench section X): the camera's own encoder output in the recorder,
+    the real card's speed and stalls, the PSRAM pool's real headroom, heat over 24 hours, Safari on
+    an iPhone, a big PUT to Supabase over 4G, the hardware's power reading on a mains cut.
+  - **Mains or solar, Full speed only**: a battery camera cannot record (it sleeps).
+  - **Detections are detect mode's looks**, once a second (`interval_ms`): someone crossing the view
+    between two looks starts no recording, as for alarms. `bicycle` and `motorcycle` count as
+    `vehicle`.
+  - **An upload starts again from the beginning** after a dropped connection (no resume).
+  - **Results are kept in memory**: `recording_done` or `recording_failed` not yet reported when the
+    camera restarts is lost (the file may be in Storage); the portal should time a request out.
+  - **A card replaced while the camera was off** is not seen as replaced (its recordings are not
+    listed gone); **a card from another camera** is used as it is, and its recordings not yet
+    acknowledged are listed as this camera's.
+  - **No web page switch** for the mode (the `record` block is read only); the Alarm clips switch
+    selects clips mode.
+  - **The day folders are left** on the card when their last recording is overwritten (one small
+    folder a day).
+  - **The `start` is the camera's clock**: with the clock not set the id is `00000000T000000Z_...`
+    and `start` null.
+- **Hang recovery** (9013):
+  - **Not tested on a camera** (bench section Y). **The 1 Dec freeze's cause is not proven**: the ISP
+    race fixed in 9013 fits what Lucas may have done, but with no log from the frozen camera it is not
+    certain. The next freeze becomes a restart within 3 to 5 minutes with a report that names the task.
+  - **Uploads of clips and recordings are not limited** (a 150 MB PUT over a slow link can take long);
+    they hold no lock the rest needs.
+  - **A hard fault shows as `watchdog`**: the fault handler waits for the watchdog, and nothing is kept
+    to tell the two apart.
+  - **CamThink's MQTT client** can still wait for ever when stopping (`ms_mqtt_client_stop`): caught by
+    the wake heartbeat, not fixed in their code.
 - **Patch 4 (SD archive, `upload_original`) is not built.**
 - **Battery cameras do not wake for check-ins.** A battery NE301 picks up commands at the wakes
   it already makes (the daily check photo, the button). A timed 30 minute wake needs a new

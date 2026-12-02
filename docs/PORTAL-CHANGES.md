@@ -1,4 +1,4 @@
-# Portal changes needed for SiteSentry firmware us-v4.3.1-12
+# Portal changes needed for SiteSentry firmware us-v4.3.1-13
 
 For the SiteSentry portal team. The firmware fork (`docs/SITESENTRY.md` has the full detail and
 every payload) adds things the portal does not handle yet. Until these are made, a fork camera
@@ -1109,3 +1109,295 @@ suggested default.
 - **Tests** (`parse.ts`): `image` in auto with `awb_ok` true, a `wb_profile` and `color_temp`; with
   `wb_profile` `null` and `color_temp` 4385 (blending); `awb_problem` "the ISP refused its tuning"
   kept as text.
+
+## 19. Recording mode (`set_record_mode`, `upload_recording`, us-v4.3.1-13)
+
+This is the shared contract of 2 Dec (Lucas) **as built** on the camera. Where the camera had to
+settle something the contract left open, it says so in **bold**. The camera side, every decision
+and the reasons are in `docs/SITESENTRY.md`, "Recording mode (9013)". A camera on us-v4.3.1-12 or
+older answers both new commands `unknown command`; nothing else changes for it.
+
+### 1. The mode (`set_record_mode`, staff only)
+
+```json
+{ "id": "<command id>", "type": "set_record_mode", "mode": "recording", "pre_s": 2, "post_s": 5, "max_s": 300 }
+```
+
+| Field | Values | Default |
+|---|---|---|
+| `mode` | `"off"`, `"clips"`, `"recording"` (required) | |
+| `pre_s` | whole number 0 to 3: seconds kept before the first detection | 2 |
+| `post_s` | whole number 2 to 30: seconds recorded after the last detection | 5 |
+| `max_s` | whole number 30 to 600: the longest file; a longer recording rolls into a new file | 300 |
+
+- `recording` turns clip uploads off; `clips` turns recording off (the clip length, lead-in and
+  size `set_clips` gave are kept); `off` turns both off. Kept across restarts.
+- **`set_clips` `enabled: true` also switches the mode to `clips`** (it is the same switch);
+  `set_clips` `enabled: false` sets `off` only from `clips` and leaves `recording` alone. Send
+  `set_record_mode`; keep `set_clips` for the clip length.
+- Refusals (`failed_command_ids`, the exact words, so the portal can show them):
+
+  | When | `reason` |
+  |---|---|
+  | `recording` while the camera acts on battery (after the power override; solar is allowed) | `the camera is on battery power, recording needs mains power` |
+  | `clips` while the camera acts on battery | `the camera is on battery power, clips need mains power` |
+  | `recording` in Low power mode (Power mode not Full speed) | `the camera is in low power mode, set Power mode to Full speed` |
+  | `recording` with no card in the slot | `no SD card` |
+  | `recording` with a card that failed the camera's write check (read only, or not readable) | `no SD card: the card in the camera cannot be written` |
+  | a field out of range | `mode must be off, clips or recording`, `pre_s must be 0 to 3`, `post_s must be 2 to 30`, `max_s must be 30 to 600` |
+
+  Both card reasons start with `no SD card`, so one prefix match covers them. `off` is never refused.
+  Accepted modes stay set if the power or the card changes later; the camera then pauses and says
+  why in `sitesentry.recording.state` (below).
+
+### 2. When the camera records
+
+As the contract: from detect mode's own results, person or vehicle (`person`; `car`, `truck`,
+`bus`, `motorcycle`, `bicycle` count as `vehicle`) at or above the camera's confidence threshold,
+from the latest key frame at least `pre_s` before the detection (a key frame every second, so 2 to
+3 s), extended by every later detection, ending `post_s` after the last one, rolling into a new file
+at a key frame before `max_s` would be passed (each file is at most `max_s`, the next starts with
+the very next frame), while armed (no schedule counts as armed), or while disarmed with
+`record_while_disarmed`; detect mode on, mains or solar (not while a solar battery is low, as clips),
+Full speed, not in safe mode, not while live snapshots run, a card that works. **During the
+cooldown after an alarm the camera keeps looking every `interval_ms` (a photo and an AI run that are
+never kept or uploaded) so a recording goes on while someone is in view**; alarms themselves are
+unchanged (bursts upload at once, `cooldown_s` apart). The detect loop needs `set_detect`
+`enabled: true`: without it nothing is recorded (`state` `detect_off`).
+
+### 3. The index (camera to portal)
+
+Top level, beside `ack_command_ids`, in uploads and check-ins, only when not empty:
+
+```json
+"recordings_new": [
+  { "id": "20261202T031522Z_a3f10007", "start": "2026-12-02T03:15:22Z", "duration_ms": 42033,
+    "classes": ["person", "vehicle"], "peak_confidence": 0.88, "bytes": 10511622,
+    "width": 1280, "height": 720 },
+  { "id": "20261202T030001Z_a3f10006", "start": "2026-12-02T03:00:01Z", "duration_ms": 3000,
+    "classes": ["person"], "peak_confidence": 0.61, "bytes": 731220, "width": 1280, "height": 720,
+    "cut_short": true }
+],
+"recordings_gone": ["20261128T221000Z_77c20012", "20261128T220512Z_77c20011"]
+```
+
+- `id`: `<start, UTC, YYYYMMDDTHHMMSSZ>_<4 hex: a random tag per camera start-up><4 digits: a
+  counter>`, 25 characters, stable and unique per camera. **The clock not set** (rare): the id
+  starts `00000000T000000Z_` and `start` is `null`; place it by when it was reported.
+- `start`: ISO UTC, to the second. `duration_ms`: the file's length. `classes`: what was seen in it.
+  `peak_confidence`: 0 to 1, two decimals. `width`, `height`: 1280 x 720 today (`standard` and `hd`
+  are the same size).
+- **`bytes` is the size of the MP4 the portal will receive** for that recording (the camera's card
+  file has the same bytes with the index at the end; see 5).
+- **`cut_short: true`**: a recording ended by a power cut or a pulled card, recovered at the next
+  start up to the cut (at most about a second of video is lost). Show it as normal; "Ended early
+  (power cut)" if wanted.
+- At most **50** in each list per upload, newest first. Each entry is sent again until an upload
+  carrying it is answered 2xx (as `clip_done`); then never again, unless the camera is given a card
+  it did not use last (then every recording on that card is listed again: upsert by `id`).
+- `recordings_gone`: ids the camera overwrote (card full), lost (files missing or damaged, the card
+  failed while writing, cut before anything was saved) or that went with a replaced card. Grey
+  them out. An id can be gone without ever having been listed new (cut before it was finished):
+  ignore unknown ids. **A card replaced while the camera was off** is not seen as replaced: its
+  recordings are not listed gone; a play request for one then fails with `gone` (below).
+- **A check-in is sent within a second when a recording closes**, at most one per 10 s for this
+  reason (the regular check-in interval still applies too).
+
+### 4. The card and the recorder in `sitesentry`
+
+```json
+"sitesentry": { "...": "...",
+  "record_mode": "recording",
+  "recording": { "state": "waiting", "pre_s": 2, "post_s": 5, "max_s": 300,
+                 "dropped_frames": 0, "recorded": 37, "memory_kb": 8192 },
+  "sd": { "status": "ok", "size_mb": 121600, "free_mb": 98330, "fs": "exFAT",
+          "oldest": "2026-11-28T22:05:12Z", "newest": "2026-12-02T03:15:22Z", "count": 412 },
+  "recording_upload": { "id": "20261202T031522Z_a3f10007", "command_id": "<command id>",
+                        "sent_bytes": 4194304, "total_bytes": 10511622 } }
+```
+
+- `record_mode` is always sent once the camera has a mode other than `off` or a card with
+  recordings. `recording` only in mode `recording`; `sd` in mode `recording` or with a card that
+  has recordings; `recording_upload` only while an upload runs.
+- `recording.state`: `recording` (a recording is being made now), `waiting` (armed and watching),
+  `disarmed`, `detect_off`, `paused_on_battery`, `paused_low_battery` (solar), `paused_low_power`,
+  `paused_live` (live snapshots running), `safe_mode`, `checking_card` (just started or a card just
+  put in), `no_card`, `card_error`. `dropped_frames` counts frames the camera had to leave out
+  because the card could not keep up (since start-up; it should stay 0). `recorded`: files saved
+  since start-up. `memory_kb`: the pre-roll and write queue's memory.
+- `sd.status`: `ok`, `missing`, `error`, `read_only`, `full_cycling` (as the contract). With
+  anything but `ok` a plain `reason` is added for staff, exactly:
+  - `missing`: "There is no SD card in the camera."
+  - `error`: "The SD card could not be read or written. Try another card." or "The SD card is full
+    of files the camera did not make. Nothing new can be recorded."
+  - `read_only`: "The SD card can be read but not written. It may be worn out: replace it."
+  - `full_cycling`: "The card is full. The oldest recordings are being replaced by new ones."
+- `size_mb`, `free_mb`: the file system's size and free space (left out when missing). `fs`:
+  `exFAT` or `FAT32`. `oldest`, `newest`: the start of the oldest and newest recording kept (null
+  when none): staff show "from Mon 3pm to now". `count`: recordings kept.
+- The camera keeps about 5% of the card free (plus room for one more file): `full_cycling` means it
+  has reached that point and every new recording overwrites the oldest ones.
+
+### 5. Playback (`upload_recording`, portal to camera)
+
+```json
+{ "id": "<command id>", "type": "upload_recording", "recording_id": "20261202T031522Z_a3f10007",
+  "url": "https://<project>.supabase.co/storage/v1/object/upload/sign/recordings/<camera>/20261202T031522Z_a3f10007.mp4?token=...",
+  "headers": { "x-upsert": "true" }, "expires_at": 1796184922, "max_bytes": 167772160 }
+```
+
+- **`recording_id` carries the recording's id.** The contract wrote `upload_recording { id, ... }`,
+  but in the commands list `id` is already the command's own id (the camera acts on each command
+  id once, so a second play of the same recording would be ignored if the two were the same).
+  Everything else is as the contract and as `clip_upload`: `url` https only and used exactly as
+  given; `headers` optional, at most 4, never `Host`, `Content-Length`, `Content-Type`,
+  `Connection`, `Transfer-Encoding` or `User-Agent`; `expires_at` seconds since 1970; `max_bytes`.
+- **The command is acknowledged when taken** (`ack_command_ids`), whether or not the camera still has
+  the recording; the outcome always follows as exactly one `recording_done` or `recording_failed`
+  for that `recording_id` and `command_id`. It is refused (`failed_command_ids`) only when it cannot
+  be read (`recording_id must be a recording's id`, `url must be https://`, `a header the camera
+  cannot send`, `at most 4 headers`, `expires_at must be seconds since 1970`, `max_bytes must be a
+  size in bytes`) or when 4 uploads already wait (`busy: 4 recordings are already waiting to
+  upload`).
+- The camera sends one at a time, in the order asked, a PUT of `Content-Type: video/mp4` with the
+  given headers and nothing else (never its webhook secret), TLS checked against the built-in roots
+  as clips (Let's Encrypt and Google Trust Services: Supabase through Cloudflare). **The body is the
+  index-first MP4** (ftyp, moov, mdat; H.264 only, no audio), made on the fly from the card file
+  (where the index is at the end): iPhone Safari and Android Chrome play it from a plain `<video>`
+  tag as it downloads and can seek.
+- **One file per recording, never split.** A file is at most `max_s` and at most 160 MiB
+  (167,772,160 bytes; the camera rolls to a new file before that). Five minutes at `standard`
+  (2 Mbit/s) is about 75 MB, at `hd` (4 Mbit/s) about 150 MB. **Set `max_bytes` and the
+  bucket's file size limit to at least 167772160** (Supabase's default 50 MB limit is too small
+  for anything over about 3 minutes at `standard`). A recording over `max_bytes` fails `too_big`.
+- **No answer** (network down, time-out): the same address is tried again **from the start of the
+  file** after 15 s, 30 s, 1, 2, 4 and then every 5 minutes, until 30 s before `expires_at` (by
+  the camera's clock; at least a minute, at most 2 hours; 10 minutes if the clock is not set). The
+  upload gives way to an alarm burst's photos (it pauses, and after 30 s tries again later).
+- Progress: a check-in is sent as the upload starts, carrying `sitesentry.recording_upload`
+  (`sent_bytes`, `total_bytes`); every later check-in (every 10 s on mains) has the bytes sent so
+  far. Show "Getting the recording from the camera" with `sent_bytes / total_bytes`.
+- The result, in the next upload or check-in (one is sent within a second), until an upload carrying
+  it is answered 2xx, at most 4 of each per upload:
+
+  ```json
+  "recording_done": [ { "id": "20261202T031522Z_a3f10007", "command_id": "<command id>",
+      "bytes": 10511622, "sha256": "5f1c...64 hex...", "duration_ms": 42033, "content_type": "video/mp4" } ],
+  "recording_failed": [ { "id": "20261128T221000Z_77c20012", "command_id": "<command id>",
+      "reason": "gone", "detail": "the camera no longer has this recording" } ]
+  ```
+
+  `sha256` is of the bytes sent (the index-first MP4). `reason` is one of: `gone` (overwritten,
+  lost, or not on the card in the camera), `no_card`, `card_error`, `too_big` (over `max_bytes`, or
+  Storage answered 413), `refused` (Storage answered another 4xx or 5xx: ask again with a new
+  address), `expired` (the address ran out before the camera could send it). `detail` is plain
+  words for the log.
+- Timing: the portal wakes the camera (instant wake), the camera checks in within about a second,
+  the reply carries `upload_recording`, the next check-in (straight away) acks it and shows
+  `recording_upload`, then bytes flow at the 4G uplink's speed (a 10 MB recording at 5 Mbit/s is
+  about 16 s), then `recording_done` within a second of the last byte.
+
+### 6. Power source changes (decision 229)
+
+When the hardware's power reading (`health.power_detected`) changes between `mains` and `battery`
+(two readings 2 s apart agree), the camera checks in straight away, at most once every 30 s for
+this reason, so a mains cut shows within about 5 seconds instead of at the next battery-interval
+check-in (up to 30 minutes). Nothing new to parse: `health.power_source` and `power_detected` are
+as before. It works only while the camera is awake (Full speed): mains cameras.
+
+### 7. Tests for the portal
+
+- `parse.ts`: `recordings_new` with two entries (one `cut_short`, one with `start` null and a
+  `00000000T000000Z_` id); `recordings_gone` with an unknown id; `recording_done` and
+  `recording_failed` (each `reason`); `sitesentry.sd` in each `status`, with and without `reason`;
+  `sitesentry.recording.state` values; `recording_upload`.
+- `validate.ts`: `set_record_mode` limits (mode list, `pre_s` 0 to 3, `post_s` 2 to 30, `max_s` 30
+  to 600, whole numbers); `upload_recording` needs `recording_id` (1 to 31 printable characters)
+  and an https `url`.
+- Flows: switching to recording shows clips off; a refusal with each reason above shown in plain
+  words; play: wake, ack, progress, done, plays; play a gone recording: `recording_failed` `gone`
+  greys the block; a second viewer within 24 h plays the cached copy (no new command).
+
+## 20. Why a camera restarted (`sitesentry.last_restart`, us-v4.3.1-13)
+
+us-v4.3.1-13 adds hang recovery (`docs/SITESENTRY.md`, "Hang recovery (9013)"): a camera whose key
+tasks stop making progress, or that gets no answer for 5 minutes with its network up and check-ins
+on, restarts itself, at most three times in a row. After any restart the camera did not choose
+normally, the first upload or check-in carries, once:
+
+```json
+"sitesentry": { "...": "...",
+  "last_restart": { "reason": "task_stalled", "at_uptime_s": 4337,
+    "detail": "webhook made no progress for 181 s; restart 1 in a row; free: RAM 123 KB, PSRAM 31744 KB; stack free low marks: sitesentry 9300 webhook_push 1200; last check-in not answered 190 s before; encoder running, clips on, live off, wake connected, recorder off" } }
+```
+
+- `reason`: `task_stalled` (a watched task stopped: the detail names it: `sitesentry`, `webhook`,
+  `video_clips`, `video_recording`, `network`, `wake`), `no_checkin` (no answer for 5, 15 or 45
+  minutes with the link up), `watchdog` (the hardware watchdog: the supervisor itself stopped, or a
+  processor fault), `brownout` (the supply dipped), `lockup` (the processor locked up), `test` (the
+  bench's console command).
+- `at_uptime_s`: how long the camera had been up when it restarted; `null` for `watchdog`,
+  `brownout` and `lockup` (nothing could be saved).
+- `detail`: plain words for staff and for Claude; do not parse it.
+- Sent until an upload carrying it is answered 2xx, then never again. A power cut, the reset button,
+  the `reboot` command, a firmware update and waking from low power are not reported.
+- The `sitesentry` block is sent when `last_restart` is present, even on a camera with nothing else
+  turned on.
+
+What the portal should do:
+
+1. **Store it** with the camera's events (`camera_events` or the ingest log) and show it on the staff
+   camera page: "Restarted itself at 01 Dec 23:08 after 72 minutes up: the upload task stopped
+   (webhook)". Use the upload's own time: the camera reports it in its first upload after the start,
+   within a minute.
+2. **Alert staff** when a camera reports three in a day, or any `brownout` (the power supply).
+3. **Nothing to send**: there is no command.
+
+Tests (`parse.ts`): each `reason`; `at_uptime_s` null; an unknown `reason` kept as text; a check-in
+whose only `sitesentry` field is `last_restart`.
+
+## 21. The photo label sits on top of the AI boxes (us-v4.3.1-13)
+
+Lucas, 2 Dec: "the OSD overlay sits on top of everything". On the camera, the AI boxes the stock
+live view can draw on the stream now stop at the top of the label's rows, and the label is exactly as
+drawn whichever path labelled the frame (`docs/SITESENTRY.md`, "The label on top of the AI boxes
+(9013)"). The camera draws no zone or grid. **Draw the portal's own boxes and zone overlays the same
+way: stop them at the top of the label's rows.**
+
+The label's rows are a band across **the whole width** of the picture, from row `bar_y` to the
+bottom row (the navy pieces sit only behind the text, but nothing is to be drawn anywhere in these
+rows). Its height depends only on the picture's height and `osd_size` (`sitesentry.osd_size`):
+
+| Picture | `small` | `medium` | `large` |
+|---|---|---|---|
+| 1280 x 720 (live video, clips, recordings, photos at the default resolution) | rows 694 to 719 (26 rows, the bottom 3.6%) | rows 685 to 719 (35 rows, 4.9%) | rows 672 to 719 (48 rows, 6.7%) |
+| 1920 x 1080 (photos, fast capture resolution 1) | rows 1040 to 1079 (40) | rows 1024 to 1079 (56) | rows 1008 to 1079 (72) |
+| 2688 x 1520 (photos, fast capture resolution 2) | rows 1464 to 1519 (56) | rows 1448 to 1519 (72) | rows 1424 to 1519 (96) |
+
+- With the label off (`sitesentry.osd` false; or `osd_live_view` false for video) there is no band.
+- Boxes come from the AI's normalised coordinates: clip each box's bottom at `bar_y / height` of
+  the picture shown (for 1280 x 720 small: 694 / 720 = 0.9639). A box caption drawn below its box
+  (near the bottom) moves above the box instead.
+- Test (`media-viewer`): a detection whose box reaches the bottom of the picture is drawn to the top
+  of the band and no further, at each `osd_size`.
+
+## 22. White balance on the OS04C10 (`sitesentry.image`, us-v4.3.1-13)
+
+The bench camera's sensor is the OS04C10, not the IMX335 (sections 17 and 18 were written for the
+IMX335 table, which this build does not use; `docs/SITESENTRY.md`, "Automatic white balance on the
+OS04C10 (9013)"). No command changes. In `sitesentry.image`:
+
+- **`sensor`** (new): the sensor the camera found: `"OS04C10"` (the NE301 here), `"IMX335"`,
+  `"VD66GY"`, or `""` when unknown. Show it on the staff camera page beside the image settings.
+- **`wb_profile` is now named.** Before 9013 it was always `null` on the bench camera. It is one
+  profile's label (`"A"`, `"TL84"`, `"D65"` on the OS04C10), or **two joined by `+`** when a preset sits
+  between two profiles and mixes them: `warm` `"A+TL84"`, `office` `"TL84+D65"`, `neutral` `"TL84+D65"`,
+  `daylight` `"D65"`. In `auto` it is the profile the algorithm sits on, or `null` while it blends two.
+  Treat it as text; do not split it.
+- **`color_temp`**: a preset's own (2850, 4000, 5000, 6500); in `auto` the algorithm's estimate,
+  2500 to 6500 on the OS04C10.
+- In `auto` on 9013: `awb_enabled` true and `awb_ok` true (on 9012 `awb_enabled` was false here, with
+  `wb_gains` `[2.19, 1, 1.45]` whatever the light). Section 17's warning for `awb` `auto` with `awb_ok`
+  false stays.
+
+Tests (`parse.ts`): `sensor` with each value; `wb_profile` `"TL84+D65"` kept as text; `null`.
