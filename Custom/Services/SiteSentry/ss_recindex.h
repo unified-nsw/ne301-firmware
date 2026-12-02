@@ -110,6 +110,8 @@ typedef struct {
 void ss_recindex_span(const ss_recindex_t *ix, ss_recspan_t *out);
 /** The oldest closed recording that is not gone and not pinned (being uploaded); -1 if none. */
 int32_t ss_recindex_oldest(const ss_recindex_t *ix, const ss_reckey_t *pinned);
+/** us-v4.3.1-18: the same with two pins (an upload and a playback); either may be NULL. */
+int32_t ss_recindex_oldest2(const ss_recindex_t *ix, const ss_reckey_t *pin_a, const ss_reckey_t *pin_b);
 /** Removes the holes (call when nothing holds an index into the table). */
 void ss_recindex_compact(ss_recindex_t *ix);
 

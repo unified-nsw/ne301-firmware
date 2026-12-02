@@ -33,6 +33,7 @@
 #include "ss_image.h"
 #include "ss_recmode.h"
 #include "ss_recindex.h"
+#include "ss_play.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -67,6 +68,8 @@ typedef enum {
     SS_CMD_SET_RECORD_MODE,      /* us-v4.3.1-13: clips, recording or off (ss_recmode.h) */
     SS_CMD_UPLOAD_RECORDING,     /* us-v4.3.1-13: send one recording from the SD card (ss_recmode.h) */
     SS_CMD_FORMAT_SD,            /* us-v4.3.1-16: format the SD card (exFAT), no fields (ss_sdfmt.h) */
+    SS_CMD_PLAY_RECORDING,       /* us-v4.3.1-18: play a recording from the SD card over the live video path (ss_play.h) */
+    SS_CMD_STOP_PLAYBACK,        /* us-v4.3.1-18: stop it, no fields */
 } ss_cmd_type_t;
 
 /* ---------- patch 5: the site's arming schedule on the camera ---------- */
@@ -211,6 +214,7 @@ typedef struct {
         ss_image_cmd_t image;               /* set_image */
         ss_recmode_cfg_t record_mode;       /* set_record_mode */
         ss_recup_ref_t upload_recording;    /* upload_recording: the recording; the URL is read from the reply */
+        ss_play_cmd_t play;                 /* play_recording, stop_playback: holds the stream key, wiped after use */
     } u;
 } ss_command_t;
 

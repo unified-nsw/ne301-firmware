@@ -240,11 +240,17 @@ void ss_recindex_span(const ss_recindex_t *ix, ss_recspan_t *o)
 
 int32_t ss_recindex_oldest(const ss_recindex_t *ix, const ss_reckey_t *pinned)
 {
+    return ss_recindex_oldest2(ix, pinned, NULL);
+}
+
+int32_t ss_recindex_oldest2(const ss_recindex_t *ix, const ss_reckey_t *pin_a, const ss_reckey_t *pin_b)
+{
     if (!ix) return -1;
     for (uint32_t i = 0; i < ix->count; i++) {
         const ss_recent_t *e = &ix->e[i];
         if (e->flags & (SS_RECE_OPEN | SS_RECE_GONE | SS_RECE_REMOVED)) continue;
-        if (pinned && same(e, pinned)) continue;
+        if (pin_a && same(e, pin_a)) continue;
+        if (pin_b && same(e, pin_b)) continue;
         return (int32_t)i;
     }
     return -1;

@@ -65,6 +65,10 @@ typedef struct {
     uint32_t timestamp_ms;
     aicam_bool_t is_keyframe;
     aicam_bool_t valid;
+    /* SiteSentry fork (us-v4.3.1-18), playback: the entry holds the SPS and PPS (not a frame);
+     * the frame's stream time is given (not the send time) */
+    uint8_t is_params;
+    uint8_t ts_given;
 } rtmp_frame_entry_t;
 
 typedef struct {
@@ -74,7 +78,14 @@ typedef struct {
     osMutexId_t mutex;
     osSemaphoreId_t sem_data;   // Signal new data available
     uint8_t *frame_buffers[RTMP_SEND_QUEUE_SIZE];  // Pre-allocated buffers
+    volatile int32_t sending;   // SiteSentry fork (us-v4.3.1-18): the slot being sent, -1 none
 } rtmp_send_queue_t;
+
+/* SiteSentry fork (us-v4.3.1-18): playback keeps at most this many frames queued, so a push never
+ * reaches a slot not yet sent (the hub's push overwrites the oldest; playback must not drop) */
+#define RTMP_PLAYBACK_DEPTH             4
+#define RTMP_PLAYBACK_PARAM_MAX         128
+#define RTMP_PLAYBACK_LOCK_MS           20
 
 static uint8_t rtmp_send_task_stack[RTMP_SEND_TASK_STACK_SIZE] ALIGN_32 IN_PSRAM;
 static uint8_t rtmp_autostart_task_stack[RTMP_AUTOSTART_TASK_STACK_SIZE] ALIGN_32 IN_PSRAM;
@@ -134,6 +145,11 @@ typedef struct {
     // SiteSentry fork: the stream running is the portal's (live_stream), not the installer's
     volatile aicam_bool_t portal;
     rtmp_portal_result_t portal_why;
+    // SiteSentry fork (us-v4.3.1-18): the portal stream plays a recording (play_recording)
+    volatile aicam_bool_t playback;
+    volatile uint32_t playback_session;
+    uint8_t pb_sps[RTMP_PLAYBACK_PARAM_MAX], pb_pps[RTMP_PLAYBACK_PARAM_MAX];
+    uint16_t pb_sps_len, pb_pps_len;
 } rtmp_service_context_t;
 
 static rtmp_service_context_t g_rtmp_ctx = {0};
@@ -240,6 +256,7 @@ static aicam_result_t send_queue_init(rtmp_send_queue_t *queue)
     
     queue->head = 0;
     queue->tail = 0;
+    queue->sending = -1;
     
     LOG_SVC_INFO("Send queue initialized: %d slots, %d KB each",
                  RTMP_SEND_QUEUE_SIZE, RTMP_MAX_FRAME_SIZE / 1024);
@@ -316,6 +333,8 @@ static aicam_result_t send_queue_push(rtmp_send_queue_t *queue, const video_hub_
     // timestamp_ms will be calculated at send time (not at enqueue time)
     entry->timestamp_ms = 0;
     entry->is_keyframe = frame->is_keyframe;
+    entry->is_params = 0;
+    entry->ts_given = 0;
     entry->valid = AICAM_TRUE;
     
     queue->head++;
@@ -359,6 +378,9 @@ static aicam_result_t send_queue_pop(rtmp_send_queue_t *queue, rtmp_frame_entry_
     out->timestamp_ms = entry->timestamp_ms;
     out->is_keyframe = entry->is_keyframe;
     out->valid = AICAM_TRUE;
+    out->is_params = entry->is_params;
+    out->ts_given = entry->ts_given;
+    queue->sending = (int32_t)read_pos;   /* SiteSentry fork: playback never writes into it */
     
     // Mark as consumed
     entry->valid = AICAM_FALSE;
@@ -382,6 +404,7 @@ static void rtmp_send_task(void *argument)
     
     while (g_rtmp_ctx.send_task_running) {
         rtmp_frame_entry_t frame;
+        g_rtmp_ctx.send_queue.sending = -1;   /* SiteSentry fork: the last one is done with */
         
         // Pop frame from queue (blocks up to 100ms)
         if (send_queue_pop(&g_rtmp_ctx.send_queue, &frame) != AICAM_OK) {
@@ -441,9 +464,35 @@ static void rtmp_send_task(void *argument)
             continue;
         }
         
+        /* SiteSentry fork (us-v4.3.1-18): a recording's parameter sets, in order with its frames */
+        if (frame.is_params) {
+            uint16_t sl = (uint16_t)(frame.data[0] | (frame.data[1] << 8));
+            uint16_t pl = (uint16_t)(frame.data[2] | (frame.data[3] << 8));
+            if (sl && pl && sl <= RTMP_PLAYBACK_PARAM_MAX && pl <= RTMP_PLAYBACK_PARAM_MAX && 4u + sl + pl <= frame.size) {
+                memcpy(g_rtmp_ctx.pb_sps, frame.data + 4, sl);
+                memcpy(g_rtmp_ctx.pb_pps, frame.data + 4 + sl, pl);
+                g_rtmp_ctx.pb_sps_len = sl;
+                g_rtmp_ctx.pb_pps_len = pl;
+                g_rtmp_ctx.sps_pps_sent = AICAM_FALSE;
+                if (rtmp_publisher_send_sps_pps(g_rtmp_ctx.publisher, g_rtmp_ctx.pb_sps, sl, g_rtmp_ctx.pb_pps, pl) == RTMP_PUB_OK) {
+                    g_rtmp_ctx.sps_pps_sent = AICAM_TRUE;
+                } else {
+                    g_rtmp_ctx.stats.errors++;
+                }
+            }
+            continue;
+        }
+
         // Check SPS/PPS
         if (!g_rtmp_ctx.sps_pps_sent) {
-            if (frame.is_keyframe) {
+            if (frame.is_keyframe && g_rtmp_ctx.playback) {
+                /* SiteSentry fork: after a reconnect, the recording's own parameter sets again */
+                if (g_rtmp_ctx.pb_sps_len && g_rtmp_ctx.pb_pps_len &&
+                    rtmp_publisher_send_sps_pps(g_rtmp_ctx.publisher, g_rtmp_ctx.pb_sps, g_rtmp_ctx.pb_sps_len,
+                                                g_rtmp_ctx.pb_pps, g_rtmp_ctx.pb_pps_len) == RTMP_PUB_OK) {
+                    g_rtmp_ctx.sps_pps_sent = AICAM_TRUE;
+                }
+            } else if (frame.is_keyframe) {
                 video_hub_sps_pps_t sps_pps;
                 if (video_hub_get_sps_pps(&sps_pps) == AICAM_OK) {
                     rtmp_on_sps_pps(&sps_pps, NULL);
@@ -457,7 +506,7 @@ static void rtmp_send_task(void *argument)
         
         // Send frame - use send time as timestamp (ensures monotonic DTS even with dropped frames)
         uint32_t send_start = osKernelGetTickCount();
-        uint32_t timestamp_ms = send_start - g_rtmp_ctx.stream_start_time;
+        uint32_t timestamp_ms = frame.ts_given ? frame.timestamp_ms : send_start - g_rtmp_ctx.stream_start_time;
         int ret = rtmp_publisher_send_video_frame(
             g_rtmp_ctx.publisher,
             frame.data,
@@ -514,8 +563,12 @@ static void rtmp_send_task(void *argument)
     
     // Cleanup send queue if task is exiting due to error
     if (g_rtmp_ctx.stream_state == RTMP_STREAM_STATE_ERROR) {
+        /* SiteSentry fork (us-v4.3.1-18): under the service lock, so a playback push copying into
+         * the queue (it holds the lock) is finished first */
+        osMutexAcquire(g_rtmp_ctx.mutex, osWaitForever);
         send_queue_deinit(&g_rtmp_ctx.send_queue);
         g_rtmp_ctx.task_need_cleanup = AICAM_TRUE;
+        osMutexRelease(g_rtmp_ctx.mutex);
     }
     
     LOG_SVC_INFO("RTMP send task exiting");
@@ -656,6 +709,7 @@ static aicam_result_t try_reconnect(void)
         g_rtmp_ctx.reconnect_attempts = 0;
         g_rtmp_ctx.sps_pps_sent = AICAM_FALSE;  // need to resend SPS/PPS
         g_rtmp_ctx.stream_start_time = osKernelGetTickCount();  // reset timestamp baseline for new stream
+        if (g_rtmp_ctx.playback) g_rtmp_ctx.playback_session++;   /* SiteSentry fork: the reader starts again at a key frame */
         notify_event(RTMP_EVENT_CONNECTED, 0, NULL);
         g_rtmp_ctx.stats.reconnect_count++;
         return AICAM_OK;
@@ -934,7 +988,7 @@ service_state_t rtmp_service_get_state(void)
 
 /* ==================== Stream Control Functions ==================== */
 
-static aicam_result_t start_stream_to(const char *full_url, const char *masked_url, aicam_bool_t portal);
+static aicam_result_t start_stream_to(const char *full_url, const char *masked_url, aicam_bool_t portal, aicam_bool_t playback);
 
 aicam_result_t rtmp_service_start_stream(void)
 {
@@ -948,13 +1002,26 @@ aicam_result_t rtmp_service_start_stream(void)
     /* SiteSentry fork: log the address with its stream key hidden */
     char masked[RTMP_MAX_URL_LENGTH + 8];
     ss_live_mask(g_rtmp_ctx.config.url, g_rtmp_ctx.config.stream_key, masked, sizeof(masked));
-    aicam_result_t r = start_stream_to(full_url, masked, AICAM_FALSE);
+    aicam_result_t r = start_stream_to(full_url, masked, AICAM_FALSE, AICAM_FALSE);
     memset(full_url, 0, sizeof(full_url));
     return r;
 }
 
+static aicam_result_t start_portal(const char *url, const char *stream_key, aicam_bool_t playback, rtmp_portal_result_t *why);
+
 /* SiteSentry fork (us-v4.3.1-6): see rtmp_service.h */
 aicam_result_t rtmp_service_start_portal_stream(const char *url, const char *stream_key, rtmp_portal_result_t *why)
+{
+    return start_portal(url, stream_key, AICAM_FALSE, why);
+}
+
+/* SiteSentry fork (us-v4.3.1-18): see rtmp_service.h */
+aicam_result_t rtmp_service_start_playback_stream(const char *url, const char *stream_key, rtmp_portal_result_t *why)
+{
+    return start_portal(url, stream_key, AICAM_TRUE, why);
+}
+
+static aicam_result_t start_portal(const char *url, const char *stream_key, aicam_bool_t playback, rtmp_portal_result_t *why)
 {
     if (why) *why = RTMP_PORTAL_OTHER;
     if (!url || !url[0] || !stream_key || !stream_key[0]) return AICAM_ERROR_INVALID_PARAM;
@@ -968,7 +1035,7 @@ aicam_result_t rtmp_service_start_portal_stream(const char *url, const char *str
     char masked[SS_LIVE_FULL_MAX];
     ss_live_mask(url, stream_key, masked, sizeof(masked));
     g_rtmp_ctx.portal_why = RTMP_PORTAL_OTHER;
-    aicam_result_t r = start_stream_to(full_url, masked, AICAM_TRUE);
+    aicam_result_t r = start_stream_to(full_url, masked, AICAM_TRUE, playback);
     memset(full_url, 0, sizeof(full_url));
     if (why) *why = (r == AICAM_OK) ? RTMP_PORTAL_OK : g_rtmp_ctx.portal_why;
     return r;
@@ -985,7 +1052,119 @@ aicam_bool_t rtmp_service_is_portal_stream(void)
     return g_rtmp_ctx.portal;
 }
 
-static aicam_result_t start_stream_to(const char *full_url, const char *masked_url, aicam_bool_t portal)
+/* ---------- SiteSentry fork (us-v4.3.1-18): playback ---------- */
+
+aicam_bool_t rtmp_service_is_playback_stream(void)
+{
+    return g_rtmp_ctx.portal && g_rtmp_ctx.playback;
+}
+
+uint32_t rtmp_service_playback_session(void)
+{
+    return g_rtmp_ctx.playback_session;
+}
+
+/* the service lock, for at most RTMP_PLAYBACK_LOCK_MS: a connect holds it for seconds, and the
+ * playback reader must never wait that long. Then the stream must be playback's and running. */
+static aicam_result_t playback_lock(void)
+{
+    if (!g_rtmp_ctx.mutex) return AICAM_ERROR;
+    if (osMutexAcquire(g_rtmp_ctx.mutex, RTMP_PLAYBACK_LOCK_MS) != osOK) return AICAM_ERROR_BUSY;
+    if (!g_rtmp_ctx.portal || !g_rtmp_ctx.playback || !g_rtmp_ctx.config.async_send ||
+        !g_rtmp_ctx.send_queue.mutex || g_rtmp_ctx.stream_state == RTMP_STREAM_STATE_STOPPING ||
+        g_rtmp_ctx.stream_state == RTMP_STREAM_STATE_ERROR || g_rtmp_ctx.stream_state == RTMP_STREAM_STATE_IDLE) {
+        osMutexRelease(g_rtmp_ctx.mutex);
+        return AICAM_ERROR;
+    }
+    if (g_rtmp_ctx.stream_state != RTMP_STREAM_STATE_STREAMING) {
+        osMutexRelease(g_rtmp_ctx.mutex);
+        return AICAM_ERROR_BUSY;   /* connecting or reconnecting: hold the frames */
+    }
+    return AICAM_OK;
+}
+
+/* the service lock is held: a free slot, never one not yet sent or being sent */
+static rtmp_frame_entry_t *playback_slot(rtmp_send_queue_t *q)
+{
+    if (osMutexAcquire(q->mutex, RTMP_PLAYBACK_LOCK_MS) != osOK) return NULL;
+    uint32_t depth = q->head - q->tail;
+    uint32_t pos = q->head % RTMP_SEND_QUEUE_SIZE;
+    rtmp_frame_entry_t *e = &q->frames[pos];
+    if (depth >= RTMP_PLAYBACK_DEPTH || e->valid || q->sending == (int32_t)pos) {
+        osMutexRelease(q->mutex);
+        return NULL;
+    }
+    osMutexRelease(q->mutex);
+    return e;   /* only this task writes at head; the send task reads only valid entries */
+}
+
+static void playback_commit(rtmp_send_queue_t *q, rtmp_frame_entry_t *e)
+{
+    osMutexAcquire(q->mutex, osWaitForever);   /* held by the others for a moment only */
+    e->valid = AICAM_TRUE;
+    q->head++;
+    osMutexRelease(q->mutex);
+    osSemaphoreRelease(q->sem_data);
+}
+
+aicam_result_t rtmp_service_playback_params(const uint8_t *sps, uint16_t sps_len, const uint8_t *pps, uint16_t pps_len)
+{
+    if (!sps || !pps || !sps_len || !pps_len || sps_len > RTMP_PLAYBACK_PARAM_MAX || pps_len > RTMP_PLAYBACK_PARAM_MAX)
+        return AICAM_ERROR_INVALID_PARAM;
+    aicam_result_t r = playback_lock();
+    if (r != AICAM_OK) return r;
+    rtmp_frame_entry_t *e = playback_slot(&g_rtmp_ctx.send_queue);
+    if (!e) { osMutexRelease(g_rtmp_ctx.mutex); return AICAM_ERROR_BUSY; }
+    e->data[0] = (uint8_t)sps_len; e->data[1] = (uint8_t)(sps_len >> 8);
+    e->data[2] = (uint8_t)pps_len; e->data[3] = (uint8_t)(pps_len >> 8);
+    memcpy(e->data + 4, sps, sps_len);
+    memcpy(e->data + 4 + sps_len, pps, pps_len);
+    e->size = 4u + sps_len + pps_len;
+    e->timestamp_ms = 0;
+    e->is_keyframe = AICAM_FALSE;
+    e->is_params = 1;
+    e->ts_given = 0;
+    playback_commit(&g_rtmp_ctx.send_queue, e);
+    osMutexRelease(g_rtmp_ctx.mutex);
+    return AICAM_OK;
+}
+
+aicam_result_t rtmp_service_playback_frame(const uint8_t *data, uint32_t size, aicam_bool_t is_keyframe, uint32_t ts_ms)
+{
+    if (!data || size == 0) return AICAM_ERROR_INVALID_PARAM;
+    if (size > RTMP_MAX_FRAME_SIZE) return AICAM_ERROR_INVALID_PARAM;
+    aicam_result_t r = playback_lock();
+    if (r != AICAM_OK) return r;
+    rtmp_frame_entry_t *e = playback_slot(&g_rtmp_ctx.send_queue);
+    if (!e) { osMutexRelease(g_rtmp_ctx.mutex); return AICAM_ERROR_BUSY; }
+    memcpy(e->data, data, size);
+    e->size = size;
+    e->timestamp_ms = ts_ms;
+    e->is_keyframe = is_keyframe;
+    e->is_params = 0;
+    e->ts_given = 1;
+    playback_commit(&g_rtmp_ctx.send_queue, e);
+    osMutexRelease(g_rtmp_ctx.mutex);
+    return AICAM_OK;
+}
+
+aicam_result_t rtmp_service_playback_flush(void)
+{
+    aicam_result_t r = playback_lock();
+    if (r != AICAM_OK) return r;
+    rtmp_send_queue_t *q = &g_rtmp_ctx.send_queue;
+    r = AICAM_ERROR_BUSY;
+    if (osMutexAcquire(q->mutex, RTMP_PLAYBACK_LOCK_MS) == osOK) {
+        for (int i = 0; i < RTMP_SEND_QUEUE_SIZE; i++) q->frames[i].valid = AICAM_FALSE;
+        q->tail = q->head;
+        osMutexRelease(q->mutex);
+        r = AICAM_OK;
+    }
+    osMutexRelease(g_rtmp_ctx.mutex);
+    return r;
+}
+
+static aicam_result_t start_stream_to(const char *full_url, const char *masked_url, aicam_bool_t portal, aicam_bool_t playback)
 {
     if (!g_rtmp_ctx.initialized) {
         return AICAM_ERROR_NOT_INITIALIZED;
@@ -1003,8 +1182,14 @@ static aicam_result_t start_stream_to(const char *full_url, const char *masked_u
         return AICAM_ERROR_BUSY;
     }
 
+    /* SiteSentry fork (us-v4.3.1-18): playback goes through the send queue (async, the default) */
+    if (playback && !g_rtmp_ctx.config.async_send) {
+        g_rtmp_ctx.portal_why = RTMP_PORTAL_OTHER;
+        return AICAM_ERROR_UNAVAILABLE;
+    }
+
     // Check Video Hub
-    if (!video_hub_is_initialized()) {
+    if (!playback && !video_hub_is_initialized()) {
         LOG_SVC_ERROR("Video Hub not initialized");
         g_rtmp_ctx.portal_why = RTMP_PORTAL_VIDEO;
         return AICAM_ERROR_NOT_INITIALIZED;
@@ -1024,8 +1209,11 @@ static aicam_result_t start_stream_to(const char *full_url, const char *masked_u
 
     /* SiteSentry fork: whose stream this is, from here until it stops (a failed start clears it) */
     g_rtmp_ctx.portal = portal;
+    g_rtmp_ctx.playback = playback;   /* SiteSentry fork (us-v4.3.1-18) */
+    g_rtmp_ctx.pb_sps_len = g_rtmp_ctx.pb_pps_len = 0;
     LOG_SVC_INFO("Starting RTMP stream (%s mode)%s", 
-                 g_rtmp_ctx.config.async_send ? "async" : "sync", portal ? " for the SiteSentry portal" : "");
+                 g_rtmp_ctx.config.async_send ? "async" : "sync",
+                 playback ? " for SiteSentry playback" : portal ? " for the SiteSentry portal" : "");
     g_rtmp_ctx.stream_state = RTMP_STREAM_STATE_CONNECTING;
 
     // Initialize send queue (only for async mode)
@@ -1132,15 +1320,15 @@ static aicam_result_t start_stream_to(const char *full_url, const char *masked_u
         }
     }
 
-    // Subscribe to Video Hub
-    g_rtmp_ctx.hub_subscriber_id = video_hub_subscribe(
+    // Subscribe to Video Hub (SiteSentry fork: not for playback, whose frames come from the card)
+    g_rtmp_ctx.hub_subscriber_id = playback ? VIDEO_HUB_INVALID_SUBSCRIBER_ID : video_hub_subscribe(
         VIDEO_HUB_SUBSCRIBER_RTMP,
         rtmp_on_frame,
         rtmp_on_sps_pps,
         &g_rtmp_ctx
     );
     
-    if (g_rtmp_ctx.hub_subscriber_id == VIDEO_HUB_INVALID_SUBSCRIBER_ID) {
+    if (!playback && g_rtmp_ctx.hub_subscriber_id == VIDEO_HUB_INVALID_SUBSCRIBER_ID) {
         LOG_SVC_ERROR("Failed to subscribe to Video Hub");
         if (g_rtmp_ctx.config.async_send) {
             g_rtmp_ctx.send_task_running = AICAM_FALSE;
@@ -1158,7 +1346,7 @@ static aicam_result_t start_stream_to(const char *full_url, const char *masked_u
         return AICAM_ERROR;
     }
     
-    LOG_SVC_INFO("Subscribed to Video Hub, subscriber_id=%ld", 
+    if (!playback) LOG_SVC_INFO("Subscribed to Video Hub, subscriber_id=%ld", 
                  (long)g_rtmp_ctx.hub_subscriber_id);
 
     // Reset state
@@ -1173,6 +1361,7 @@ static aicam_result_t start_stream_to(const char *full_url, const char *masked_u
     g_rtmp_ctx.stats.stream_start_time = g_rtmp_ctx.stream_start_time;
 
     g_rtmp_ctx.stream_state = RTMP_STREAM_STATE_STREAMING;
+    if (playback) g_rtmp_ctx.playback_session++;   /* SiteSentry fork: parameter sets and a key frame again */
     notify_event(RTMP_EVENT_STREAM_STARTED, 0, NULL);
 
     osMutexRelease(g_rtmp_ctx.mutex);
@@ -1240,6 +1429,7 @@ aicam_result_t rtmp_service_stop_stream(void)
     osMutexAcquire(g_rtmp_ctx.mutex, osWaitForever);
     g_rtmp_ctx.stream_state = RTMP_STREAM_STATE_IDLE;
     g_rtmp_ctx.portal = AICAM_FALSE;   /* SiteSentry fork */
+    g_rtmp_ctx.playback = AICAM_FALSE;
     osMutexRelease(g_rtmp_ctx.mutex);
     
     notify_event(RTMP_EVENT_STREAM_STOPPED, 0, NULL);

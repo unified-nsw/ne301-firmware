@@ -202,6 +202,47 @@ aicam_result_t rtmp_service_stop_portal_stream(void);
  */
 aicam_bool_t rtmp_service_is_portal_stream(void);
 
+/* ==================== SiteSentry fork (us-v4.3.1-18): playback (play_recording) ==================== */
+
+/**
+ * @brief SiteSentry fork (us-v4.3.1-18): as rtmp_service_start_portal_stream, but the frames come
+ *        from a recording on the SD card (rtmp_service_playback_frame) instead of the camera's
+ *        encoder: the video hub is not joined. Needs the async send queue (the default).
+ */
+aicam_result_t rtmp_service_start_playback_stream(const char *url, const char *stream_key, rtmp_portal_result_t *why);
+
+/** @brief TRUE while the portal stream running (or connecting) is a playback one */
+aicam_bool_t rtmp_service_is_playback_stream(void);
+
+/**
+ * @brief Counts every playback stream started (a new connection needs the parameter sets and a
+ *        key frame again). 0 before the first.
+ */
+uint32_t rtmp_service_playback_session(void);
+
+/**
+ * @brief The recording's SPS and PPS (each at most 128 bytes): queued in order with the frames
+ *        and sent as the AVC sequence header; kept and sent again after a reconnect.
+ * @return AICAM_OK, AICAM_ERROR_BUSY (queue full or the service busy: try again shortly),
+ *         AICAM_ERROR (no playback stream running)
+ */
+aicam_result_t rtmp_service_playback_params(const uint8_t *sps, uint16_t sps_len, const uint8_t *pps, uint16_t pps_len);
+
+/**
+ * @brief One frame (Annex B) for the playback stream, with its stream time. Copied into the send
+ *        queue; never waits (at most a few ms for the queue's lock) and never overwrites a frame
+ *        not yet sent or being sent.
+ * @return AICAM_OK, AICAM_ERROR_BUSY (queue holds enough: try again shortly),
+ *         AICAM_ERROR_INVALID_PARAM (too big), AICAM_ERROR (no playback stream running)
+ */
+aicam_result_t rtmp_service_playback_frame(const uint8_t *data, uint32_t size, aicam_bool_t is_keyframe, uint32_t ts_ms);
+
+/**
+ * @brief Drops the frames queued and not yet sent (a seek or another recording)
+ * @return AICAM_OK, AICAM_ERROR_BUSY (try again shortly), AICAM_ERROR (no playback stream running)
+ */
+aicam_result_t rtmp_service_playback_flush(void);
+
 /* ==================== Configuration ==================== */
 
 /**

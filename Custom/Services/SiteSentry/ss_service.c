@@ -35,6 +35,7 @@
 #include "sd_guard.h"
 #include "ss_super_glue.h"          /* us-v4.3.1-13: hang recovery */
 #include "ss_live_glue.h"
+#include "ss_play_glue.h"           /* us-v4.3.1-18: play_recording */
 #include "ss_wake.h"
 #include "ss_wake_glue.h"
 #include "ss_venc.h"
@@ -1483,6 +1484,13 @@ const char *ss_service_live_gate(void)
     return ss_live_gate(p, stays_awake() ? true : false);
 }
 
+const char *ss_service_play_gate(void)
+{
+    if (ss_super_recovery()) return SS_PLAY_WHY_RECOVERY;
+    if (g_ss.guard.tripped) return SS_PLAY_WHY_SAFE_MODE;
+    return ss_service_live_gate();
+}
+
 const char *ss_service_wake_gate(aicam_bool_t have_key)
 {
     /* us-v4.3.1-14: instant wake is off in the recovery state (its connection is the leading
@@ -1584,6 +1592,8 @@ void ss_webhook_build_upload(cJSON *root, ss_sent_t *sent)
                                     g_ss.clips_low_battery));
             /* us-v4.3.1-6: "off", "starting", "on" or "failed" (with live_stream_reason) */
             ss_live_glue_status(st);
+            /* us-v4.3.1-18: playback { state, recording_id, position_ms, duration_ms, width, height, fps, reason } */
+            ss_play_glue_status(st);
             /* us-v4.3.1-8: "off", "connecting", "connected" or "failed" (with wake_reason) */
             ss_wake_glue_status(st);
             /* us-v4.3.1-10: the setting, and the encoder's numbers while it runs */
@@ -1683,6 +1693,8 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
         if (seen || queued) continue;
 
         if (!c->valid) {
+            /* us-v4.3.1-18: a refused play_recording is also shown in sitesentry.playback */
+            if (c->type == SS_CMD_PLAY_RECORDING) ss_play_glue_refused(c->u.play.recording_id, c->reason);
             record(c->id, AICAM_FALSE, c->reason);
             continue;
         }
@@ -1707,6 +1719,12 @@ void ss_webhook_upload_done(aicam_bool_t ok, const char *body, size_t len, const
         case SS_CMD_FORMAT_SD: do_format_sd(c); break;   /* us-v4.3.1-16 */
         case SS_CMD_LIVE_SNAPSHOTS: do_live(c); break;
         case SS_CMD_LIVE_STREAM: do_live_stream(c); break;
+        case SS_CMD_PLAY_RECORDING:   /* us-v4.3.1-18 */
+        case SS_CMD_STOP_PLAYBACK: {
+            const char *why = ss_play_glue_command(&c->u.play);   /* wipes the key */
+            record(c->id, why == NULL, why);
+            break;
+        }
         case SS_CMD_SET_WAKE: do_set_wake(c); break;
         case SS_CMD_SET_VIDEO: do_set_video(c); break;
         case SS_CMD_SET_IMAGE: do_set_image(c); break;
@@ -1786,6 +1804,8 @@ aicam_result_t ss_service_start(void)
     ss_super_start();
     /* live video on demand: its own task, so connecting never holds up uploads or detection */
     ss_live_glue_start();
+    /* us-v4.3.1-18: playback from the card; its reader task (the live video task connects it) */
+    ss_play_glue_start();
     /* instant wake: its own task (connecting can take seconds); the MQTT client has another */
     ss_wake_glue_start();
     if (lock()) {
@@ -1805,6 +1825,7 @@ aicam_result_t ss_service_stop(void)
     if (!g_ss.running) return AICAM_OK;
     ss_wake_glue_stop();
     ss_live_glue_stop();
+    ss_play_glue_stop();
     ss_rec_stop();
     ss_clip_stop();
     g_ss.running = AICAM_FALSE;

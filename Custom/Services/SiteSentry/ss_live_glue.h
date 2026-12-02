@@ -13,6 +13,7 @@
 
 #include "ss_live.h"
 #include "cJSON.h"
+#include "rtmp_service.h"
 #include <stdbool.h>
 
 #ifdef __cplusplus
@@ -30,6 +31,15 @@ void ss_live_glue_stop(void);
  * when accepted, else the reason to report in failed_command_ids. The command's key is wiped.
  */
 const char *ss_live_glue_command(ss_live_stream_cmd_t *c);
+
+/** us-v4.3.1-18: wakes the worker (playback asked for a connect or a stop). */
+void ss_live_glue_kick(void);
+/** us-v4.3.1-18: the installer's own RTMP stream is running or connecting. */
+bool ss_live_glue_installer_streaming(void);
+/** us-v4.3.1-18: playback takes the RTMP push: live view goes off (the latest command wins). */
+void ss_live_glue_preempt(void);
+/** us-v4.3.1-18: the plain reason for a failed portal connect (rtmp_service's result). */
+const char *ss_live_glue_reason(rtmp_portal_result_t why, bool tls);
 
 /** The state now, for the sitesentry block. */
 ss_live_state_t ss_live_glue_state(void);

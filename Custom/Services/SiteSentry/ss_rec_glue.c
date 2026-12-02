@@ -16,6 +16,7 @@
 #include "ss_recfs.h"
 #include "ss_service.h"
 #include "ss_super_glue.h"
+#include "ss_play_glue.h"           /* us-v4.3.1-18: a format stops playback first */
 #include "Video/video_stream_hub.h"
 #include "ai_service.h"
 #include "http_client.h"
@@ -142,6 +143,10 @@ typedef struct {
     char up_cmd[SS_REC_CMD_ID_LEN];
     volatile uint64_t up_sent, up_total;
     volatile bool up_active;
+
+    /* us-v4.3.1-18: the recording being played (play_recording) is not overwritten either */
+    bool play_pinned_set;
+    ss_reckey_t play_pinned;
 
     /* us-v4.3.1-16: format_sd (the index lock) */
     ss_fmt_t fmt;
@@ -549,7 +554,8 @@ static bool open_file(uint16_t file, const ss_recq_entry_t *e, uint64_t now)
     bool ok = false;
     if (ilock()) {
         uint64_t need = ss_recfs_reserve(g_rec.total_b) + SS_REC_FILE_MAX_BYTES;
-        int removed = ss_recfs_make_room(&g_ops, &g_rec.ix, need, g_rec.pinned_set ? &g_rec.pinned : NULL);
+        int removed = ss_recfs_make_room2(&g_ops, &g_rec.ix, need, g_rec.pinned_set ? &g_rec.pinned : NULL,
+                                          g_rec.play_pinned_set ? &g_rec.play_pinned : NULL);
         if (removed < 0) {
             g_rec.full_other = true;
             g_rec.sd = SS_SD_ERROR;
@@ -600,8 +606,8 @@ static void write_step(uint64_t now)
         g_rec.since_room += e->size;
         if (g_rec.since_room >= REC_ROOM_EVERY && ilock()) {
             g_rec.since_room = 0;
-            (void)ss_recfs_make_room(&g_ops, &g_rec.ix, ss_recfs_reserve(g_rec.total_b) + SS_REC_FILE_MAX_BYTES / 2u,
-                                     g_rec.pinned_set ? &g_rec.pinned : NULL);
+            (void)ss_recfs_make_room2(&g_ops, &g_rec.ix, ss_recfs_reserve(g_rec.total_b) + SS_REC_FILE_MAX_BYTES / 2u,
+                                      g_rec.pinned_set ? &g_rec.pinned : NULL, g_rec.play_pinned_set ? &g_rec.play_pinned : NULL);
             iunlock();
         }
     }
@@ -639,6 +645,8 @@ static void run_format(uint64_t now)
     if (!go) return;
     LOG_SVC_WARN("SiteSentry: formatting the SD card (asked by the %s)", g_rec.fmt.by_web ? "camera's web page" : "portal");
     ss_service_checkin_soon();
+    /* us-v4.3.1-18: playback lets go of the card first (it waits at most a few seconds) */
+    ss_play_glue_card_away(SS_PLAY_WHY_FORMAT);
     writer_abort("the SD card is being formatted");
     uint32_t code = 0;
     int rc = sd_format_guarded(REC_FMT_LOCK_MS, &code);
@@ -1275,4 +1283,64 @@ void ss_rec_status_json(cJSON *st)
         }
     }
     iunlock();
+}
+
+/* ---------- us-v4.3.1-18: playback (ss_play_glue.c) reads the card through these ---------- */
+
+const ss_recfs_ops_t *ss_rec_card_ops(void)
+{
+    return &g_ops;
+}
+
+const char *ss_rec_play_pin(const char *recording_id, ss_reckey_t *key, bool *open, uint32_t *duration_ms, bool pin)
+{
+    if (open) *open = false;
+    if (duration_ms) *duration_ms = 0;
+    if (!s_rec_started || !g_rec.running) return SS_PLAY_WHY_NOT_READY;
+    ss_reckey_t k;
+    if (!recording_id || !ss_reckey_parse(recording_id, &k)) return SS_PLAY_WHY_GONE;
+    if (!ilock_for(REC_LOCK_OTHERS_MS)) return SS_PLAY_WHY_CARD;   /* bounded: a damaged card's replay holds it */
+    const char *why = NULL;
+    int32_t i = g_rec.ix_ready ? ss_recindex_find(&g_rec.ix, &k) : -1;
+    if (g_rec.fmt.state == SS_FMT_QUEUED || g_rec.fmt.state == SS_FMT_RUNNING) why = SS_PLAY_WHY_FORMAT;
+    else if (!g_rec.mounted || g_rec.sd == SS_SD_MISSING) why = SS_PLAY_WHY_NO_CARD;
+    else if (!g_rec.ix_ready) why = SS_PLAY_WHY_CARD;
+    else if (i < 0 || (g_rec.ix.e[i].flags & (SS_RECE_GONE | SS_RECE_REMOVED))) why = SS_PLAY_WHY_GONE;
+    if (!why) {
+        if (pin) {
+            g_rec.play_pinned = k;
+            g_rec.play_pinned_set = true;
+        }
+        if (open) *open = (g_rec.ix.e[i].flags & SS_RECE_OPEN) != 0;
+        if (duration_ms) *duration_ms = g_rec.ix.e[i].duration_ms;
+        if (key) *key = k;
+    }
+    iunlock();
+    return why;
+}
+
+bool ss_rec_play_still_open(const ss_reckey_t *key)
+{
+    bool open = false;
+    if (!s_rec_started || !key || !ilock_for(REC_LOCK_OTHERS_MS)) return false;
+    int32_t i = g_rec.ix_ready ? ss_recindex_find(&g_rec.ix, key) : -1;
+    if (i >= 0) open = (g_rec.ix.e[i].flags & SS_RECE_OPEN) != 0;
+    iunlock();
+    return open;
+}
+
+void ss_rec_play_unpin(void)
+{
+    if (!s_rec_started) return;
+    if (ilock_for(REC_LOCK_OTHERS_MS)) {
+        g_rec.play_pinned_set = false;
+        iunlock();
+    } else {
+        g_rec.play_pinned_set = false;   /* a bool: the worst is one pass that still skips it */
+    }
+}
+
+bool ss_rec_format_busy(void)
+{
+    return s_rec_started && (g_rec.fmt.state == SS_FMT_QUEUED || g_rec.fmt.state == SS_FMT_RUNNING);
 }

@@ -542,13 +542,19 @@ uint64_t ss_recfs_reserve(uint64_t total)
 
 int ss_recfs_make_room(const ss_recfs_ops_t *ops, ss_recindex_t *ix, uint64_t need_free, const ss_reckey_t *pinned)
 {
+    return ss_recfs_make_room2(ops, ix, need_free, pinned, NULL);
+}
+
+int ss_recfs_make_room2(const ss_recfs_ops_t *ops, ss_recindex_t *ix, uint64_t need_free, const ss_reckey_t *pin_a,
+                        const ss_reckey_t *pin_b)
+{
     int removed = 0;
     if (!ops || !ix) return -1;
     for (;;) {
         uint64_t total = 0, free_b = 0;
         if (ops->space(ops->ctx, &total, &free_b) != 0) return -1;
         if (free_b >= need_free) return removed;
-        int32_t v = ss_recindex_oldest(ix, pinned);
+        int32_t v = ss_recindex_oldest2(ix, pin_a, pin_b);
         if (v < 0) return -1;
         ss_recent_t *e = &ix->e[v];
         ss_reckey_t k = { e->start, e->tag, e->seq };

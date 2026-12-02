@@ -81,6 +81,8 @@ static ss_cmd_type_t type_of(const char *t)
     if (strcmp(t, "set_record_mode") == 0) return SS_CMD_SET_RECORD_MODE;
     if (strcmp(t, "upload_recording") == 0) return SS_CMD_UPLOAD_RECORDING;
     if (strcmp(t, "format_sd") == 0) return SS_CMD_FORMAT_SD;
+    if (strcmp(t, "play_recording") == 0) return SS_CMD_PLAY_RECORDING;
+    if (strcmp(t, "stop_playback") == 0) return SS_CMD_STOP_PLAYBACK;
     return SS_CMD_UNKNOWN;
 }
 
@@ -167,6 +169,12 @@ bool ss_parse_command(const cJSON *obj, ss_command_t *c)
         break;
     case SS_CMD_UPLOAD_RECORDING:
         if (!ss_check_upload_recording(obj, &c->u.upload_recording, c->reason, sizeof(c->reason))) c->valid = false;
+        break;
+    case SS_CMD_PLAY_RECORDING:  /* us-v4.3.1-18 */
+        if (!ss_parse_play_recording(obj, &c->u.play, c->reason, sizeof(c->reason))) c->valid = false;
+        break;
+    case SS_CMD_STOP_PLAYBACK:
+        ss_parse_stop_playback(&c->u.play);
         break;
     default:
         refuse(c, "unknown command");

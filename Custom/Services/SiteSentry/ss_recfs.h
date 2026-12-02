@@ -193,6 +193,9 @@ uint64_t ss_recfs_reserve(uint64_t total);
  * removed, or -1 when there is not enough to remove (the card is full of other files).
  */
 int ss_recfs_make_room(const ss_recfs_ops_t *ops, ss_recindex_t *ix, uint64_t need_free, const ss_reckey_t *pinned);
+/** us-v4.3.1-18: the same with two pins (the upload's and the playback's); either may be NULL. */
+int ss_recfs_make_room2(const ss_recfs_ops_t *ops, ss_recindex_t *ix, uint64_t need_free, const ss_reckey_t *pin_a,
+                        const ss_reckey_t *pin_b);
 
 /** Checks the card can be written and read back (a 32 KB file in /rec, then removed). */
 ss_sd_status_t ss_recfs_probe(const ss_recfs_ops_t *ops, uint8_t *scratch, uint32_t scratch_cap);

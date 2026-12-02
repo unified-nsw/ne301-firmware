@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 super9016 slot cardfault wakestall osdorder sdfmt psram psram9016 psramsites
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live play playsites rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 super9016 slot cardfault wakestall osdorder sdfmt psram psram9016 psramsites
 all: test
-test: arming proto osd osdsites checkin clip clipmp4 live wake venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 super9016 slot cardfault wakestall osdorder sdfmt psram psram9016 psramsites tls chains rtmps wakee2e
+test: arming proto osd osdsites checkin clip clipmp4 live play playsites wake venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 super9016 slot cardfault wakestall osdorder sdfmt psram psram9016 psramsites tls chains rtmps wakee2e
 
 $(B):
 	@mkdir -p $(B)
@@ -99,8 +99,8 @@ rtmps: $(B)/rtmps_test
 	@sh rtmps_e2e.sh $(B)/rtmps_test $(B)/rtmps
 
 # ---------- patch 2: reply commands and acks ----------
-PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(SS)/ss_live.c $(SS)/ss_wake.c $(SS)/ss_tls_why.c $(SS)/ss_venc.c $(SS)/ss_image.c $(SS)/ss_recmode.c $(SS)/ss_mp4.c $(CJSON_DIR)/cJSON.c
-PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_tls_why.h $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h $(SS)/ss_live.h $(SS)/ss_wake.h $(SS)/ss_venc.h $(SS)/ss_image.h $(SS)/ss_recmode.h $(SS)/ss_recindex.h $(SS)/ss_mp4.h
+PROTO_SRCS := $(SS)/ss_proto.c $(SS)/ss_arming.c $(SS)/ss_osd.c $(SS)/ss_power.c $(SS)/ss_live.c $(SS)/ss_wake.c $(SS)/ss_tls_why.c $(SS)/ss_venc.c $(SS)/ss_image.c $(SS)/ss_recmode.c $(SS)/ss_mp4.c $(SS)/ss_play.c $(SS)/ss_recindex.c $(SS)/ss_recmp4.c $(CJSON_DIR)/cJSON.c
+PROTO_DEPS := $(PROTO_SRCS) $(SS)/ss_tls_why.h $(SS)/ss_proto.h $(SS)/ss_arming.h $(SS)/ss_osd.h $(SS)/ss_osd_assets.h $(SS)/ss_power.h $(SS)/ss_live.h $(SS)/ss_wake.h $(SS)/ss_venc.h $(SS)/ss_image.h $(SS)/ss_recmode.h $(SS)/ss_recindex.h $(SS)/ss_mp4.h $(SS)/ss_play.h $(SS)/ss_recfs.h $(SS)/ss_recmp4.h
 
 $(B)/proto_test: proto_test.c $(PROTO_DEPS) | $(B)
 	@$(CC) $(CFLAGS) -I$(SS) -I$(CJSON_DIR) proto_test.c $(PROTO_SRCS) -lm -o $@
@@ -138,7 +138,7 @@ clipmp4: $(B)/clip_test
 
 # ---------- Recording mode (set_record_mode, upload_recording, us-v4.3.1-13) ----------
 # rec: the pure rules (the commands, the recorder's state machine, the MP4 and side file, the index).
-REC_SRCS  := $(SS)/ss_recmp4.c $(SS)/ss_recindex.c $(PROTO_SRCS)
+REC_SRCS  := $(PROTO_SRCS)
 REC_DEPS  := $(REC_SRCS) $(SS)/ss_recmp4.h $(SS)/ss_recindex.h $(PROTO_DEPS)
 
 $(B)/rec_test: rec_test.c $(REC_DEPS) | $(B)
@@ -184,6 +184,18 @@ $(B)/recfs_test: recfs_test.c recfs_fx.c recfs_fx.h $(SS)/ss_recfs.h $(RECFS_SRC
 
 recfs: $(B)/recfs_test
 	@$(B)/recfs_test
+
+# ---------- play_recording (us-v4.3.1-18): the command, the state, seek, pacing, the card ----------
+PLAY_SRCS := $(RECFS_SRCS)
+$(B)/play_test: play_test.c recfs_fx.c recfs_fx.h $(SS)/ss_play.h $(SS)/ss_recfs.h $(PLAY_SRCS) $(REC_DEPS) $(FX_OBJS)
+	@$(CC) $(CFLAGS) $(FX_FLAGS) -I$(SS) -I$(CJSON_DIR) play_test.c recfs_fx.c $(PLAY_SRCS) $(FX_OBJS) -lm -o $@
+
+play: $(B)/play_test
+	@$(B)/play_test
+
+# the camera side: bounded waits, low priority, the burst rule, one owner of the push
+playsites:
+	@sh play_sites.sh $(ROOT)
 
 # recmp4: recordings made from a real H.264 stream by the camera's recorder and writer on a FileX exFAT
 # disk, the upload made from the card file as the camera sends it, and one cut short and recovered;

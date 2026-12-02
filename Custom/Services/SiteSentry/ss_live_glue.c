@@ -9,6 +9,7 @@
  */
 #include "ss_live_glue.h"
 #include "ss_live.h"
+#include "ss_play_glue.h"   /* us-v4.3.1-18: playback shares the RTMP push */
 #include "ss_rtmps.h"
 #include "ss_service.h"
 #include "rtmp_service.h"
@@ -88,7 +89,8 @@ static bool installer_streaming(void)
 
 static ss_live_link_t link_now(void)
 {
-    if (!rtmp_service_is_portal_stream()) return SS_LIVE_LINK_NONE;
+    /* us-v4.3.1-18: a playback stream is not live view's */
+    if (!rtmp_service_is_portal_stream() || rtmp_service_is_playback_stream()) return SS_LIVE_LINK_NONE;
     switch (rtmp_service_get_stream_state()) {
     case RTMP_STREAM_STATE_STREAMING:    return SS_LIVE_LINK_UP;
     case RTMP_STREAM_STATE_ERROR:        return SS_LIVE_LINK_LOST;
@@ -97,7 +99,7 @@ static ss_live_link_t link_now(void)
     }
 }
 
-static const char *reason_for(rtmp_portal_result_t why, bool tls)
+const char *ss_live_glue_reason(rtmp_portal_result_t why, bool tls)
 {
     switch (why) {
     case RTMP_PORTAL_BUSY:    return SS_LIVE_WHY_INSTALLER;
@@ -136,7 +138,7 @@ static void connect_job(void)
         if (r == AICAM_OK) {
             LOG_SVC_INFO("SiteSentry: live video on (connected in %lu ms)", (unsigned long)(osKernelGetTickCount() - t0));
         } else {
-            reason = reason_for(why, g_job.tls);
+            reason = ss_live_glue_reason(why, g_job.tls);
         }
     }
     if (reason) LOG_SVC_WARN("SiteSentry: live video to %s failed: %s", masked, reason);
@@ -176,12 +178,16 @@ static void live_task(void *arg)
         if (todo == SS_LIVE_DO_CONNECT) {
             connect_job();
         } else if (todo == SS_LIVE_DO_DISCONNECT) {
-            (void)rtmp_service_stop_portal_stream();
+            /* us-v4.3.1-18: only live view's own stream (playback may have taken the push) */
+            if (!rtmp_service_is_playback_stream()) (void)rtmp_service_stop_portal_stream();
             if (after == SS_LIVE_FAILED) LOG_SVC_WARN("SiteSentry: live video stopped: %s", reason);
             else LOG_SVC_INFO("SiteSentry: live video off");
         } else if (before != after && after == SS_LIVE_FAILED) {
             LOG_SVC_WARN("SiteSentry: live video stopped: %s", reason);
         }
+        /* us-v4.3.1-18: playback's connects and stops run here too, so the one RTMP push is only
+         * ever started or stopped by this task */
+        ss_play_glue_worker_pass();
     }
     (void)rtmp_service_stop_portal_stream();
 }
@@ -247,6 +253,8 @@ const char *ss_live_glue_command(ss_live_stream_cmd_t *c)
         /* DECISION: the installer's own stream wins; its settings are never touched */
         if (!refuse && installer_streaming()) refuse = SS_LIVE_WHY_INSTALLER;
     }
+    /* us-v4.3.1-18, DECISION: one RTMP push, the latest command wins: live view ends playback */
+    if (!refuse && !c->stop) ss_play_glue_preempt(SS_PLAY_WHY_LIVE);
     if (!refuse) {
         char masked[SS_LIVE_FULL_MAX];
         if (!c->stop) ss_live_mask(c->url, c->key, masked, sizeof(masked));
@@ -261,6 +269,33 @@ const char *ss_live_glue_command(ss_live_stream_cmd_t *c)
     wipe(c->url, sizeof(c->url));
     wipe(c->key, sizeof(c->key));
     return refuse;
+}
+
+/* us-v4.3.1-18 */
+void ss_live_glue_kick(void)
+{
+    if (g_lv.running && g_lv.wake) osSemaphoreRelease(g_lv.wake);
+}
+
+bool ss_live_glue_installer_streaming(void)
+{
+    return installer_streaming();
+}
+
+void ss_live_glue_preempt(void)
+{
+    bool was = false;
+    if (lock()) {
+        was = g_lv.live.want;
+        if (was) {
+            ss_live_stream_cmd_t stop;
+            memset(&stop, 0, sizeof(stop));
+            stop.stop = true;
+            ss_live_request(&g_lv.live, &stop, rtc_get_uptime_ms());   /* off; the worker stops its stream */
+        }
+        unlock();
+    }
+    if (was) LOG_SVC_INFO("SiteSentry: live video off (a recording is to play)");
 }
 
 ss_live_state_t ss_live_glue_state(void)

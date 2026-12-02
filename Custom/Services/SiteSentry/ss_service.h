@@ -90,6 +90,12 @@ void ss_service_checkin_soon(void);
 const char *ss_service_live_gate(void);
 
 /**
+ * us-v4.3.1-18, play_recording: NULL while playback is allowed (not in recovery or safe mode,
+ * then the same power gate as live_stream), else the reason.
+ */
+const char *ss_service_play_gate(void);
+
+/**
  * us-v4.3.1-8, instant wake: NULL while the wake connection is allowed (mains or solar power,
  * Full speed, not in safe mode, the webhook set up, the key present), else the reason
  * (ss_wake_gate). Takes no lock: called by the wake task.
