@@ -757,3 +757,39 @@ pure module at `-Os` (as the App now builds 17 of them). New:
 handshake each time, while a firmware build ran beside it, and passed in seven runs on its own: it
 gives `openssl s_server` 0.3 s to start, which is short on a loaded machine. Not changed by 9018.
 Commits are made inside the image, with CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-19 (2026-12-03)
+
+Branch `sitesentry`, built with `make pkg VERSION_BUILD=9019` on 9018's build tree (make rebuilt
+what changed), behind the build sandbox's proxy. No warnings (the App is built with `-Werror`).
+New in 9019 (`docs/SITESENTRY.md` "The stack overflow in the format (9019)"):
+- `d2823f0`: `sd_format_card` formats in the card's own media block; its frame drops from 11,272
+  to 144 bytes (`sd_file.su`).
+- `146c111`: the task stacks from the measured call graph (16 KB, `sitesentry` 24 KB, all in
+  PSRAM), `sitesentry.stack_free` on every check-in, `stack_budget.py` and `stacksites`.
+
+**The web pages did not change**: the web package is still 1.5.0.9006 and need not be loaded again.
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9019_pkg.bin` (load this) | 4163328 | `e9a7c95bd047ed2e1c43b615d9854e46db493b4cbdeb4bac94f0dbd12a4231d2` |
+| `ne301_Web_v1.5.0.9006_pkg.bin` (unchanged pages, rebuilt) | 330833 | `51fbc1111722a67675d12ba7914f3db452bd898d24f647b3abefc30e049680ae` |
+| `ne301_App.bin` | 4161252 | `ef7ede1b09bfe5b0f422eca1f91514e3cc4bdeeee82c8d481b34b503773440a8` |
+| `ne301_Web.bin` | 329809 | `4ac1047119bf47d39b8c95233f2b06d9e21ae57126cda7bb959a7cc6c1392e46` |
+
+The App grew by 136 bytes from 9018 (the `stack_free` report) and may use 4,193,280 bytes, so
+**32,028 bytes (about 31 KB) are left**. The PSRAM section grew by 49,152 bytes (the larger
+stacks) to 58,688,544 of its 60 MB; internal RAM (`.bss`, `.data`) is unchanged.
+`Script/verify_ota_package.py` passes on both packages. The ELF is kept with the packages
+(`ne301_App_9019.elf`).
+
+**The stack budget** (`Custom/Services/SiteSentry/test/stack_budget.py`): every App source compiled
+again with its own response file and `-fcallgraph-info=su` (an analysis copy; the release objects
+are not touched), then `stack_budget.py <folder>`. On 9019 every task's worst chain plus 1 KB fits
+(table in `docs/SITESENTRY.md`); on 9018's sources it fails on `ss_rec` (14,136 bytes in 8 KB, the
+format), `ss_recup`, `ss_play`, `ss_clip`, `ss_wake` and `sitesentry`.
+
+Host-side tests: every suite of 9018 again and the new `stacksites`, all passing at `-O1` in one
+run (24 counted suites, 6,577 checks; `chains` passed this time). No pure `-Os` module changed, so
+the `-Os` run of 9018 was not repeated.
+Commits are made inside the image, with CamThink's commit hooks on.

@@ -84,6 +84,7 @@ evidence regardless); the event's outcome must keep "events only move up", as it
   `sitesentry.osd_live_view` (true when the label is also on the camera's live video stream).
 - New in us-v4.3.1-6: `sitesentry.live_stream` and `sitesentry.live_stream_reason` (section 13).
 - New in us-v4.3.1-18: `sitesentry.playback` (section 29).
+- New in us-v4.3.1-19: `sitesentry.stack_free` (section 30).
 - `failed_command_ids` entries are always `{ "id", "reason" }` objects.
 - New optional top-level `sitesentry` object: `armed` (true, false or null), `schedule`
   (`none`, `ok`, `expired`, `clock_not_set`), `detect`, `record_while_disarmed`, `power_mode`
@@ -1906,3 +1907,36 @@ The camera has one RTMP push. **The latest command wins:**
 
 Tests (`parse.ts`): each `playback.state`; a `playing` block with every field; `still_recording`;
 each `reason`; a refusal with `recording_id`; an upload with no `playback` (older firmware).
+
+## 30. Every task's stack margin on every check-in (`sitesentry.stack_free`, us-v4.3.1-19)
+
+9017 stopped on a stack overflow in the recorder's task as a format began (the format kept an 11 KB
+block on an 8 KB stack; see `docs/SITESENTRY.md` "The stack overflow in the format (9019)"). 9019
+fixes it, gives the tasks that touch the card or the network bigger stacks, and reports every
+SiteSentry task's margin, so a task running low shows on the server before it stops the camera.
+
+```json
+"stack_free": { "sitesentry": 15120, "webhook_push": 3400, "ss_super": 2900, "ss_clip": 9800,
+  "ss_rec": 12100, "ss_recup": 14500, "ss_wake": 11800, "ss_live": 12900, "ss_play": 15900,
+  "web_server": 21000, "encTask": 3100, "tcpip_thread": 2600 }
+```
+
+- **New `sitesentry.stack_free`** (object, every upload that carries the `sitesentry` block): for
+  each task, the least free stack it has had since this start (its high-water mark), in bytes. A
+  task that is not running is left out (for example `ss_play` before the first start, or on older
+  firmware). The values above are only an example.
+- The stacks (bytes): `sitesentry` 24576, `webhook_push` 16384, `ss_super` 4096, `ss_clip` 16384,
+  `ss_rec` 16384, `ss_recup` 16384, `ss_wake` 16384, `ss_live` 16384, `ss_play` 16384,
+  `web_server` 32768. `encTask` and `tcpip_thread` are CamThink's.
+- `sitesentry.web_stack_free` (section 28) is unchanged and equals `stack_free.web_server`.
+
+What the portal should do:
+
+1. **Parse** `stack_free` as an optional map of task name to number; keep unknown names.
+2. **Staff diagnostics page**: show it as a small table (task, bytes free), lowest first.
+3. **Alert staff** once per camera and start when any task is under 1024 bytes free (a stack
+   that low is one deep call from a fault), naming the task. Do not alert customers.
+4. Keep the latest value per camera; no history is needed.
+
+Tests (`parse.ts`): an upload with every task; one with some tasks missing; one with a task under
+1024 (the staff alert); an older upload without `stack_free`.

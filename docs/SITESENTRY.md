@@ -50,13 +50,14 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 22. [Formatting the SD card (9016)](#formatting-the-sd-card-9016)
 23. [The web server fault after 9016 (9017)](#the-web-server-fault-after-9016-9017)
 24. [Playing a recording (9018)](#playing-a-recording-9018)
-25. [What the camera stores](#what-the-camera-stores)
-26. [Building](#building)
-27. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-28. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-29. [Bench test plan](#bench-test-plan)
-30. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-31. [Licence](#licence)
+25. [The stack overflow in the format (9019)](#the-stack-overflow-in-the-format-9019)
+26. [What the camera stores](#what-the-camera-stores)
+27. [Building](#building)
+28. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+29. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+30. [Bench test plan](#bench-test-plan)
+31. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+32. [Licence](#licence)
 
 ## What the fork does
 
@@ -3477,8 +3478,9 @@ side is `docs/PORTAL-CHANGES.md` section 29 (`play_recording`, `stop_playback`,
   playback first and waits at most 3 s for it to let go of the card.
 - **Memory**, only while playing, from the PSRAM pool: the frame table (8 bytes a frame, about
   72 KB for 5 minutes at 30 fps) and one buffer the size of the largest frame (at least 64 KB, at
-  most 768 KB). The RTMP queue is live view's (6 MB, only while a stream runs). Fixed: an 8 KB task
-  stack and a 4 KB scratch buffer in PSRAM.
+  most 768 KB). The RTMP queue is live view's (6 MB, only while a stream runs). Fixed: a 16 KB task
+  stack (8 KB in 9018, see "The stack overflow in the format (9019)") and a 4 KB scratch buffer in
+  PSRAM.
 - **One push.** The live video task (`ss_live`) is the only one that starts or stops the RTMP
   push, for live view and playback alike, so the two can never race. The latest command wins:
   `play_recording` turns live view off, `live_stream` ends playback (`live view started`). The
@@ -3539,9 +3541,10 @@ playback, or the reverse, can be made. The host suite passes with those modules 
 
 ### Bench test (for Lucas, once the portal sends `play_recording`)
 
-Only after 9017 has passed its own bench test (9018 is built on it).
+On 9019 or later, not on 9018 (see "The stack overflow in the format (9019)"), and only after
+9019 has passed its own bench test.
 
-Load only `ne301_App_signed_v4.3.1.9018_pkg.bin` (the web pages are unchanged). The camera on mains,
+Load the newest build (9019 or later; the web pages are unchanged). The camera on mains,
 Power mode Full speed, Recording mode on, a card in, instant wake on. Make three recordings by
 walking in front of the camera (one at video quality `standard`, one at `hd` if you can), each at
 least 30 s long.
@@ -3568,6 +3571,128 @@ least 30 s long.
 
 Send the camera's log and say how long each start took, what each drag looked like, and anything
 odd.
+
+## The stack overflow in the format (9019)
+
+**Bench, 3 Dec.** Lucas loaded 9017 (App), then web pages 9006, remotely. The SiteSentry tab
+loaded (9017's web server fix works). The 128 GB card had been reporting `sd_init error 0x2` (FileX
+`FX_MEDIA_INVALID`: no file system it can read), so he pressed Format SD on the camera's page. The
+camera stopped about 29 s into the start: "a hard fault stopped the processor in ss_rec; pc
+0x9003f5f0 lr 0x9003f53d; cfsr 0x00100000". The format was cut, so the next start left the card
+alone and said why (`camera.sd_formatted`: "the camera restarted while formatting the SD card, so it
+is left alone; format it again"). 9017 had not been up 10 minutes in any of its starts, so after
+its third start FSBL went back to 9015 by itself. 9015 has no format; it is up, with the card in
+error and recording off.
+
+### What is proven
+
+- **Where.** Against 9017's own ELF (`ne301_App_9017.elf`, saved with that build), `addr2line` and
+  `objdump`: pc `0x9003f5f0` is the second instruction of `sd_format_card`
+  (`Custom/Hal/sd_file.c`), `sub.w sp, sp, #11200`, the one that makes its stack frame. lr
+  `0x9003f53d` is the return into `sd_format_guarded` just after `bl sd_format_card`.
+- **Why.** CFSR `0x00100000` is the usage fault STKOF (bit 20): the Cortex-M55 stopped a stack
+  pointer going below its task's stack limit. HFSR `0x400...` (FORCED, bit 30) is the same fault passed
+  up. `sd_format_card` kept an `FX_MEDIA` (FileX's control block for a card, with its sector and
+  FAT caches) on its stack: its frame was **11,272 bytes** (GCC's own `-fstack-usage` for the build:
+  `sd_file.su`, and the instructions above: 20 pushed, then 11,200 + 52). It ran on the recorder's
+  task, `ss_rec` (9016 put the format there), whose stack was **8,192 bytes**. writer_task (88),
+  run_format (32), sd_format_guarded (24) and sd_format_card (11,272) need 11,416 bytes before FileX
+  is even called (FileX's format adds about 2.7 KB more). It could never have fitted: every format
+  on 9016, 9017 or 9018, on any card, stops the camera the same way. The card's state had nothing to
+  do with it.
+- **Why "about 29 s".** Nothing formats by itself at a start: the web page's format is not kept
+  across a restart, a portal `format_sd` cut by a restart ends as failed and is never run again
+  (9016), and a card whose format was cut is left alone. Each fault was a press of Format SD (the
+  page asks to confirm each time). Lucas's page was open, so the first press after a start came as
+  soon as the page answered again; the recorder's task takes the format within a second.
+- **Why it went back to 9015.** FSBL counts every start of a new firmware until the firmware
+  confirms itself (10 minutes up and healthy). The App load, the web pages load and the starts
+  after each fault all count: the third start that did not stay up sent the camera back. It did
+  not need three faults.
+
+### The fix
+
+- `sd_format_card` formats in the card's own media block (`g_sd.sdio_disk`, closed and cleared
+  before, cleared again before the card is opened, and after a failed format). The card's lock is
+  held for the whole format and the card's task does nothing while the mode is FORMATING, so nothing
+  else uses that block meanwhile. Its frame is now 144 bytes, and the whole format path from the
+  recorder's task is 2,920 bytes at its deepest.
+- **Every SiteSentry task's stack, measured.** `test/stack_budget.py` reads the call graph GCC
+  writes for the App (`-fcallgraph-info=su`), follows the calls through a pointer it knows (FileX to
+  its card driver, the file layer to the SD card's functions, the recorder's card operations by
+  name) and adds up the deepest chain of frames from each task's entry. With 9018's sizes it found
+  more tasks whose worst chain does not fit:
+
+| Task | Stack before | Worst chain (bytes) | Stack now | To spare after a 1 KB margin |
+|---|---|---|---|---|
+| `ss_rec` (recorder, format) | 8 KB | 14,136 in 9018 (the format), 9,400 now | 16 KB | 5,960 |
+| `ss_recup` (recording upload) | 8 KB | 9,232 | 16 KB | 6,128 |
+| `ss_play` (playback reader) | 8 KB | 8,992 | 16 KB | 6,368 |
+| `ss_clip` (alarm clips) | 8 KB | 13,032 | 16 KB | 2,328 |
+| `ss_wake` (instant wake) | 8 KB | 13,360 | 16 KB | 2,000 |
+| `sitesentry` (detect, check-ins) | 16 KB | 15,824 | 24 KB | 7,728 |
+| `ss_live` (RTMP connect) | 16 KB | 13,240 | 16 KB | 2,120 |
+| `webhook_push` | 16 KB | 14,232 | 16 KB | 1,128 |
+| `ss_super` | 4 KB | 2,608 | 4 KB | 464 |
+
+  The deep chains other than the format are worst cases the camera may never reach: opening a
+  recording's file in a folder (the SD layer's path buffers, 1.3 KB and 1.1 KB, then FileX's
+  directory search, 1.4 KB) at the same time as the card driver writes a log line that rotates the
+  log file; and, for `ss_wake` and `sitesentry`, stock code that reconnects WiFi from inside a
+  read of the network's state when a camera on PoE or 4G loses that link
+  (`communication_service.c`, `check_and_handle_hardware_change`, about 9 KB). They are counted all
+  the same. All these stacks are in PSRAM (48 KB more of about 31 MB free), so no internal RAM and
+  no App space is used.
+- **The margin on every check-in.** `sitesentry.stack_free` gives each task's least free stack
+  since the start (its high-water mark, bytes): `sitesentry`, `webhook_push`, `ss_super`, `ss_clip`,
+  `ss_rec`, `ss_recup`, `ss_wake`, `ss_live`, `ss_play`, `web_server`, `encTask`, `tcpip_thread`.
+  `web_stack_free` stays as before.
+
+### Tests
+
+- `stacksites` (new, host): `sd_format_card` keeps no `FX_MEDIA` on its stack and formats in the
+  card's own block; each task's stack is at least the size above and in PSRAM; the check-in carries
+  `stack_free` for all 12 tasks. It fails on 9018's sources.
+- `stack_budget.py` (on the ARM build, `Custom/Services/SiteSentry/test/stack_budget.py <folder of
+  .ci files>`): every task's worst chain plus 1 KB fits its stack, and `sd_format_card`'s frame is
+  under 1 KB. Run against 9018's sources it fails on `ss_rec` (14,136 bytes in 8 KB, the format),
+  `ss_recup`, `ss_play`, `ss_clip`, `ss_wake` and `sitesentry`; against 9019 every task passes.
+- Every other suite, all passing, as for 9018.
+- Not checked without the camera: the format of the 128 GB card itself (the host tests format
+  FileX cards in memory, not through `sd_format_card`).
+
+### 9018 must not be loaded
+
+9018 has the same format on the same 8 KB task (and the same smaller stacks). A Format SD press on
+9018 stops the camera exactly as on 9017. 9019 is 9018 with this fix; load 9019 instead.
+
+### Bench test (for Lucas, remotely)
+
+Load only `ne301_App_signed_v4.3.1.9019_pkg.bin` (the web pages stay 1.5.0.9006). Do **not** press
+Format SD until step 3.
+
+1. **It starts.** Within a few minutes the camera checks in with `fw_version` `us-v4.3.1-19` and a
+   `sitesentry.stack_free` block. If the check-in says the camera is in recovery, wait the 10
+   minutes (Format SD is refused in recovery).
+2. **Let it confirm itself.** Leave it 10 minutes with check-ins answered. The camera's log says
+   `this firmware is confirmed good (up and healthy); it will not be rolled back`. From here a fault
+   is one restart, not a rollback.
+3. **Format.** On the camera's page press Format SD once and confirm. Expect "formatting" then
+   done: about 1 to 2 minutes for 128 GB. `sitesentry.sd.status` `ok`, file system exFAT, about
+   119 GB in total. No restart (`uptime` keeps growing).
+4. **The margin.** In the next check-in, `stack_free.ss_rec` should be well above 4,000 (the
+   format used under 3 KB of its 16 KB).
+5. **Recording.** Recording mode on, walk in front of the camera for a minute. A recording appears
+   in `recordings_new` and `stack_free` stays above 1,000 for every task.
+
+Send the check-in with `stack_free` from steps 1 and 4 and the camera's log around the format.
+
+**If 9019 also faults.** Before step 2 (not yet confirmed): three starts that do not stay up send
+the camera back to 9015 by itself, as today; it comes back online within a few minutes. After step
+2: a fault restarts the camera once (about 10 s), the `camera.restarted` report says where, and a
+format cut that way is never retried; the card is left alone. Two faults in a row start it in
+recovery (card, recording and clips off; check-ins and the web page on) until it has run 10
+minutes. The camera stays reachable either way; we load 9015 or a fixed build remotely.
 
 ## What the camera stores
 
