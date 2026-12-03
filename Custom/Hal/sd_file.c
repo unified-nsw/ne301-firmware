@@ -1806,8 +1806,12 @@ static int sd_format_card(uint32_t *code)
         LOG_DRV_INFO("Media closed before formatting.\n");
     }
 
-    FX_MEDIA temp_media;
-    memset(&temp_media, 0, sizeof(FX_MEDIA));
+    /* us-v4.3.1-19: the format works in the card's own media block (closed and cleared above, or
+     * never opened, and the card's lock is held), not in an FX_MEDIA on the caller's stack. That
+     * block made this function's frame 11,272 bytes: 9017 formatted on the recorder's task (8 KB
+     * stack) and the processor stopped on a stack overflow (STKOF) as the format began. */
+    FX_MEDIA *fmt_media = &g_sd.sdio_disk;
+    memset(fmt_media, 0, sizeof(FX_MEDIA));
 
     LOG_DRV_INFO("Starting SD format...\n");
     HAL_SD_CardInfoTypeDef cardinfo;
@@ -1825,7 +1829,7 @@ static int sd_format_card(uint32_t *code)
         return SD_FMT_NO_ANSWER;
     }
     unsigned int status = fx_media_exFAT_format(
-        &temp_media,
+        fmt_media,
         fx_stm32_sd_driver,
         0,
         (UCHAR*)fx_sd_media_memory,
@@ -1843,13 +1847,15 @@ static int sd_format_card(uint32_t *code)
     if (status == FX_SUCCESS) {
         LOG_DRV_INFO("exFAT format successful.\n");
     } else {
+        memset(&g_sd.sdio_disk, 0, sizeof(FX_MEDIA));   /* us-v4.3.1-19: left cleared */
         g_sd.mode = SD_MODE_UNKNOWN;
         LOG_DRV_ERROR("exFAT format failed: 0x%02X (%u)\n", status, status);
         if (code) *code = status;
         return SD_FMT_FAILED;
     }
 
-    // Open after formatting
+    // Open after formatting (us-v4.3.1-19: from a cleared block, as the card's task opens it)
+    memset(&g_sd.sdio_disk, 0, sizeof(FX_MEDIA));
     status = fx_media_open(
         &g_sd.sdio_disk,
         FX_SD_VOLUME_NAME,
