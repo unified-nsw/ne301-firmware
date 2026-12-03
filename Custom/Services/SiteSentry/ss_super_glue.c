@@ -648,6 +648,25 @@ void ss_super_add_to_status(cJSON *st, bool *sent)
     /* us-v4.3.1-17: the web server's stack high-water mark (32 KB stack), and any lock refused
      * because its pointer was not in RAM (the first one's pointer and caller) */
     cJSON_AddNumberToObject(st, "web_stack_free", ss_super_web_stack_free());
+    /* us-v4.3.1-19 (9017 stopped on a stack overflow in ss_rec): every SiteSentry task's stack
+     * high-water mark, so the portal sees each task's margin */
+    cJSON *sf = cJSON_AddObjectToObject(st, "stack_free");
+    if (sf) {
+        static const char *const names[] = {
+            "sitesentry", "webhook_push", "ss_super", "ss_clip", "ss_rec", "ss_recup", "ss_wake",
+            "ss_live", "ss_play", "web_server", "encTask", "tcpip_thread"
+        };
+        osThreadId_t ids[48];
+        uint32_t n = osThreadEnumerate(ids, 48);
+        for (size_t w = 0; w < sizeof(names) / sizeof(names[0]); w++) {
+            for (uint32_t i = 0; i < n; i++) {
+                const char *nm = osThreadGetName(ids[i]);
+                if (!nm || strcmp(nm, names[w]) != 0) continue;
+                cJSON_AddNumberToObject(sf, names[w], ss_super_stack_free(ids[i]));
+                break;
+            }
+        }
+    }
     uint32_t bad = rtos2_bad_mutex_count;
     if (bad) {
         cJSON *b = cJSON_AddObjectToObject(st, "bad_lock");

@@ -9,7 +9,7 @@
  * staging buffer (384 KB) and the open file's frame table (max_s x 40 frames x 8 bytes: 96 KB
  * at 300 s). The index takes 24 bytes a recording (grown as needed, 768 KB at most). An upload
  * takes its recording's frame table and moov (about 16 bytes a frame: 150 KB for 5 minutes) while
- * it runs. Fixed in PSRAM: the two task stacks (8 KB each), a 32 KB scratch buffer, the upload
+ * it runs. Fixed in PSRAM: the two task stacks (16 KB each since 9019), a 32 KB scratch buffer, the upload
  * requests (4, with their addresses) and results.
  */
 #include "ss_rec_glue.h"
@@ -38,7 +38,7 @@
 #include <stdio.h>
 #include <sys/stat.h>
 
-#define REC_TASK_STACK       (8 * 1024)
+#define REC_TASK_STACK       (16 * 1024)   /* 9019: was 8 KB, see test/stack_budget.py */
 #define REC_ARENA_MB         8
 #define REC_TAB              2048
 #define REC_STAGE            (384u * 1024u)

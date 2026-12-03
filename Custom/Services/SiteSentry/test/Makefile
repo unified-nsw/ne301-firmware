@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live play playsites rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 super9016 slot cardfault wakestall osdorder sdfmt psram psram9016 psramsites
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live play playsites rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 super9016 slot cardfault wakestall osdorder sdfmt psram psram9016 psramsites stacksites
 all: test
-test: arming proto osd osdsites checkin clip clipmp4 live play playsites wake venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 super9016 slot cardfault wakestall osdorder sdfmt psram psram9016 psramsites tls chains rtmps wakee2e
+test: arming proto osd osdsites checkin clip clipmp4 live play playsites wake venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 super9016 slot cardfault wakestall osdorder sdfmt psram psram9016 psramsites stacksites tls chains rtmps wakee2e
 
 $(B):
 	@mkdir -p $(B)
@@ -196,6 +196,11 @@ play: $(B)/play_test
 # the camera side: bounded waits, low priority, the burst rule, one owner of the push
 playsites:
 	@sh play_sites.sh $(ROOT)
+
+# us-v4.3.1-19: the task stacks (9017's stack overflow in the format); stack_budget.py is the
+# frame-by-frame check on the ARM build
+stacksites:
+	@sh stack_sites.sh $(ROOT)
 
 # recmp4: recordings made from a real H.264 stream by the camera's recorder and writer on a FileX exFAT
 # disk, the upload made from the card file as the camera sends it, and one cut short and recovered;

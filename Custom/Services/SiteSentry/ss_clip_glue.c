@@ -32,7 +32,7 @@
 #include <sys/stat.h>
 
 #define CLIP_DIR             "/clips"
-#define CLIP_TASK_STACK      (8 * 1024)
+#define CLIP_TASK_STACK      (16 * 1024)   /* 9019: was 8 KB, see test/stack_budget.py */
 #define CLIP_TAB             512             /* frames: 15 s at 30 fps plus a GOP of lead-in */
 #define CLIP_NO_VIDEO_MS     5000            /* a recording with no frame for this long is given up */
 #define CLIP_RELEASE_MS      10000           /* the buffer is given back this long after it stops being wanted */

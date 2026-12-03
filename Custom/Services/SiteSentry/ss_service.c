@@ -66,7 +66,7 @@
 #define SS_STATE_TMP_PATH  "/sitesentry.tmp"
 #define SS_STATE_MAX_BYTES (16 * 1024)
 
-#define SS_TASK_STACK      (4096 * 4)
+#define SS_TASK_STACK      (4096 * 6)   /* 9019: was 16 KB, see test/stack_budget.py */
 #define SS_QUEUE_COUNT     8
 
 /* the camera's clock is trusted from 2024-01-01 on; before that it was never set */

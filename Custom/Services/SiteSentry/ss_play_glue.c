@@ -36,7 +36,7 @@
 #include <stdio.h>
 #include <sys/stat.h>
 
-#define PLAY_TASK_STACK      (8 * 1024)
+#define PLAY_TASK_STACK      (16 * 1024)   /* 9019: was 8 KB, see test/stack_budget.py */
 #define PLAY_POLL_MS         20
 #define PLAY_IDLE_MS         200
 #define PLAY_HOLD_MS         50

@@ -25,7 +25,7 @@
 
 /* the wake task makes the client: the roots are parsed here (mbedTLS x509, a few KB of stack);
  * the TLS handshake itself runs in the MQTT client's own task (16 KB) */
-#define WAKE_TASK_STACK   (8 * 1024)
+#define WAKE_TASK_STACK   (16 * 1024)   /* 9019: was 8 KB, see test/stack_budget.py */
 #define WAKE_POLL_MS      250
 
 static struct {
