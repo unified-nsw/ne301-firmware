@@ -221,14 +221,18 @@ static void probe_cb(void *ctx)
 
 /* ---------- the report ---------- */
 
+/* us-v4.3.1-20: osThreadEnumerate lists tasks in the order they were created and stops at the
+ * array's size; 9019's 48 left out the last ones started (ss_play, ss_wake) */
+#define SS_THREADS_MAX 128u
+
 static void stacks(ss_hang_t *h)
 {
     static const char *const names[SS_HANG_STACKS] = {
         "sitesentry", "webhook_push", "ss_clip", "ss_rec", "ss_recup", "ss_wake", "encTask", "tcpip_thread",
         "web_server"   /* us-v4.3.1-17 */
     };
-    osThreadId_t ids[48];
-    uint32_t n = osThreadEnumerate(ids, 48);
+    static osThreadId_t ids[SS_THREADS_MAX];   /* the supervisor's task only */
+    uint32_t n = osThreadEnumerate(ids, SS_THREADS_MAX);
     int k = 0;
     for (int w = 0; w < SS_HANG_STACKS; w++) {
         for (uint32_t i = 0; i < n; i++) {
@@ -257,8 +261,8 @@ uint32_t ss_super_stack_free(void *thread)
 
 uint32_t ss_super_web_stack_free(void)
 {
-    osThreadId_t ids[48];
-    uint32_t n = osThreadEnumerate(ids, 48);
+    static osThreadId_t ids[SS_THREADS_MAX];   /* the SiteSentry task only (its check-in) */
+    uint32_t n = osThreadEnumerate(ids, SS_THREADS_MAX);
     for (uint32_t i = 0; i < n; i++) {
         const char *nm = osThreadGetName(ids[i]);
         if (nm && strcmp(nm, "web_server") == 0) return ss_super_stack_free(ids[i]);
@@ -656,8 +660,11 @@ void ss_super_add_to_status(cJSON *st, bool *sent)
             "sitesentry", "webhook_push", "ss_super", "ss_clip", "ss_rec", "ss_recup", "ss_wake",
             "ss_live", "ss_play", "web_server", "encTask", "tcpip_thread"
         };
-        osThreadId_t ids[48];
-        uint32_t n = osThreadEnumerate(ids, 48);
+        static osThreadId_t ids[SS_THREADS_MAX];   /* the SiteSentry task only */
+        uint32_t n = osThreadEnumerate(ids, SS_THREADS_MAX);
+        /* us-v4.3.1-20: how many tasks there are (9019 listed 48 at most and missed ss_play and
+         * ss_wake, the last ones started) */
+        cJSON_AddNumberToObject(st, "thread_count", n);
         for (size_t w = 0; w < sizeof(names) / sizeof(names[0]); w++) {
             for (uint32_t i = 0; i < n; i++) {
                 const char *nm = osThreadGetName(ids[i]);
