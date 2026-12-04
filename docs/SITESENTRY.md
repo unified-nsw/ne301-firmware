@@ -3884,7 +3884,7 @@ several recordings meant waiting for each earlier one. 9021 adds `"replace": tru
 - The queue's order and the replace rules are pure code in `ss_recmode.c` (`ss_recup_admit`,
   `ss_recup_pick`, `ss_recup_end`), next to the request slots in `ss_rec_glue.c`.
 - A replace request ends every earlier replace request: a waiting one at once, the one being sent
-  through a flag `body_read` checks before every piece and inside its wait for a detect burst. The
+  through a flag `body_read` checks before every piece (32 KB from 9021's upload change) and inside its wait for a detect burst. The
   HTTP client then closes the connection; the slot ends with `replaced` and is not tried again.
   If the server had already answered 2xx, the upload counts as done.
 - A replace request goes before waiting downloads; a download being sent is never cut.
@@ -3895,6 +3895,26 @@ several recordings meant waiting for each earlier one. 9021 adds `"replace": tru
 Tests: `make rec` (the order, replaced waiting and in-flight requests, aliases and a full alias
 list, a download never cut, the full queue, `replace` parsing) and `make recsites` (`body_read`
 checks for a replace inside the burst wait).
+
+### The slow upload (not settled)
+
+A 3.4 MB recording took about 40 s on Wi-Fi (about 85 KB/s), while live video sends about
+2.5 Mbit/s on the same network. Reading the code, the cause is not clear:
+
+- The send path is the same as RTMP's (`ms_network_send`, TLS records of up to 16 KB, the same
+  lwIP buffers) and does not wait for anything per piece.
+- An 8 KB read from the card is a few milliseconds; 425 of them is a second or two, not 40.
+- The 40 s may include the command's trip to the camera and the camera's check-in.
+
+At 85 KB/s each 8 KB piece took about 95 ms, which looks like a wait per piece rather than a
+slow link, but nothing in the code shows one. 9021 makes two safe changes and measures the rest:
+
+- **32 KB pieces** (were 8 KB, `http_client.c`, also for clips): a quarter of the card reads, card
+  locks and send calls, and two full TLS records a piece instead of one half-full one.
+- **The time is split**: the log line "N bytes in M ms (reading the card R ms, waiting for bursts
+  B ms, the rest at K kbit/s)", and `upload_ms` and `card_ms` on `recording_done`
+  (`docs/PORTAL-CHANGES.md` section 32). If `card_ms` is most of `upload_ms`, the card read is
+  the limit; if not, it is the network side, and the next step is a capture of the connection.
 
 ## What the camera stores
 

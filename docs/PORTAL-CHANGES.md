@@ -2014,7 +2014,7 @@ fallback can now say that its request replaces its earlier ones.
   leave it out and queue as before. 9018 to 9020 ignore it and queue.
 - **When `replace` is true:**
   - every earlier `replace` upload that has not finished ends: a waiting one at once, the one being
-    sent at its next 8 KB piece (on Wi-Fi about a tenth of a second; on a stalled link up to the
+    sent at its next 32 KB piece (on Wi-Fi well under a second; on a stalled link up to the
     30 s send time-out). Each gets `recording_failed` with the new reason **`replaced`** ("a newer
     upload replaced it"). If every byte had already gone, it finishes and reports
     `recording_done` as usual. Storage keeps nothing of a PUT that did not finish (please confirm
@@ -2028,6 +2028,11 @@ fallback can now say that its request replaces its earlier ones.
   extra command ids are kept on one upload; a fourth pushes out the oldest, which gets `replaced`.)
 - Uploads without `replace` are now sent oldest first (before: the lowest of 4 slots, which was
   not always the oldest).
+
+- **New on `recording_done`** (optional, us-v4.3.1-21): `upload_ms`, how long the PUT took on the
+  camera, and `card_ms`, the part of it spent reading the SD card. `bytes * 8 / upload_ms` is the
+  speed in kbit/s; if `card_ms` is most of `upload_ms` the card is the limit, otherwise the
+  network is. Staff diagnostics only.
 
 What the portal should do:
 

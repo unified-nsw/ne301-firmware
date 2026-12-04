@@ -480,8 +480,10 @@ int http_client_perform(http_client_handle_t client)
         }
         LOG_DRV_DEBUG("HTTP client: body sent %d bytes", client->post_len);
     } else if (client->body_reader && (client->method == HTTP_METHOD_POST || client->method == HTTP_METHOD_PUT)) {
-        /* SiteSentry fork: the body in pieces from the reader (a clip file) */
-        const int chunk = 8192;
+        /* SiteSentry fork: the body in pieces from the reader (a clip file). us-v4.3.1-21: 32 KB
+           pieces (were 8 KB): a quarter of the card reads, locks and send calls for a recording,
+           two full TLS records each instead of one half-full one */
+        const int chunk = 32768;
         uint8_t *piece = (uint8_t *)hal_mem_alloc_large((size_t)chunk);
         int sent = 0;
         r = piece ? 0 : -1;

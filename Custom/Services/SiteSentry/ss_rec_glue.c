@@ -34,6 +34,7 @@
 #include "common_utils.h"
 #include "mbedtls/sha256.h"
 #include "rng.h"
+#include "stm32n6xx_hal.h"   /* us-v4.3.1-21: the cycle counter for the upload's card time */
 #include <string.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -80,6 +81,7 @@ typedef struct {
     char sha256[65];
     char reason[16];
     char detail[96];
+    uint32_t upload_ms, card_ms;     /* us-v4.3.1-21: the PUT's time, and the part spent reading the card */
 } rec_result_t;
 
 typedef struct {
@@ -758,6 +760,9 @@ static void writer_task(void *arg)
 
 /* ---------- uploads ---------- */
 
+/* us-v4.3.1-21: the timing of the upload that just finished, for its recording_done (index lock held) */
+static uint32_t g_tm_upload_ms, g_tm_card_ms;
+
 static void add_result_ids(const char *rec_id, const char *cmd_id, bool ok, uint32_t bytes, uint32_t duration, const char *sha,
                            const char *reason, const char *detail)
 {
@@ -780,6 +785,7 @@ static void add_result_ids(const char *rec_id, const char *cmd_id, bool ok, uint
     if (sha) snprintf(x->sha256, sizeof(x->sha256), "%s", sha);
     if (reason) snprintf(x->reason, sizeof(x->reason), "%s", reason);
     if (detail) snprintf(x->detail, sizeof(x->detail), "%s", detail);
+    if (ok) { x->upload_ms = g_tm_upload_ms; x->card_ms = g_tm_card_ms; }
     if (ok) LOG_SVC_INFO("SiteSentry recording %s uploaded (%lu bytes)", x->rec_id, (unsigned long)bytes);
     else LOG_SVC_WARN("SiteSentry recording %s not uploaded: %s (%s)", x->rec_id, reason ? reason : "", detail ? detail : "");
 }
@@ -872,7 +878,21 @@ typedef struct {
     mbedtls_sha256_context sha;
     bool gave_way;
     bool replaced;                   /* us-v4.3.1-21: stopped by a newer upload to watch */
+    uint64_t card_cycles;            /* us-v4.3.1-21: time spent reading the card, in CPU cycles */
+    uint32_t wait_ms;                /* and waiting out detect bursts */
 } up_in_t;
+
+/* us-v4.3.1-21: the CPU's cycle counter (read only, never reset), for the card's share of an upload */
+static uint32_t up_cycles(void)
+{
+    static bool started;
+    if (!started) {
+        CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+        DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+        started = true;
+    }
+    return DWT->CYCCNT;
+}
 
 /* us-v4.3.1-21: a newer replace request marked the one being sent (no lock: one flag read) */
 static bool up_cancelled(void)
@@ -895,8 +915,11 @@ static int body_read(void *ctx, uint8_t *buf, int len)
         if (waited >= REC_PAUSE_MAX_MS) { in->gave_way = true; return -1; }
         osDelay(100);
         waited += 100;
+        in->wait_ms += 100;
     }
+    uint32_t c0 = up_cycles();
     int n = ss_recsrc_read(&in->src, buf, (uint32_t)len);
+    in->card_cycles += (uint32_t)(up_cycles() - c0);
     if (n > 0) {
         mbedtls_sha256_update(&in->sha, buf, (size_t)n);
         g_rec.up_sent += (uint64_t)n;
@@ -963,6 +986,8 @@ static void upload_one(int slot)
 
     g_in.gave_way = false;
     g_in.replaced = false;
+    g_in.card_cycles = 0;
+    g_in.wait_ms = 0;
     mbedtls_sha256_init(&g_in.sha);
     mbedtls_sha256_starts(&g_in.sha, 0);
     snprintf(g_rec.up_id, sizeof(g_rec.up_id), "%s", g_job.up.recording_id);
@@ -1017,8 +1042,17 @@ static void upload_one(int slot)
     uint64_t now = rtc_get_uptime_ms();
     if (status >= 200 && status < 300) {
         /* every byte had gone before a replace could cut it: it counts as uploaded */
-        LOG_SVC_INFO("SiteSentry recording %s: %lu bytes in %lu ms", r->up.recording_id, (unsigned long)total, (unsigned long)(now - t0));
+        uint32_t ms = (uint32_t)(now - t0);
+        uint32_t mhz = SystemCoreClock / 1000000u;
+        uint32_t card_ms = mhz ? (uint32_t)(g_in.card_cycles / mhz / 1000u) : 0;
+        uint32_t net_ms = ms > card_ms + g_in.wait_ms ? ms - card_ms - g_in.wait_ms : 1;
+        LOG_SVC_INFO("SiteSentry recording %s: %lu bytes in %lu ms (reading the card %lu ms, waiting for bursts %lu ms, "
+                     "the rest at %lu kbit/s)", r->up.recording_id, (unsigned long)total, (unsigned long)ms,
+                     (unsigned long)card_ms, (unsigned long)g_in.wait_ms, (unsigned long)((uint64_t)total * 8u / net_ms));
+        g_tm_upload_ms = ms;
+        g_tm_card_ms = card_ms;
         end_slot(slot, true, total, duration, hex, NULL, NULL);
+        g_tm_upload_ms = g_tm_card_ms = 0;
         iunlock();
         ss_service_checkin_soon();
     } else if (g_rec.uq.s[slot].cancel) {
@@ -1210,6 +1244,10 @@ void ss_rec_build_upload(cJSON *root, ss_rec_sent_t *sent)
             cJSON_AddStringToObject(e, "sha256", x->sha256);
             cJSON_AddNumberToObject(e, "duration_ms", x->duration_ms);
             cJSON_AddStringToObject(e, "content_type", "video/mp4");
+            if (x->upload_ms) {   /* us-v4.3.1-21: how long the PUT took, and the card's part of it */
+                cJSON_AddNumberToObject(e, "upload_ms", x->upload_ms);
+                cJSON_AddNumberToObject(e, "card_ms", x->card_ms);
+            }
             if (!done) done = cJSON_AddArrayToObject(root, "recording_done");
             cJSON_AddItemToArray(done, e);
         } else {
