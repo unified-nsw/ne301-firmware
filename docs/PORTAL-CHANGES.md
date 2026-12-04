@@ -1995,3 +1995,38 @@ What the portal should do:
 Tests (`parse.ts`): an upload with no errors and `check: "passed"`; one with `last_fx_error` and
 a failed check object; one with a format that failed before the open (no `check`); an older upload
 with none of these.
+
+## 33. The real frame rate and QP per frame type in `sitesentry.video` (us-v4.3.1-21)
+
+9020 in hd ran at 8 to 10 fps with QP held at 40 under the bitrate target. 9021 fixes both
+(`docs/SITESENTRY.md` "The low frame rate and the pinned QP (9021)") and adds fields so the fix
+can be checked from the server.
+
+```json
+"video": { "quality": "hd", "width": 1280, "height": 720, "fps": 30, "kbps": 3920,
+  "target_kbps": 4000, "qp_avg": 31.2, "qp_min": 18, "qp_max": 40, "qp_floor": 0,
+  "overflows": 0, "errors": 0,
+  "camera_fps": 30, "camera_lost": 0, "encode_ms": 16.4,
+  "p": { "frames": 29, "qp": 31.0, "qp_blocks": 31.6, "kb": 15.2 },
+  "i": { "qp": 30, "qp_blocks": 30.8, "kb": 58.4 } }
+```
+
+- **New `camera_fps`** (number or null): frames the sensor delivered in the last second.
+  **`camera_lost`** (number or null): of those, frames written over in the camera before anyone
+  took them. `fps` (unchanged) is the frames encoded in that second, the real frame rate.
+- **New `encode_ms`** (number or null): the average time the encoder took for a frame.
+- **New `p`** (object): the P frames in the last second. `frames`, `qp` (the frame QP), `qp_blocks`
+  (the encoder's own average over the picture's blocks; null when not known), `kb` (average size
+  in kilobytes, 1000 bytes). All null with `frames` 0 when there were none.
+- **New `i`** (object): the last key frame: `qp`, `qp_blocks`, `kb`.
+- All of these are null when the numbers are stale (as `qp_avg` already is).
+
+What the portal should do:
+
+1. **Parse** them as optional; older firmware sends none.
+2. **Staff diagnostics, camera page**: show "fps (camera fps, lost)", `encode_ms`, and P and key
+   frame QP and size next to `kbps` and `target_kbps`. Customers see none of it.
+3. Optional staff alert: `fps` under 20 while `camera_fps` is 25 or more for three check-ins in a
+   row with live video running.
+
+Tests (`parse.ts`): an upload with all of these, one stale (nulls), one from 9020 without them.

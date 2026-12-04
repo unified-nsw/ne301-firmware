@@ -224,6 +224,9 @@ void camera_fill_isp_iq_scene(cam_iq_scene_t scene, ISP_IQParamTypeDef *out_iq);
 void camera_fill_isp_iq_builtin(ISP_IQParamTypeDef *out_iq);
 /* SiteSentry fork (us-v4.3.1-14): times a start, stop, hot-swap or frame could not get the ISP lock in time */
 uint32_t camera_isp_lock_missed(void);
+/* SiteSentry fork (us-v4.3.1-21): pipe 1 frames from the sensor, and those written over before
+   anyone took them (no free buffer), since start. For sitesentry.video. */
+void camera_pipe1_counts(uint32_t *frames, uint32_t *lost);
 
 /**
  * @brief Overlay grayscale (BT.601 luma) ISP settings on an IQ profile.

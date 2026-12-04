@@ -1003,6 +1003,9 @@ int CAM_Init(camera_t *camera)
     return CMW_ERROR_NONE;
 }
 
+/* SiteSentry fork (us-v4.3.1-21): pipe 1 frames and frames written over (camera_pipe1_counts) */
+static volatile uint32_t s_p1_frames, s_p1_lost;
+
 static void main_pipe_frame_event()
 {
     int ret;
@@ -1028,6 +1031,16 @@ static void main_pipe_frame_event()
         }
     }
 
+    /* SiteSentry fork (us-v4.3.1-21): count the frames, and the ones written over before anyone
+       took them (no idle buffer: the oldest ready one, or this one, is reused) */
+    bool had_idle = false;
+    for (int i = 0; i < g_camera.pipe1_param.buffer_nb; ++i) {
+        if (g_camera.pipe1_buffer[i].state == BUFFER_IDLE) { had_idle = true; break; }
+    }
+    if (frame_is_valid) {
+        s_p1_frames++;
+        if (!had_idle) s_p1_lost++;
+    }
     buffer = buffer_acquire(g_camera.pipe1_buffer, g_camera.pipe1_param.buffer_nb, &g_camera.pipe1_dq);
     if(buffer != NULL && buffer->data != NULL){
         ret = HAL_DCMIPP_PIPE_SetMemoryAddress(CMW_CAMERA_GetDCMIPPHandle(), DCMIPP_PIPE1,
@@ -1544,6 +1557,32 @@ static void cameraProcess(void *argument)
     osThreadExit();
 }
 
+/* SiteSentry fork (us-v4.3.1-21): the frame wait no longer holds the camera lock.
+ * camera_ioctl holds mtx_id, and sets mtx_isr so the frame interrupt cannot take back a ready
+ * buffer, for the whole call. GET_PIPE1/2_BUFFER used to sleep up to 50 ms inside it waiting for
+ * the next frame, and the camera node is nearly always in that wait. So the encoder's
+ * RETURN_PIPE1_BUFFER for the frame it had just encoded waited for the next frame too, and with
+ * three pipe 1 buffers (one at the encoder, one queued) the interrupt found none free and wrote
+ * the next frame over the one just finished: one frame in two (15 fps) or three (10 fps) reached
+ * the encoder. Here the lock is let go for the wait and taken back after; false means the pipe
+ * was stopped meanwhile and its buffers must not be read. Counts are in camera_pipe1_counts. */
+static bool camera_wait_frame(camera_t *camera, osSemaphoreId_t sem, uint32_t timeout, int pipe)
+{
+    camera->mtx_isr = 0;
+    osMutexRelease(camera->mtx_id);
+    if (sem != NULL) (void)osSemaphoreAcquire(sem, timeout);
+    osMutexAcquire(camera->mtx_id, osWaitForever);
+    camera->mtx_isr = 1;
+    if (!camera->is_init) return false;
+    return ((pipe == 1) ? camera->state.pipe1_state : camera->state.pipe2_state) == PIPE_START;
+}
+
+void camera_pipe1_counts(uint32_t *frames, uint32_t *lost)
+{
+    if (frames) *frames = s_p1_frames;
+    if (lost) *lost = s_p1_lost;
+}
+
 static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsigned long arg)
 {
     camera_t *camera = (camera_t *)priv;
@@ -1737,8 +1776,9 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 if (camera->skip_frame_counter > 0) {
                     timeout += (camera->skip_frame_counter * 1000 / camera->pipe1_param.fps) + CAMERA_BUFFER_TIMEOUT_MS;
                 }
-                osSemaphoreAcquire(camera->sem_pipe1, timeout);
-                buffer = buffer_get_latest_ready(camera->pipe1_buffer, camera->pipe1_param.buffer_nb, &camera->pipe1_dq);
+                /* SiteSentry fork (us-v4.3.1-21): wait with the camera lock let go (see camera_wait_frame) */
+                if (camera_wait_frame(camera, camera->sem_pipe1, timeout, 1))
+                    buffer = buffer_get_latest_ready(camera->pipe1_buffer, camera->pipe1_param.buffer_nb, &camera->pipe1_dq);
             }
             if (buffer != NULL) {
                 *((unsigned char **)ubuf) = buffer->data;
@@ -1768,8 +1808,9 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                     if (camera->skip_frame_counter > 0) {
                         timeout += (camera->skip_frame_counter * 1000 / camera->pipe2_param.fps) + CAMERA_BUFFER_TIMEOUT_MS;
                     }
-                    osSemaphoreAcquire(camera->sem_pipe2, timeout);
-                    buffer = buffer_get_latest_ready(camera->pipe2_buffer, camera->pipe2_param.buffer_nb, &camera->pipe2_dq);
+                    /* SiteSentry fork (us-v4.3.1-21): wait with the camera lock let go (see camera_wait_frame) */
+                    if (camera_wait_frame(camera, camera->sem_pipe2, timeout, 2))
+                        buffer = buffer_get_latest_ready(camera->pipe2_buffer, camera->pipe2_param.buffer_nb, &camera->pipe2_dq);
                 }
                 if (buffer != NULL) {
                     *((unsigned char **)ubuf) = buffer->data;
@@ -1792,8 +1833,9 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                 if (camera->skip_frame_counter > 0) {
                     timeout += (camera->skip_frame_counter * 1000 / camera->pipe1_param.fps) + CAMERA_BUFFER_TIMEOUT_MS;
                 }
-                osSemaphoreAcquire(camera->sem_pipe1, timeout);
-                buffer = buffer_get_latest_ready(camera->pipe1_buffer, camera->pipe1_param.buffer_nb, &camera->pipe1_dq);
+                /* SiteSentry fork (us-v4.3.1-21): wait with the camera lock let go (see camera_wait_frame) */
+                if (camera_wait_frame(camera, camera->sem_pipe1, timeout, 1))
+                    buffer = buffer_get_latest_ready(camera->pipe1_buffer, camera->pipe1_param.buffer_nb, &camera->pipe1_dq);
             }
             if (buffer != NULL) {
                 camera_buffer_with_frame_id_t *result = (camera_buffer_with_frame_id_t *)ubuf;
@@ -1829,8 +1871,9 @@ static int camera_ioctl(void *priv, unsigned int cmd, unsigned char* ubuf, unsig
                     if (camera->skip_frame_counter > 0) {
                         timeout += (camera->skip_frame_counter * 1000 / camera->pipe2_param.fps) + CAMERA_BUFFER_TIMEOUT_MS;
                     }
-                    osSemaphoreAcquire(camera->sem_pipe2, timeout);
-                    buffer = buffer_get_latest_ready(camera->pipe2_buffer, camera->pipe2_param.buffer_nb, &camera->pipe2_dq);
+                    /* SiteSentry fork (us-v4.3.1-21): wait with the camera lock let go (see camera_wait_frame) */
+                    if (camera_wait_frame(camera, camera->sem_pipe2, timeout, 2))
+                        buffer = buffer_get_latest_ready(camera->pipe2_buffer, camera->pipe2_param.buffer_nb, &camera->pipe2_dq);
                 }
                 if(buffer != NULL){
                     camera_buffer_with_frame_id_t *result = (camera_buffer_with_frame_id_t *)ubuf;

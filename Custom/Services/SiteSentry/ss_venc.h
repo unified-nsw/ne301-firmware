@@ -181,11 +181,61 @@ void ss_venc_ladder_set(ss_venc_ladder_t *l, uint8_t floor);
 #define SS_VENC_WINDOW_MS        1000u  /* "the last second" */
 #define SS_VENC_STALE_MS         3000u  /* no second ended this long: no frames */
 
+/* ---------- the rate control's clock (9021) ---------- */
+
+/* The rate control counts time in ticks of 1/fps second (frameRateNum = fps, denom 1). CamThink
+ * gave it one tick a frame, so at 9 real frames a second it believed 30 and allowed a third of
+ * the real budget a frame: QP sat at qp_max under the bitrate target. Now each frame gives it the
+ * real time since the last one, in those ticks, carrying the remainder. A gap longer than
+ * SS_VENC_RC_GAP_MAX_MS (the pipeline stopped, a stall) counts as that long, so a pause does not
+ * hand the next frames a burst of saved-up bits. The first frame after a reset gets 0. */
+#define SS_VENC_RC_GAP_MAX_MS    250u
+
+typedef struct {
+    bool started;
+    uint32_t last_ms;
+    uint32_t rem;              /* ms x fps not yet a whole tick (below 1000) */
+} ss_venc_clock_t;
+
+void ss_venc_clock_reset(ss_venc_clock_t *c);
+uint32_t ss_venc_clock_ticks(ss_venc_clock_t *c, uint32_t now_ms, uint16_t fps);
+
+/* one encoded frame, for the numbers below */
+typedef struct {
+    uint32_t bytes;
+    uint8_t qp;                /* the frame's QP (the rate control's start QP) */
+    uint16_t qp_blocks_x10;    /* the encoder's own average over its blocks, times 10; 0 = not known */
+    bool intra;                /* a key frame */
+    uint32_t enc_us;           /* how long the encode took */
+} ss_venc_frame_info_t;
+
 typedef struct {
     uint32_t win_start_ms;
     uint32_t win_frames;
     uint64_t win_bytes;
     uint32_t win_qp_sum;
+    /* 9021: P frames apart, the encode time, the last key frame and the camera's own count */
+    uint32_t win_p_frames;
+    uint64_t win_p_bytes;
+    uint32_t win_p_qp_sum;
+    uint32_t win_p_qpb_sum;    /* x10, over win_p_qpb_n frames that had it */
+    uint32_t win_p_qpb_n;
+    uint64_t win_enc_us;
+    uint32_t last_el_ms;       /* the length of the second that ended last */
+    uint32_t p_bytes;          /* average P frame that second */
+    uint16_t p_qp_x10;
+    uint16_t p_qpb_x10;        /* 0 = not known */
+    uint16_t p_frames;
+    uint16_t enc_ms_x10;       /* average encode time that second */
+    bool i_have;               /* a key frame since the reset */
+    uint32_t i_bytes;
+    uint8_t i_qp;
+    uint16_t i_qpb_x10;
+    bool cam_snap;             /* a camera count was taken */
+    bool cam_have;             /* and a second after it */
+    uint32_t cam_prev_frames, cam_prev_lost;
+    uint16_t cam_fps;          /* frames from the sensor that second */
+    uint16_t cam_lost;         /* written over in the camera before anyone took them */
     bool have;                 /* a second has ended since the reset */
     uint32_t pub_ms;           /* when it ended */
     uint32_t kbps;             /* bits a second / 1000, that second */
@@ -200,6 +250,10 @@ void ss_venc_stats_reset(ss_venc_stats_t *s, uint32_t now_ms);
 bool ss_venc_stats_frame(ss_venc_stats_t *s, uint32_t now_ms, uint32_t bytes, uint8_t qp);
 /** A frame failed: the second still ends on time. True when a second ended just now. */
 bool ss_venc_stats_fail(ss_venc_stats_t *s, uint32_t now_ms);
+/* 9021: the same with the frame's type, block QP and encode time (ss_venc_stats_frame is a P frame) */
+bool ss_venc_stats_frame_info(ss_venc_stats_t *s, uint32_t now_ms, const ss_venc_frame_info_t *f);
+/* call when a second has ended, with the camera's running totals (camera_pipe1_counts) */
+void ss_venc_stats_camera(ss_venc_stats_t *s, uint32_t frames_total, uint32_t lost_total);
 
 typedef struct {
     bool running;              /* the encoder is started; nothing below means anything otherwise */
@@ -214,6 +268,17 @@ typedef struct {
     uint16_t qp_avg_x10;
     uint32_t overflows;        /* since the encoder was started */
     uint32_t errors;           /* other failed frames since then */
+    /* 9021 (only when fresh) */
+    uint16_t p_frames;
+    uint32_t p_bytes;
+    uint16_t p_qp_x10, p_qpb_x10;
+    uint16_t enc_ms_x10;
+    bool i_have;               /* the last key frame (kept while fresh) */
+    uint32_t i_bytes;
+    uint8_t i_qp;
+    uint16_t i_qpb_x10;
+    bool cam_have;
+    uint16_t cam_fps, cam_lost;
 } ss_venc_report_t;
 
 /** Fills the "the last second" part of r from s (fresh, kbps, fps, qp_avg_x10). */

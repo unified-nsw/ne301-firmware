@@ -12,6 +12,7 @@
 #include "debug.h"
 #include "mem.h"
 #include "cmsis_os2.h"
+#include "H264Instance.h"   /* SiteSentry fork (us-v4.3.1-21): the hardware QP sum */
 
 
 #if !USE_H264_VENC
@@ -54,7 +55,11 @@ static struct VENC_Context {
     int last_enc_ret;
     uint64_t pic_cnt;
     int gop_len;
+    int fps;                    /* SiteSentry fork (us-v4.3.1-21): the rate control's tick rate */
+    ss_venc_clock_t rc_clock;   /* real time between frames, in those ticks (ss_venc_clock_ticks) */
 } VENC_Instance;
+
+static uint32_t enc_now_ms(void);
 
 #if !USE_H264_VENC
 venc_jpeg_cfg_t hVencJpegPluginInstance={
@@ -286,11 +291,11 @@ static int VENC_H264_EncodeFrame(struct VENC_Context *p_ctx, uint8_t *p_in, uint
     enc_in.outBufSize = out_len;
     enc_in.codingType = (p_ctx->pic_cnt % (p_ctx->gop_len + 1) == 0) ? H264ENC_INTRA_FRAME : H264ENC_PREDICTED_FRAME;
     enc_in.codingType = is_intra_force ? H264ENC_INTRA_FRAME : enc_in.codingType;
-    if(enc_in.codingType == H264ENC_INTRA_FRAME){
-        enc_in.timeIncrement = 0;
-    }else{
-        enc_in.timeIncrement = 1;
-    }
+    /* SiteSentry fork (us-v4.3.1-21): the real time since the last frame. CamThink gave one tick
+       (1/30 s) a P frame and none a key frame, so at 9 real frames a second the rate control
+       believed 30 and allowed a third of the budget a frame: QP sat at qp_max under the target.
+       See ss_venc_clock_ticks (the first frame after the codec starts gets 0). */
+    enc_in.timeIncrement = ss_venc_clock_ticks(&p_ctx->rc_clock, enc_now_ms(), (uint16_t)p_ctx->fps);
     enc_in.ipf = H264ENC_REFERENCE_AND_REFRESH; /* FIXME : can be H264ENC_NO_REFERENCE_NO_REFRESH in I only mode */
     enc_in.ltrf = H264ENC_REFERENCE;
     enc_in.lineBufWrCnt = 0;
@@ -388,6 +393,7 @@ static int ENC_H264_Init(enc_t *enc)
     memset(&config, 0, sizeof(config));
     memset(&VENC_Instance, 0, sizeof(VENC_Instance));
     p_ctx->gop_len = enc->params.fps - 1;
+    p_ctx->fps = enc->params.fps;   /* rc_clock starts again (the memset above) */
     /* init encoder */
     config.streamType = H264ENC_BYTE_STREAM;
     config.viewMode = H264ENC_BASE_VIEW_SINGLE_BUFFER;
@@ -516,6 +522,18 @@ static volatile int g_quality_req = SS_VIDEO_STANDARD;
 static uint32_t enc_now_ms(void)
 {
     return (uint32_t)osKernelGetTickCount();   /* 1 ms ticks (tx_user.h) */
+}
+
+/* SiteSentry fork (us-v4.3.1-21): the encoder's own average QP over the blocks of the frame just
+   coded, times 10, from the hardware's QP sum (register HEncQpSum, "QP Sum div2", hence the 2).
+   0 when it is not known or reads outside 0 to 51. */
+static uint16_t enc_last_qp_blocks_x10(void)
+{
+    const h264Instance_s *in = (const h264Instance_s *)VENC_Instance.hdl;
+    if (in == NULL || in->rateControl.mbPerPic <= 0 || in->rateControl.qpSum <= 0) return 0;
+    uint32_t v = (uint32_t)(((uint64_t)(uint32_t)in->rateControl.qpSum * 20u + (uint32_t)in->rateControl.mbPerPic / 2u)
+                            / (uint32_t)in->rateControl.mbPerPic);
+    return (v == 0 || v > 510u) ? 0 : (uint16_t)v;
 }
 
 /* the frame QP the rate control chose for the frame just encoded */
@@ -682,7 +700,9 @@ static void encProcess(void *argument)
             enc->is_intra_force = 1;
         }
 
+        uint32_t enc_t0 = enc_now_ms();
         encode_ret = VENC_H264_Encode(enc);
+        uint32_t enc_t1 = enc_now_ms();
 
         /* QP-floor escape, up and back down (ss_venc_ladder_frame). Only
            H264ENC_OUTPUT_BUFFER_OVERFLOW counts: raising the floor only makes
@@ -693,16 +713,28 @@ static void encProcess(void *argument)
            pinned at a raised floor. Other failure codes neither advance nor
            reset the run; only a successful encode does. */
         {
-            uint32_t now = enc_now_ms();
+            uint32_t now = enc_t1;
             ss_venc_frame_t fr;
             bool second;
             if (encode_ret == 0) {
                 fr = SS_VENC_FRAME_OK;
-                second = ss_venc_stats_frame(&enc->stats, now, enc->out_frame.data_size, enc_last_qp());
+                ss_venc_frame_info_t fi = {
+                    .bytes = enc->out_frame.data_size,
+                    .qp = enc_last_qp(),
+                    .qp_blocks_x10 = enc_last_qp_blocks_x10(),
+                    .intra = (enc->out_frame.frame_info.codingType == H264ENC_INTRA_FRAME),
+                    .enc_us = (enc_t1 - enc_t0) * 1000u,
+                };
+                second = ss_venc_stats_frame_info(&enc->stats, now, &fi);
             } else {
                 fr = (VENC_Instance.last_enc_ret == H264ENC_OUTPUT_BUFFER_OVERFLOW) ? SS_VENC_FRAME_OVERFLOW
                                                                                     : SS_VENC_FRAME_ERROR;
                 second = ss_venc_stats_fail(&enc->stats, now);
+            }
+            if (second) {   /* 9021: the camera's own count for that second */
+                uint32_t cf = 0, cl = 0;
+                camera_pipe1_counts(&cf, &cl);
+                ss_venc_stats_camera(&enc->stats, cf, cl);
             }
             int was_floor = enc->ladder.floor;
             ss_venc_ladder_event_t ev = ss_venc_ladder_frame(&enc->ladder, fr);
@@ -731,7 +763,7 @@ static void encProcess(void *argument)
             /* the same numbers as sitesentry.video, in the log every 30 seconds */
             if (second && (enc->stats.windows % 30u) == 0u) {
                 ss_venc_report_t r = { .running = true };
-                char line[200];
+                char line[320];
                 enc_fill_report(enc, &r);
                 ss_venc_report_line(&r, line, sizeof(line));
                 LOG_DRV_INFO("%s\r\n", line);

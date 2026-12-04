@@ -176,6 +176,12 @@ static bool window_tick(ss_venc_stats_t *s, uint32_t now_ms)
     s->kbps = (uint32_t)((s->win_bytes * 8u) / el);           /* bits a millisecond = kbit/s */
     s->fps = (uint16_t)(((uint64_t)s->win_frames * 1000u + el / 2) / el);
     s->qp_avg_x10 = s->win_frames ? (uint16_t)((s->win_qp_sum * 10u + s->win_frames / 2) / s->win_frames) : 0;
+    s->p_frames = (uint16_t)s->win_p_frames;
+    s->p_bytes = s->win_p_frames ? (uint32_t)((s->win_p_bytes + s->win_p_frames / 2) / s->win_p_frames) : 0;
+    s->p_qp_x10 = s->win_p_frames ? (uint16_t)((s->win_p_qp_sum * 10u + s->win_p_frames / 2) / s->win_p_frames) : 0;
+    s->p_qpb_x10 = s->win_p_qpb_n ? (uint16_t)((s->win_p_qpb_sum + s->win_p_qpb_n / 2) / s->win_p_qpb_n) : 0;
+    s->enc_ms_x10 = s->win_frames ? (uint16_t)((s->win_enc_us / 100u + s->win_frames / 2) / s->win_frames) : 0;
+    s->last_el_ms = el;
     s->have = true;
     s->pub_ms = now_ms;
     s->windows++;
@@ -183,17 +189,82 @@ static bool window_tick(ss_venc_stats_t *s, uint32_t now_ms)
     s->win_frames = 0;
     s->win_bytes = 0;
     s->win_qp_sum = 0;
+    s->win_p_frames = 0;
+    s->win_p_bytes = 0;
+    s->win_p_qp_sum = 0;
+    s->win_p_qpb_sum = 0;
+    s->win_p_qpb_n = 0;
+    s->win_enc_us = 0;
     return true;
+}
+
+bool ss_venc_stats_frame_info(ss_venc_stats_t *s, uint32_t now_ms, const ss_venc_frame_info_t *f)
+{
+    if (!s || !f) return false;
+    s->win_frames++;
+    s->win_bytes += f->bytes;
+    s->win_qp_sum += f->qp;
+    s->win_enc_us += f->enc_us;
+    s->frames++;
+    if (f->intra) {
+        s->i_have = true;
+        s->i_bytes = f->bytes;
+        s->i_qp = f->qp;
+        s->i_qpb_x10 = f->qp_blocks_x10;
+    } else {
+        s->win_p_frames++;
+        s->win_p_bytes += f->bytes;
+        s->win_p_qp_sum += f->qp;
+        if (f->qp_blocks_x10) {
+            s->win_p_qpb_sum += f->qp_blocks_x10;
+            s->win_p_qpb_n++;
+        }
+    }
+    return window_tick(s, now_ms);
 }
 
 bool ss_venc_stats_frame(ss_venc_stats_t *s, uint32_t now_ms, uint32_t bytes, uint8_t qp)
 {
-    if (!s) return false;
-    s->win_frames++;
-    s->win_bytes += bytes;
-    s->win_qp_sum += qp;
-    s->frames++;
-    return window_tick(s, now_ms);
+    ss_venc_frame_info_t f = { .bytes = bytes, .qp = qp };
+    return ss_venc_stats_frame_info(s, now_ms, &f);
+}
+
+void ss_venc_stats_camera(ss_venc_stats_t *s, uint32_t frames_total, uint32_t lost_total)
+{
+    if (!s) return;
+    if (s->cam_snap && s->last_el_ms > 0) {
+        uint32_t df = frames_total - s->cam_prev_frames;   /* wraps safely */
+        uint32_t dl = lost_total - s->cam_prev_lost;
+        uint32_t el = s->last_el_ms;
+        s->cam_fps = (uint16_t)(((uint64_t)df * 1000u + el / 2) / el);
+        s->cam_lost = (uint16_t)(((uint64_t)dl * 1000u + el / 2) / el);
+        s->cam_have = true;
+    }
+    s->cam_snap = true;
+    s->cam_prev_frames = frames_total;
+    s->cam_prev_lost = lost_total;
+}
+
+void ss_venc_clock_reset(ss_venc_clock_t *c)
+{
+    if (c) memset(c, 0, sizeof(*c));
+}
+
+uint32_t ss_venc_clock_ticks(ss_venc_clock_t *c, uint32_t now_ms, uint16_t fps)
+{
+    if (!c || fps == 0) return 0;
+    if (!c->started) {
+        c->started = true;
+        c->last_ms = now_ms;
+        c->rem = 0;
+        return 0;
+    }
+    uint32_t el = now_ms - c->last_ms;   /* wraps safely */
+    c->last_ms = now_ms;
+    if (el > SS_VENC_RC_GAP_MAX_MS) el = SS_VENC_RC_GAP_MAX_MS;
+    uint32_t units = c->rem + el * (uint32_t)fps;
+    c->rem = units % 1000u;
+    return units / 1000u;
 }
 
 bool ss_venc_stats_fail(ss_venc_stats_t *s, uint32_t now_ms)
@@ -209,12 +280,41 @@ void ss_venc_report_fill(const ss_venc_stats_t *s, uint32_t now_ms, ss_venc_repo
     r->kbps = 0;
     r->fps = 0;
     r->qp_avg_x10 = 0;
+    r->p_frames = 0;
+    r->p_bytes = 0;
+    r->p_qp_x10 = r->p_qpb_x10 = 0;
+    r->enc_ms_x10 = 0;
+    r->i_have = false;
+    r->i_bytes = 0;
+    r->i_qp = 0;
+    r->i_qpb_x10 = 0;
+    r->cam_have = false;
+    r->cam_fps = r->cam_lost = 0;
     if (!s || !s->have) return;
     if ((uint32_t)(now_ms - s->pub_ms) > SS_VENC_STALE_MS) return;
     r->kbps = s->kbps;
     r->fps = s->fps;
     r->qp_avg_x10 = s->qp_avg_x10;
     r->fresh = s->fps > 0;
+    if (!r->fresh) return;
+    r->p_frames = s->p_frames;
+    r->p_bytes = s->p_bytes;
+    r->p_qp_x10 = s->p_qp_x10;
+    r->p_qpb_x10 = s->p_qpb_x10;
+    r->enc_ms_x10 = s->enc_ms_x10;
+    r->i_have = s->i_have;
+    r->i_bytes = s->i_bytes;
+    r->i_qp = s->i_qp;
+    r->i_qpb_x10 = s->i_qpb_x10;
+    r->cam_have = s->cam_have;
+    r->cam_fps = s->cam_fps;
+    r->cam_lost = s->cam_lost;
+}
+
+static void add_x10(cJSON *o, const char *k, bool known, uint32_t v_x10)
+{
+    if (known) cJSON_AddNumberToObject(o, k, v_x10 / 10.0);
+    else cJSON_AddNullToObject(o, k);
 }
 
 void ss_venc_report_json(cJSON *obj, const ss_venc_report_t *r)
@@ -235,6 +335,32 @@ void ss_venc_report_json(cJSON *obj, const ss_venc_report_t *r)
     cJSON_AddNumberToObject(v, "qp_floor", r->qp_floor);
     cJSON_AddNumberToObject(v, "overflows", r->overflows);
     cJSON_AddNumberToObject(v, "errors", r->errors);
+    /* 9021: the camera's own frame count, the encode time, and P and key frames apart */
+    if (r->fresh && r->cam_have) {
+        cJSON_AddNumberToObject(v, "camera_fps", r->cam_fps);
+        cJSON_AddNumberToObject(v, "camera_lost", r->cam_lost);
+    } else {
+        cJSON_AddNullToObject(v, "camera_fps");
+        cJSON_AddNullToObject(v, "camera_lost");
+    }
+    add_x10(v, "encode_ms", r->fresh, r->enc_ms_x10);
+    cJSON *p = cJSON_CreateObject();
+    if (p) {
+        bool k = r->fresh && r->p_frames > 0;
+        cJSON_AddNumberToObject(p, "frames", k ? r->p_frames : 0);
+        add_x10(p, "qp", k, r->p_qp_x10);
+        add_x10(p, "qp_blocks", k && r->p_qpb_x10 > 0, r->p_qpb_x10);
+        add_x10(p, "kb", k, (r->p_bytes + 50u) / 100u);
+        cJSON_AddItemToObject(v, "p", p);
+    }
+    cJSON *i = cJSON_CreateObject();
+    if (i) {
+        bool k = r->fresh && r->i_have;
+        add_x10(i, "qp", k, (uint32_t)r->i_qp * 10u);
+        add_x10(i, "qp_blocks", k && r->i_qpb_x10 > 0, r->i_qpb_x10);
+        add_x10(i, "kb", k, (r->i_bytes + 50u) / 100u);
+        cJSON_AddItemToObject(v, "i", i);
+    }
     cJSON_AddItemToObject(obj, "video", v);
 }
 
@@ -245,10 +371,16 @@ int ss_venc_report_line(const ss_venc_report_t *r, char *out, size_t n)
     char qp[16];
     if (r->fresh) snprintf(qp, sizeof(qp), "%u.%u", (unsigned)(r->qp_avg_x10 / 10), (unsigned)(r->qp_avg_x10 % 10));
     else snprintf(qp, sizeof(qp), "none");
-    return snprintf(out, n, "video %s %ux%u %u fps %lu kbit/s (target %lu) qp avg %s, range %u to %u, floor %u, "
+    return snprintf(out, n, "video %s %ux%u %u fps (camera %u, lost %u) %lu kbit/s (target %lu) qp avg %s, "
+                    "p qp %u.%u %lu B, key qp %u %lu B, encode %u.%u ms, range %u to %u, floor %u, "
                     "overflows %lu, other errors %lu",
                     ss_video_quality_name(r->quality), (unsigned)r->width, (unsigned)r->height,
-                    (unsigned)(r->fresh ? r->fps : 0), (unsigned long)(r->fresh ? r->kbps : 0),
-                    (unsigned long)r->target_kbps, qp, (unsigned)r->qp_min, (unsigned)r->qp_max,
+                    (unsigned)(r->fresh ? r->fps : 0), (unsigned)r->cam_fps, (unsigned)r->cam_lost,
+                    (unsigned long)(r->fresh ? r->kbps : 0),
+                    (unsigned long)r->target_kbps, qp,
+                    (unsigned)(r->p_qp_x10 / 10), (unsigned)(r->p_qp_x10 % 10), (unsigned long)r->p_bytes,
+                    (unsigned)r->i_qp, (unsigned long)r->i_bytes,
+                    (unsigned)(r->enc_ms_x10 / 10), (unsigned)(r->enc_ms_x10 % 10),
+                    (unsigned)r->qp_min, (unsigned)r->qp_max,
                     (unsigned)r->qp_floor, (unsigned long)r->overflows, (unsigned long)r->errors);
 }

@@ -3794,6 +3794,86 @@ If the format passes, recording works and the log has no `sd write` lines, the c
 the missing wait was the cause. If it fails, the reason names the step; try a different card to
 confirm.
 
+## The low frame rate and the pinned QP (9021)
+
+**Bench, 4 Dec (9020, hd).** `sitesentry.video` said 8 to 10 fps, 2,416 to 3,568 kbit/s against
+a 4,000 target, `qp_avg` 40 (the maximum) and `errors` going from 2 to 3. On `standard` the
+recordings were 650 to 1,700 kbit/s against 2,000. The sensor runs at 30 frames a second
+(`image.sensor_fps` 30, exposure 20 ms).
+
+### What is proven (from the code and the logs)
+
+- **The camera lost frames to its own lock.** Every camera request (`camera_ioctl`,
+  `Custom/Hal/camera.c`) holds the camera's lock and a flag that stops the frame interrupt from
+  taking back a ready buffer. "Give me the next frame" (`GET_PIPE1_BUFFER`) kept both while it
+  slept, up to 50 ms, waiting for the frame, and the camera node is nearly always in that wait.
+  So when the encoder finished a frame, its "give the buffer back" waited for the next frame too.
+  Pipe 1 has three buffers. With one at the encoder and one queued for it, the interrupt at the
+  end of the next frame found none free and wrote the following frame over the one that had just
+  finished; the camera node then got nothing for that frame. One frame in two reached the
+  encoder (15 fps), and one in three (10 fps) whenever encoding and handing a frame on took longer
+  than a frame (larger hd frames, the recorder's copy). The AI's own frame request (pipe 2) held the
+  same lock the same way.
+- **The logs agree.** The RTMP log has a line for every key frame, and there is one key frame
+  every 30 encoded frames. On 2 Dec they were about 1.8 s apart (about 16 fps); on 4 Dec (9020)
+  2.7 to 3 s (about 10 fps). The fps figure itself is right: it counts the frames encoded in the
+  last second. No log from CamThink's own firmware has these numbers.
+- **The rate control was told 30 fps.** CamThink's setup gives the encoder 30 frames a second
+  (`frameRateNum` 30) and one tick of 1/30 s for each P frame (none for a key frame). Its budget
+  is the bitrate over 30 a frame (133 kbit in hd, 67 in standard) and it judges itself by ticks,
+  not real time. At 9 real frames a second a frame costs about 330 kbit, so it believed it was
+  2.5 to 3 times over budget and held QP at the maximum (40) while the real bitrate stayed under
+  the target, because only 9 frames a second existed.
+- **hd restarts the rate control.** A new quality restarts the encoder between frames (9010), so
+  the old target is not left behind.
+- **`qp_avg` is the frame QP**, the one the rate control picks for a frame, averaged over the
+  second. The encoder adjusts QP inside a frame too; that average was not reported.
+- **`errors`** counts failed frames that were not an output overflow: almost always the encoder's
+  hardware timeout (ST errata ES0620 2.7.1, more often on still scenes). Each one is a dropped frame
+  and makes the next frame a key frame.
+- **Can QP 40 cost 3 Mbit/s at 9 fps?** That is about 42 KB a frame. The key frames in the log are
+  67 to 69 KB at QP 40, so P frames would have to be about 40 KB: possible only when most of each
+  picture changes, which in a still scene means sensor noise. 9021 reports the P frames' size and
+  QP apart from the key frames' to settle it.
+
+### What 9021 changes
+
+1. **The frame wait lets go of the camera's lock** (`camera_wait_frame`): it releases the lock and
+   the flag, waits for the frame, takes them back, and reads the buffers only if the pipe is still
+   running. The same for pipe 2. A buffer given back no longer waits for the next frame.
+2. **The rate control gets the real time between frames** (`ss_venc_clock_ticks`,
+   `Custom/Services/SiteSentry/ss_venc.c`): milliseconds since the last frame times 30, in whole
+   ticks, carrying the remainder; a gap over 250 ms counts as 250 ms (a stall does not hand the
+   next frames a burst of saved-up bits); the first frame after a start gets 0. At 9 fps that is
+   30 ticks a second, so the budget for a second of video is the bitrate whatever the frame rate.
+   The stream's headers do not change.
+3. **`sitesentry.video` says more** (`docs/PORTAL-CHANGES.md` section 33): `camera_fps` (frames
+   the sensor delivered last second), `camera_lost` (frames written over in the camera before
+   anyone took them), `encode_ms`, and `p` (P frames last second: count, QP, the encoder's own
+   average QP over its blocks, average size) and `i` (the last key frame: QP, block QP, size). The
+   log line every 30 seconds has the same.
+
+`qp_blocks` comes from the encoder's QP sum register, which its header calls "QP Sum div2"; the
+camera doubles it. If it reads about half or twice `qp`, that note is wrong and the field should
+be halved or doubled; it is reported as null when it is outside 0 to 51.
+
+### Tests
+
+`make venc`: the clock (30 fps and 9 fps both give 30 ticks a second, so hd at 9 fps gets 444 kbit
+a frame instead of 133; a stall counts as 250 ms; frames closer than a tick; the tick wraps), P and
+key frames apart, the encode time, the camera's count (and its wrap), the exact JSON and log
+line, and stale reports. The lock change cannot run on the computer (it is the camera driver and
+its interrupt); `camera_fps`, `camera_lost` and `fps` show it on the camera.
+
+### Bench test (for Lucas)
+
+Live video on Wi-Fi in hd for a minute, then the check-in's `sitesentry.video`:
+
+- `camera_fps` about 30 and `fps` about 30, with `camera_lost` low. If `fps` is still well under
+  `camera_fps`, `camera_lost` and `encode_ms` say where the frames go.
+- `kbps` close to `target_kbps` and `p.qp` below 40 in a normal scene. If `p.qp` is still 40 while
+  `kbps` is under the target, send the log.
+
 ## What the camera stores
 
 One file on the camera's internal flash, `/sitesentry.json`, written only when something

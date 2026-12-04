@@ -448,14 +448,17 @@ static void test_stats(void)
     printf("        %s\n", txt);
     CHECK(strcmp(txt, "{\"video\":{\"quality\":\"hd\",\"width\":1280,\"height\":720,\"fps\":30,\"kbps\":1999,"
                       "\"target_kbps\":4000,\"qp_avg\":28.5,\"qp_min\":18,\"qp_max\":40,\"qp_floor\":0,"
-                      "\"overflows\":2,\"errors\":5}}") == 0, "the JSON, exactly");
+                      "\"overflows\":2,\"errors\":5,\"camera_fps\":null,\"camera_lost\":null,\"encode_ms\":0,"
+                      "\"p\":{\"frames\":30,\"qp\":28.5,\"qp_blocks\":null,\"kb\":8.3},"
+                      "\"i\":{\"qp\":null,\"qp_blocks\":null,\"kb\":null}}}") == 0, "the JSON, exactly");
     cJSON_free(txt);
     cJSON_Delete(st);
 
-    char line[200];
+    char line[320];
     ss_venc_report_line(&r, line, sizeof(line));
     printf("        %s\n", line);
-    CHECK(strcmp(line, "video hd 1280x720 30 fps 1999 kbit/s (target 4000) qp avg 28.5, range 18 to 40, floor 0, "
+    CHECK(strcmp(line, "video hd 1280x720 30 fps (camera 0, lost 0) 1999 kbit/s (target 4000) qp avg 28.5, "
+                       "p qp 28.5 8333 B, key qp 0 0 B, encode 0.0 ms, range 18 to 40, floor 0, "
                        "overflows 2, other errors 5") == 0, "the log line, exactly");
     CHECK(strchr(line, '\xe2') == NULL, "no dashes or other non-ASCII in the log line");
 
@@ -472,7 +475,7 @@ static void test_stats(void)
           "the floor and the counts are still there");
     cJSON_Delete(st);
     ss_venc_report_line(&r, line, sizeof(line));
-    CHECK(strstr(line, "0 fps 0 kbit/s") && strstr(line, "qp avg none"), "stale log line: %s", line);
+    CHECK(strstr(line, " 0 fps (camera 0, lost 0) 0 kbit/s") && strstr(line, "qp avg none"), "stale log line: %s", line);
 
     /* nothing while the encoder is stopped */
     r.running = false;
@@ -505,6 +508,122 @@ static void test_stats(void)
     CHECK(s.fps == 8 && s.kbps == 1280, "16 frames over 2 s: 8 fps, 1280 kbit/s (%u, %lu)", s.fps, (unsigned long)s.kbps);
 }
 
+/* ---------- 9021: the rate control's clock ---------- */
+
+static void test_clock(void)
+{
+    printf("== the rate control's clock: real time between frames ==\n");
+    ss_venc_clock_t c;
+    ss_venc_clock_reset(&c);
+    CHECK(ss_venc_clock_ticks(&c, 5000, 30) == 0, "the first frame after a start gets 0");
+    /* 30 real frames a second: one tick each, on average exactly 30 a second */
+    uint32_t sum = 0, t = 5000;
+    for (int i = 1; i <= 300; i++) sum += ss_venc_clock_ticks(&c, 5000 + (uint32_t)(i * 1000 / 30), 30);
+    CHECK(sum == 300, "30 fps for 10 s: 300 ticks (%lu)", (unsigned long)sum);
+    /* 9 real frames a second (the 9020 hd measurement): still 30 ticks a second, so the rate
+       control's budget for a second of video is the bitrate, not a third of it */
+    ss_venc_clock_reset(&c);
+    t = 0;
+    ss_venc_clock_ticks(&c, t, 30);
+    sum = 0;
+    for (int i = 1; i <= 90; i++) sum += ss_venc_clock_ticks(&c, (uint32_t)(i * 1000 / 9), 30);
+    CHECK(sum == 300, "9 fps for 10 s: 300 ticks, not 90 (%lu)", (unsigned long)sum);
+    CHECK(c.rem < 1000u, "the remainder stays under a tick");
+    /* what that does to the per frame budget at 9 fps in hd: bitrate x ticks / 30 */
+    uint32_t per_frame_old = 4000000u / 30u, per_frame_new = (uint32_t)((uint64_t)4000000u * sum / 30u / 90u);
+    CHECK(per_frame_old == 133333u && per_frame_new == 444444u,
+          "hd at 9 fps: 444 kbit a frame instead of 133 (%lu)", (unsigned long)per_frame_new);
+    /* a long gap counts as 250 ms */
+    ss_venc_clock_reset(&c);
+    ss_venc_clock_ticks(&c, 1000, 30);
+    CHECK(ss_venc_clock_ticks(&c, 61000, 30) == 7, "a minute's stall counts as 250 ms (7 ticks, 0.5 kept)");
+    CHECK(ss_venc_clock_ticks(&c, 61017, 30) == 1, "then 17 ms plus the kept half: 1 tick");
+    /* frames closer than a tick: 0 now, the time is kept */
+    ss_venc_clock_reset(&c);
+    ss_venc_clock_ticks(&c, 0, 30);
+    CHECK(ss_venc_clock_ticks(&c, 10, 30) == 0 && ss_venc_clock_ticks(&c, 20, 30) == 0 &&
+          ss_venc_clock_ticks(&c, 34, 30) == 1, "10, 10 and 14 ms: one tick at 34 ms");
+    /* the tick wraps */
+    ss_venc_clock_reset(&c);
+    ss_venc_clock_ticks(&c, 0xFFFFFFF0u, 30);
+    CHECK(ss_venc_clock_ticks(&c, 0x00000060u, 30) == 3, "across the wrap: 112 ms is 3 ticks");
+    CHECK(ss_venc_clock_ticks(NULL, 1, 30) == 0 && ss_venc_clock_ticks(&c, 1, 0) == 0, "nonsense gives 0");
+}
+
+static void test_frame_types(void)
+{
+    printf("== qp per frame type, encode time and the camera's count ==\n");
+    ss_venc_stats_t s;
+    ss_venc_report_t r;
+    ss_venc_stats_reset(&s, 0);
+    ss_venc_stats_camera(&s, 1000, 10);   /* a snapshot before any second: nothing yet */
+    CHECK(!s.cam_have, "a first camera count is only a snapshot");
+    /* one second: a key frame (QP 36, blocks 37.5, 60000 bytes) and 9 P frames (QP 40, 30000) */
+    ss_venc_frame_info_t k = { .bytes = 60000, .qp = 36, .qp_blocks_x10 = 375, .intra = true, .enc_us = 19000 };
+    ss_venc_stats_frame_info(&s, 100, &k);
+    bool second = false;
+    for (int i = 1; i <= 9; i++) {
+        ss_venc_frame_info_t p = { .bytes = 30000, .qp = 40, .qp_blocks_x10 = (uint16_t)(i % 2 ? 400 : 410), .enc_us = 15000 };
+        second = ss_venc_stats_frame_info(&s, (uint32_t)(100 + i * 100), &p);
+    }
+    CHECK(second && s.fps == 10, "10 frames in the second (%u)", s.fps);
+    CHECK(s.p_frames == 9 && s.p_bytes == 30000 && s.p_qp_x10 == 400, "P: 9 frames, 30000 bytes, QP 40.0");
+    CHECK(s.p_qpb_x10 == 404, "P blocks QP 40.4 (%u)", s.p_qpb_x10);
+    CHECK(s.i_have && s.i_bytes == 60000 && s.i_qp == 36 && s.i_qpb_x10 == 375, "the last key frame");
+    CHECK(s.enc_ms_x10 == 154, "encode 15.4 ms on average (%u)", s.enc_ms_x10);
+    CHECK(s.qp_avg_x10 == 396, "qp_avg over all frames 39.6 (%u)", s.qp_avg_x10);
+    /* the camera: 30 frames from the sensor in that second, 20 written over */
+    ss_venc_stats_camera(&s, 1030, 30);
+    CHECK(s.cam_have && s.cam_fps == 30 && s.cam_lost == 20, "camera 30 fps, 20 lost (%u, %u)", s.cam_fps, s.cam_lost);
+
+    memset(&r, 0, sizeof(r));
+    r.running = true; r.quality = SS_VIDEO_HD; r.width = 1280; r.height = 720; r.target_kbps = 4000;
+    r.qp_min = 18; r.qp_max = 40;
+    ss_venc_report_fill(&s, 1100, &r);
+    cJSON *st = cJSON_CreateObject();
+    ss_venc_report_json(st, &r);
+    char *txt = cJSON_PrintUnformatted(st);
+    printf("        %s\n", txt);
+    CHECK(strstr(txt, "\"camera_fps\":30,\"camera_lost\":20,\"encode_ms\":15.4,"
+                      "\"p\":{\"frames\":9,\"qp\":40,\"qp_blocks\":40.4,\"kb\":30},"
+                      "\"i\":{\"qp\":36,\"qp_blocks\":37.5,\"kb\":60}") != NULL, "the new JSON fields");
+    cJSON_free(txt);
+    cJSON_Delete(st);
+
+    /* the next second has no key frame: the last one is still reported */
+    for (int i = 1; i <= 10; i++) {
+        ss_venc_frame_info_t p = { .bytes = 20000, .qp = 35, .enc_us = 14000 };
+        second = ss_venc_stats_frame_info(&s, (uint32_t)(1000 + i * 100), &p);
+    }
+    CHECK(second && s.p_frames == 10 && s.p_qpb_x10 == 0 && s.i_qp == 36, "P only: blocks QP unknown, key frame kept");
+    ss_venc_stats_camera(&s, 1060, 30);
+    CHECK(s.cam_fps == 30 && s.cam_lost == 0, "camera 30 fps, none lost");
+    ss_venc_report_fill(&s, 2100, &r);
+    st = cJSON_CreateObject();
+    ss_venc_report_json(st, &r);
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(st, "video");
+    const cJSON *p = cJSON_GetObjectItemCaseSensitive(v, "p");
+    CHECK(cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(p, "qp_blocks")), "unknown blocks QP is null");
+    cJSON_Delete(st);
+
+    /* stale: everything new is null */
+    ss_venc_report_fill(&s, 9000, &r);
+    st = cJSON_CreateObject();
+    ss_venc_report_json(st, &r);
+    v = cJSON_GetObjectItemCaseSensitive(st, "video");
+    CHECK(cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(v, "camera_fps")) &&
+          cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(v, "encode_ms")) &&
+          cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(v, "i"), "qp")),
+          "stale: camera_fps, encode_ms and the key frame are null");
+    cJSON_Delete(st);
+    /* the camera count wraps */
+    ss_venc_stats_reset(&s, 0);
+    ss_venc_stats_camera(&s, 0xFFFFFFF0u, 0);
+    for (int i = 1; i <= 30; i++) ss_venc_stats_frame(&s, (uint32_t)(i * 1000 / 30), 1000, 30);
+    ss_venc_stats_camera(&s, 0x0000000Eu, 0);
+    CHECK(s.cam_fps == 30, "the camera count across the wrap (%u)", s.cam_fps);
+}
+
 int main(void)
 {
     test_set_video();
@@ -513,6 +632,8 @@ int main(void)
     test_ladder_steps();
     test_ladder_sim();
     test_stats();
+    test_clock();
+    test_frame_types();
     if (failures) {
         printf("%d of %d video quality checks FAILED\n", failures, checks);
         return 1;
