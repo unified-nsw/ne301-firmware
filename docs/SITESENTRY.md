@@ -51,13 +51,14 @@ Related: `CHANGES.md` (every change, file by file), `docs/SITESENTRY-BUILD.md` (
 23. [The web server fault after 9016 (9017)](#the-web-server-fault-after-9016-9017)
 24. [Playing a recording (9018)](#playing-a-recording-9018)
 25. [The stack overflow in the format (9019)](#the-stack-overflow-in-the-format-9019)
-26. [What the camera stores](#what-the-camera-stores)
-27. [Building](#building)
-28. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
-29. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
-30. [Bench test plan](#bench-test-plan)
-31. [Known limits and what is not built](#known-limits-and-what-is-not-built)
-32. [Licence](#licence)
+26. [The format that was not checked (9020)](#the-format-that-was-not-checked-9020)
+27. [What the camera stores](#what-the-camera-stores)
+28. [Building](#building)
+29. [Loading it onto the bench camera](#loading-it-onto-the-bench-camera)
+30. [Recovering a camera that will not start](#recovering-a-camera-that-will-not-start)
+31. [Bench test plan](#bench-test-plan)
+32. [Known limits and what is not built](#known-limits-and-what-is-not-built)
+33. [Licence](#licence)
 
 ## What the fork does
 
@@ -3693,6 +3694,105 @@ the camera back to 9015 by itself, as today; it comes back online within a few m
 format cut that way is never retried; the card is left alone. Two faults in a row start it in
 recovery (card, recording and clips off; check-ins and the web page on) until it has run 10
 minutes. The camera stays reachable either way; we load 9015 or a fixed build remotely.
+
+## The format that was not checked (9020)
+
+**Bench, 4 Dec (9019).** The format ran without a fault (9019's stack fix works), but the
+recorder said `card_error` as soon as Recording mode was on. The log: at 12:11:35, one second into
+the format, `sd write: start_block=8075, total_blocks=1 ErrorCode=1, retry=1`; the format then
+reported success and the card opened; at 12:13:09 the recorder's check failed with FileX 0x08
+(`FX_FILE_CORRUPT`) on `/rec/probe.tmp`, and from then on every `mkdir /rec` and `/captures`
+failed with 0x08 (status `read_only`). A restart did not help. Lucas formatted again at 12:17:43:
+the same block, the same second, the same `ErrorCode=1, retry=1`; this time the card checked out
+(13 minutes later: sd `ok`, exFAT, 122,065 MB free, format `done`, recording `disarmed`).
+
+### What is proven
+
+- **Block 8075.** With the camera's format settings (one FAT, 256 sectors a cluster) a 128 GB card
+  gets its FAT at sector 128 (7,680 sectors), the cluster heap at 7,808, the allocation bitmap in
+  cluster 2, the up-case table in cluster 3 (sectors 8,064 to 8,075) and the root folder in
+  cluster 4. FileX writes the up-case table's 11 whole sectors (8,064 to 8,074) in one request and
+  its last, part-filled sector, 8,075, straight after (`fx_media_exFAT_format.c`). Shown by
+  `fmtbig_test`, which runs the camera's own format on sparse files of three real 128 GB sizes.
+- **The driver did not wait for the card during a format.** FileX's SD driver asks
+  `fx_stm32_sd_get_status` whether the card is ready before every request. Ours (`sd_file.c`)
+  answered "ready" without asking the card whenever the media was closed, and the media is closed
+  for the whole format and while it is opened again. So every format write went out without
+  waiting for the card to finish the one before. Block 8,075 is the first write after the format's
+  first long write, so it is the block that fails, every time. `ErrorCode=1` is
+  `SDMMC_ERROR_CMD_CRC_FAIL`: the card's answer to the write command came back garbled.
+- **The retry was taken on trust.** The driver waited 1 ms, sent the write again and took the
+  answer as success. Nothing read the block back.
+- **Not FileX's exFAT settings.** The same format of three 128 GB sizes and a 32 GB one, from
+  blank, from 0xFF and from old data, then the camera's mount with fault tolerance and the
+  recorder's first writes, all pass on the computer (`fmtbig`).
+- **"disarmed" means the check passed.** In Recording mode `ss_rec_state` says `card_error` for a
+  card that failed (`error` or `read_only`) before it looks at arming, and after a format the
+  recorder checks the new card (writes, reads back and deletes `/rec/probe.tmp`, then reads its
+  index) within about a second, armed or not. `sd.status` alone proves less: a card not yet
+  checked is reported `ok`.
+
+### What is likely, not proven
+
+The first format's 0x08 errors and the second format's clean result are best explained by the
+same missing wait: a command sent while the card was still busy can leave it in a state where a
+later write is lost or lands wrong, and which one depends on timing. A card that is wearing out
+would also fit the first format, but not the second one passing. 9020 settles it: with the wait
+in place, a format of this card should log no `sd write` retries at all. If it still does, or its
+check fails, the card is the problem.
+
+### What 9020 changes
+
+1. **The driver waits for the card.** `fx_stm32_sd_get_status` asks the card (CMD13) unless the SD
+   peripheral was never set up. Before a retried write it waits up to 500 ms for the card to be
+   ready (was 1 ms).
+2. **A write taken only on a retry is read back.** The driver keeps the block number and a
+   checksum of what it sent (up to 16 blocks). After a format those blocks are read back with
+   FileX's cache emptied and compared (`sd_verify_blocks`).
+3. **A format is done only when the card passes its check** (`Custom/Hal/sd_verify.c`), run after
+   the card is opened again and before fault tolerance is switched on:
+   - **raw:** a test pattern written to the last sector of free clusters at the start, a quarter,
+     half, three quarters and the end of the card, and at the first one plus each power of two from
+     1 GB. All are written first, then read back from the card (not FileX's cache), then cleared.
+     This catches a card that drops writes, fails them, or is smaller than it says (it wraps, so a
+     far sector lands on the first one).
+   - **files:** a folder `sdcheck` and a 32 KB file in it made, written, read back and compared,
+     then both deleted and the card flushed.
+
+   A card that fails is closed without writing (`fx_media_abort`) and left alone. The format fails
+   with a plain reason naming the step and FileX's status, for example "card failed its check
+   (file write, FileX 0x90): replace it". A write that failed all three of the driver's tries
+   during the format already failed it (FileX 0x90); that reason now says so: "format failed: a
+   write did not take after 3 tries (FileX 0x90)".
+4. **`sitesentry.sd` says what only the log said** (`docs/PORTAL-CHANGES.md` section 31):
+   `write_errors` and `read_errors` since start-up, `last_fx_error` (FileX's code, the operation,
+   the path, how long ago), and on `format`: the failed write tries during it and the check's
+   result (`passed`, or the step, FileX status, where on the card and the sector).
+5. **`stack_free` lists every task.** `osThreadEnumerate` lists tasks in the order they were
+   created and stops at the array's size; 9019 asked for 48 and so missed `ss_play` and `ss_wake`,
+   the last ones started. Now 128, and `sitesentry.thread_count` says how many there are.
+6. **Version.** 9019 reported `us-v4.3.1-18`. Its App binary held `us-v4.3.1-18` and
+   `us-v4.3.1-19`, and `4.3.1.9018` six times: the objects that include `ss_version.h` and
+   `version.h` were not rebuilt, because a stack analysis compile reused the build's response files
+   and overwrote its dependency files. The analysis now strips those flags, releases are built
+   from clean (`make clean-app`, then `make pkg`), and
+   `Custom/Services/SiteSentry/test/release_check.sh <build> <App.bin> <packages>` must pass: one
+   release name in the binary and it is `ss_version.h`'s, one app version and it is this build's,
+   and the build number is 9000 plus the release number. It fails on 9019's binary.
+
+FileX's own `fx_media_check` reports a lost cluster on every freshly formatted exFAT card with
+more than 4,096 clusters: its exFAT lost cluster check moves its offset inside the byte loop
+(`fx_media_check_lost_cluster_check.c`). The camera never runs it; `fmtbig` ignores that one flag.
+
+### Bench test (for Lucas)
+
+1. Load `ne301_App_signed_v4.3.1.9020_pkg.bin` (the web pages are unchanged).
+2. On the camera's page, format the SD card once.
+3. Send the log from the format, and note what the portal shows for the SD card.
+
+If the format passes, recording works and the log has no `sd write` lines, the card is fine and
+the missing wait was the cause. If it fails, the reason names the step; try a different card to
+confirm.
 
 ## What the camera stores
 

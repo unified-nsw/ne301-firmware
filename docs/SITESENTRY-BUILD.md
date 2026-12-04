@@ -793,3 +793,43 @@ Host-side tests: every suite of 9018 again and the new `stacksites`, all passing
 run (24 counted suites, 6,577 checks; `chains` passed this time). No pure `-Os` module changed, so
 the `-Os` run of 9018 was not repeated.
 Commits are made inside the image, with CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-20 (2026-12-04)
+
+Branch `sitesentry`, built **from clean** with `make clean-app` then `make pkg VERSION_BUILD=9020`,
+behind the build sandbox's proxy. No warnings (the App is built with `-Werror`). New in 9020
+(`docs/SITESENTRY.md` "The format that was not checked (9020)"): the SD driver waits for the card
+during a format, writes taken on a retry are read back, every format is checked before it is done,
+the card's errors in `sitesentry.sd`, and `stack_free` lists every task.
+
+**Why from clean.** 9019 reported `us-v4.3.1-18`: its App held `us-v4.3.1-18`, `us-v4.3.1-19` and
+`4.3.1.9018`, because the stack analysis compile (`-fcallgraph-info=su` with the build's own
+response files) had overwritten the build's `.d` dependency files, so objects that include
+`ss_version.h` and `version.h` were not rebuilt. The analysis now strips `-MMD -MP -MF`, and
+`Custom/Services/SiteSentry/test/release_check.sh 9020 ne301_App.bin <packages>` passes on 9020
+(one release name, `us-v4.3.1-20`; one app version, `4.3.1.9020`; build = 9000 + 20). It fails on
+9019's binary.
+
+**The web pages did not change**: the web package is still 1.5.0.9006 and need not be loaded again.
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9020_pkg.bin` (load this) | 4170944 | `10d147d6f997a82694d42ee0d5fdc5f9d619bf99f21029680b22252ddde70a9b` |
+| `ne301_Web_v1.5.0.9006_pkg.bin` (unchanged pages, rebuilt) | 330833 | `af424281d864fa44a6a18712868e669cf365eca5718ce7d95ad08747f48f3995` |
+| `ne301_App.bin` | 4168884 | `57f23b337c0c9eb2b83b0b64cb27f7f8725b217c81223378672f8cc39f52b0b5` |
+| `ne301_Web.bin` | 329809 | `7115586a6e6f25e1583ce74026302ebe07bc59d336ac2829420226ac723e6f7a` |
+
+The App is 7,632 bytes larger than 9019's (the check, the error report, and objects 9019 had
+left stale) and may use 4,193,280 bytes, so **24,396 bytes (about 24 KB) are left**.
+`Script/verify_ota_package.py` passes on the App package. The ELF is kept with the packages
+(`ne301_App_9020.elf`).
+
+**The stack budget** (`stack_budget.py` on a fresh `-fcallgraph-info=su` analysis copy): every
+task's worst chain plus 1 KB fits; `ss_rec` 9,400 of 16,384 bytes (the format and its check:
+`sd_format_card` 4,352), `ss_super` the tightest with 464 to spare.
+
+Host-side tests: every suite of 9019 and the new `fmtbig` (the camera's format on sparse 128 GB
+cards, and the check on good, dropping, failing, wrapping and damaged cards), all passing at `-O1`
+(6,588 counted checks); the suites linking the files changed last (`cardfault`, `fmtbig`, `sdfmt`,
+`super`) run again after the last change, and `sdfmt` (its module is built `-Os`) also at `-Os`.
+Commits are made inside the image, with CamThink's commit hooks on.

@@ -1940,3 +1940,58 @@ What the portal should do:
 
 Tests (`parse.ts`): an upload with every task; one with some tasks missing; one with a task under
 1024 (the staff alert); an older upload without `stack_free`.
+
+## 31. The SD card's errors and the format's check in `sitesentry.sd` (us-v4.3.1-20)
+
+On 9019 a format "succeeded", then the recorder said `card_error`, and only the camera's log said
+why (FileX 0x08 on `/rec/probe.tmp`, after a write that needed a retry during the format). 9020
+checks every format before calling it done (`docs/SITESENTRY.md` "The format that was not checked
+(9020)") and puts the details in the check-in.
+
+```json
+"sd": { "status": "ok", "size_mb": 122112, "free_mb": 122065, "fs": "exFAT",
+  "oldest": null, "newest": null, "count": 0,
+  "write_errors": 0, "read_errors": 0,
+  "last_fx_error": { "code": "0x08", "op": "mkdir", "path": "/rec", "age_s": 42, "count": 7 },
+  "format": { "state": "failed", "by": "web",
+    "reason": "card failed its check (raw read back: wrong data): replace it",
+    "write_errors": 1,
+    "check": { "step": "raw read back", "fx_status": "0x00", "at_pct": 50, "sector": 125030655 } } },
+"thread_count": 53
+```
+
+- **New `sd.write_errors`, `sd.read_errors`** (numbers, every upload): failed block writes and
+  reads since this start. Each failed try of a write counts, and so does a transfer that did not
+  finish. A healthy card stays at 0.
+- **New `sd.last_fx_error`** (object, only once FileX has failed since this start): the last FileX
+  error's code (hex string), the operation (`create`, `open`, `write`, `read`, `close`, `flush`,
+  `delete`, `rename`, `seek`, `mkdir`), the path (up to 47 characters; empty for `flush`), seconds
+  since it happened, and how many there have been. "Not found", "already there" and "folder not
+  empty" are normal answers and are not kept.
+- **New on `sd.format`** (after a format ends): `write_errors` (failed write tries during the
+  format and its check), and `check`: the string `"passed"`, or an object with the failed `step`
+  in plain words, FileX's status at that step (`"0x00"` when the data read back was wrong), how far
+  into the card (`at_pct`, 0 to 100) and the `sector`. Steps: `raw write`, `raw read`,
+  `raw read back`, `folder create`, `file create`, `file write`, `flush`, `file read`,
+  `file read back`, `file delete`, `folder delete`, `no free space`, `retried write`. No `check`
+  when the format failed before the card could be opened.
+- **New format reasons** (`format.reason` and the `format_sd` command's failure reason, under 64
+  characters): "card failed its check (STEP, FileX 0xNN): replace it", "card failed its check
+  (STEP: wrong data): replace it", "format failed: a write did not take after 3 tries (FileX
+  0x90)", "format failed (FileX 0xNN)" (was "format failed 0xNN").
+- **New `sitesentry.thread_count`**: how many tasks the camera runs. `stack_free` (section 30) now
+  lists every task named there; 9019 missed `ss_play` and `ss_wake`.
+
+What the portal should do:
+
+1. **Parse** the new fields as optional; older firmware sends none of them.
+2. **Camera page, SD card**: when `format.state` is `failed`, show `format.reason` as it is. When
+   `check` is an object, the card failed its check: say "Replace the SD card" with the reason.
+3. **Staff diagnostics**: show `write_errors`, `read_errors` and `last_fx_error` (code, operation,
+   path, age). Alert staff once per camera and start when `write_errors` or `read_errors` goes up
+   between check-ins while the card is in use, or `last_fx_error` appears; not customers.
+4. Show `thread_count` with `stack_free`.
+
+Tests (`parse.ts`): an upload with no errors and `check: "passed"`; one with `last_fx_error` and
+a failed check object; one with a format that failed before the open (no `check`); an older upload
+with none of these.
