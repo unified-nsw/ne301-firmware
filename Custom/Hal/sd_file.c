@@ -7,6 +7,7 @@
 #include "mem_map.h"
 #include "storage.h"
 #include "sd_guard.h"   /* SiteSentry fork (us-v4.3.1-14) */
+#include "sd_verify.h"  /* SiteSentry fork (us-v4.3.1-20) */
 
 #define SD_CHUNK_SIZE           (32 * 1024)
 #define SD_CHUNK_ALIGN          32
@@ -60,6 +61,43 @@ static volatile bool g_sd_left_alone;           /* not opened until it is taken 
 static volatile uint32_t g_sd_fmt_since;        /* us-v4.3.1-16: uptime ms a format started, 0 none */
 static volatile bool g_sd_opening;              /* us-v4.3.1-16: the card's task is opening it */
 
+/* us-v4.3.1-20 (9019 bench: the recorder said card_error, and only the log said FileX 0x08 on
+ * /rec/probe.tmp): failed block reads and writes are counted (each failed try of a write, and a
+ * transfer that did not finish), and the last FileX error with its operation and path is kept, for
+ * sitesentry.sd. Statuses that are a normal answer (not found, already there, folder not empty)
+ * are not kept. */
+static volatile uint32_t g_sd_wr_errors, g_sd_rd_errors;
+static sd_fx_error_t g_sd_fx_last;
+static sd_format_result_t g_sd_fmt_last;
+static UCHAR g_sd_vfy_buf[512] __attribute__((aligned(32)));
+
+static void sd_note_fx(const char *op, UINT status, const char *path)
+{
+    if (status == FX_SUCCESS || status == FX_NOT_FOUND || status == FX_ALREADY_CREATED || status == FX_DIR_NOT_EMPTY) return;
+    uint32_t now = (uint32_t)rtc_get_uptime_ms();
+    g_sd_fx_last.status = status;
+    snprintf(g_sd_fx_last.op, sizeof(g_sd_fx_last.op), "%s", op ? op : "");
+    snprintf(g_sd_fx_last.path, sizeof(g_sd_fx_last.path), "%s", path ? path : "");
+    g_sd_fx_last.at_ms = now ? now : 1u;
+    g_sd_fx_last.count++;
+}
+
+void sd_get_errors(uint32_t *write_errors, uint32_t *read_errors, sd_fx_error_t *last)
+{
+    if (write_errors) *write_errors = g_sd_wr_errors;
+    if (read_errors) *read_errors = g_sd_rd_errors;
+    if (last) {
+        *last = g_sd_fx_last;
+        last->op[sizeof(last->op) - 1] = '\0';
+        last->path[sizeof(last->path) - 1] = '\0';
+    }
+}
+
+void sd_format_last(sd_format_result_t *out)
+{
+    if (out) *out = g_sd_fmt_last;
+}
+
 static void sd_state_write(uint8_t v)
 {
     (void)storage_nvs_write(NVS_USER, SD_NVS_STATE, &v, sizeof(v));
@@ -75,6 +113,12 @@ void sd_io_result(int ok)
 int sd_io_wait(osSemaphoreId_t sem, uint32_t timeout)
 {
     int ok = osSemaphoreAcquire(sem, timeout) == osOK && g_sd_dma_err == 0;
+    if (!ok) {
+        /* us-v4.3.1-20: the transfer did not finish (timeout or DMA error): counted and logged */
+        if (sem == sd_sem_tx) g_sd_wr_errors++; else g_sd_rd_errors++;
+        LOG_DRV_ERROR("sd %s: the transfer did not finish (dma error %lu)\r\n", sem == sd_sem_tx ? "write" : "read",
+                      (unsigned long)g_sd_dma_err);
+    }
     sd_io_result(ok);
     return ok;
 }
@@ -217,7 +261,13 @@ INT fx_stm32_sd_get_status(unsigned int instance)
 
     UNUSED(instance);
 
-    if(g_sd.media_status == MEDIA_CLOSED){
+    /* SiteSentry fork (us-v4.3.1-20): this answered "ready" without asking the card whenever the
+     * media was closed, and the media is closed for the whole format (and while it is opened). So
+     * the format sent each write without waiting for the card to finish the one before: the first
+     * write after the format's first multi-block write (the up-case table, blocks 8064 to 8074 on
+     * a 128 GB card) is block 8075, which failed its first try with a command CRC error on both
+     * 9019 formats. Now only a card that was never set up (or was taken down) skips the wait. */
+    if(hsd1.State == HAL_SD_STATE_RESET){
         return 0;
     }
     if(HAL_SD_GetCardState(&hsd1) != HAL_SD_CARD_TRANSFER)
@@ -248,6 +298,7 @@ INT fx_stm32_sd_read_blocks(unsigned int instance, unsigned int *buffer, unsigne
     if(HAL_SD_ReadBlocks_DMA(&hsd1, (uint8_t *)buffer, start_block, total_blocks) != HAL_OK)
     {
         ret = 1;
+        g_sd_rd_errors++;   /* us-v4.3.1-20: reported in sitesentry.sd */
         sd_io_result(0);
     }
     if(ret != 0){
@@ -264,6 +315,29 @@ INT fx_stm32_sd_read_blocks(unsigned int instance, unsigned int *buffer, unsigne
 * @param unsigned int total_blocks total number of blocks to write.
 * @retval 0 on success error code otherwise
 */
+/* SiteSentry fork (us-v4.3.1-20): before a retry, wait (at most 500 ms) for the card to be ready
+ * for the next command, rather than 1 ms */
+static void sd_wait_card_ready(uint32_t ms)
+{
+    uint32_t t0 = (uint32_t)rtc_get_uptime_ms();
+    while (HAL_SD_GetCardState(&hsd1) != HAL_SD_CARD_TRANSFER && (uint32_t)rtc_get_uptime_ms() - t0 < ms) osDelay(1);
+}
+
+/* SiteSentry fork (us-v4.3.1-20): blocks written only on a retry, with the sum of what was sent, so
+ * the format can read them back (sd_verify_blocks); the first SD_RETRIED_MAX since the last clear */
+#define SD_RETRIED_MAX 16u
+static uint32_t g_sd_retried_block[SD_RETRIED_MAX], g_sd_retried_sum[SD_RETRIED_MAX];
+static volatile uint32_t g_sd_retried_n;
+
+static void sd_note_retried(const unsigned int *buffer, unsigned int start_block, unsigned int total_blocks)
+{
+    for (unsigned int i = 0; i < total_blocks && g_sd_retried_n < SD_RETRIED_MAX; i++) {
+        g_sd_retried_block[g_sd_retried_n] = start_block + i;
+        g_sd_retried_sum[g_sd_retried_n] = sd_vfy_sum((const uint8_t *)buffer + (size_t)i * 512u, 512u);
+        g_sd_retried_n++;
+    }
+}
+
 INT fx_stm32_sd_write_blocks(unsigned int instance, unsigned int *buffer, unsigned int start_block, unsigned int total_blocks)
 {
     UNUSED(instance);
@@ -272,14 +346,20 @@ INT fx_stm32_sd_write_blocks(unsigned int instance, unsigned int *buffer, unsign
 
     if (sd_io_dead()) return 1;   /* SiteSentry fork (us-v4.3.1-14): a dead card fails at once */
     for (retry = 0; retry < 3; retry++) {
+        if (retry) sd_wait_card_ready(500u);
         sd_io_start();
         ret = HAL_SD_WriteBlocks_DMA(&hsd1, (uint8_t *)buffer, start_block, total_blocks);
         if (ret == HAL_OK) {
+            if (retry) {
+                sd_note_retried(buffer, start_block, total_blocks);
+                LOG_DRV_WARN("sd write: start_block=%lu taken on try %d\r\n",
+                             (unsigned long)start_block, retry + 1);
+            }
             return 0;
         }
+        g_sd_wr_errors++;   /* us-v4.3.1-20: every failed try, reported in sitesentry.sd */
         LOG_DRV_ERROR("sd write: start_block=%lu, total_blocks=%lu ErrorCode=%d, retry=%d\r\n", 
                start_block, total_blocks, hsd1.ErrorCode, retry + 1);
-        osDelay(1);
     }
     sd_io_result(0);
     return 1;
@@ -453,6 +533,7 @@ void* sd_filex_fopen(void *context, const char *path, const char *mode)
             if (ls != FX_SUCCESS) {
                 sd_unlock();
                 LOG_DRV_ERROR("fx_unicode_file_create failed: 0x%02X path=%s\r\n", ls, path);
+                sd_note_fx("create", ls, path);
                 hal_mem_free(file);
                 return NULL;
             }
@@ -485,6 +566,7 @@ void* sd_filex_fopen(void *context, const char *path, const char *mode)
             if (create_status != FX_SUCCESS && create_status != FX_ALREADY_CREATED) {
                 sd_unlock();
                 LOG_DRV_ERROR("fx_file_create failed: 0x%02X path=%s\r\n", create_status, path);
+                sd_note_fx("create", create_status, path);
                 hal_mem_free(file);
                 return NULL;
             }
@@ -537,6 +619,7 @@ void* sd_filex_fopen(void *context, const char *path, const char *mode)
 
     if (status != FX_SUCCESS) {
         LOG_DRV_ERROR("fx_file_open failed: 0x%02X path=%s\r\n", status, path);
+        sd_note_fx("open", status, path);
         hal_mem_free(file);
         return NULL;
     }
@@ -554,6 +637,7 @@ int sd_filex_fclose(void *context, void *fd)
     sd_unlock();
     if (status != FX_SUCCESS) {
         LOG_DRV_ERROR("fx_file_close failed: 0x%02X\r\n", status);
+        sd_note_fx("close", status, file->fx_file_name);
         hal_mem_free(file);
         // FileX returns UINT (unsigned int), so status is always >= 0
         return -(int)status;
@@ -591,6 +675,7 @@ int sd_filex_fwrite(void *context, void *fd, const void *buf, size_t size)
                 hal_mem_free(buf_aligned);
                 sd_unlock();
                 LOG_DRV_ERROR("fx_file_write failed: 0x%02X\r\n", status);
+            sd_note_fx("write", status, file->fx_file_name);
                 return -(int)status;
             }
         }
@@ -600,6 +685,7 @@ int sd_filex_fwrite(void *context, void *fd, const void *buf, size_t size)
         if (status != FX_SUCCESS) {
             sd_unlock();
             LOG_DRV_ERROR("fx_file_write failed: 0x%02X\r\n", status);
+            sd_note_fx("write", status, file->fx_file_name);
             return -(int)status;
         }
     }
@@ -608,6 +694,7 @@ int sd_filex_fwrite(void *context, void *fd, const void *buf, size_t size)
     sd_unlock();
     if (status != FX_SUCCESS) {
         LOG_DRV_ERROR("fx_media_flush failed: 0x%02X\r\n", status);
+        sd_note_fx("flush", status, "");
         return -(int)status;
     }
 
@@ -641,6 +728,7 @@ int sd_filex_fread(void *context, void *fd, void *buf, size_t size)
             if (status != FX_SUCCESS) {
                 sd_unlock();
                 LOG_DRV_ERROR("fx_file_read failed: 0x%02X\r\n", status);
+            sd_note_fx("read", status, file->fx_file_name);
                 return -(int)status;
             }
             memcpy((void *)buf + actual_total, sd_read_buf, actual);
@@ -657,6 +745,7 @@ int sd_filex_fread(void *context, void *fd, void *buf, size_t size)
         }
         if (status != FX_SUCCESS) {
             LOG_DRV_ERROR("fx_file_read failed: 0x%02X\r\n", status);
+            sd_note_fx("read", status, file->fx_file_name);
             return -(int)status;
         }
     }
@@ -694,6 +783,7 @@ int sd_filex_remove(void *context, const char *path)
          * which also returns failure for a non-empty dir without logging. */
         if (status != FX_DIR_NOT_EMPTY) {
             LOG_DRV_ERROR("fx delete failed: 0x%02X path=%s\r\n", status, path);
+            sd_note_fx("delete", status, path);
         }
         return -(int)status;
     }
@@ -792,6 +882,7 @@ static int sd_rename_plain_locked(FX_MEDIA *media, const char *oldpath, const ch
         if (fs != FX_SUCCESS) LOG_DRV_ERROR("fx_media_flush after rename failed: 0x%02X\r\n", fs);
     } else {
         LOG_DRV_ERROR("fx rename failed: 0x%02X, old=%s, new=%s\r\n", status, oldpath, newpath);
+        sd_note_fx("rename", status, oldpath);
         if (have_backup) {
             /* Put the original destination back */
             UINT rs = bak_is_dir ? fx_directory_rename(media, fx_bak, fx_new)
@@ -938,6 +1029,7 @@ int sd_filex_rename(void *context, const char *oldpath, const char *newpath)
             if (fs != FX_SUCCESS) LOG_DRV_ERROR("fx_media_flush after rename failed: 0x%02X\r\n", fs);
         } else {
             LOG_DRV_ERROR("unicode rename failed: 0x%02X, old=%s, new=%s\r\n", status, oldpath, newpath);
+            sd_note_fx("rename", status, oldpath);
             if (have_bak) {
                 CHAR s_ign[FX_MAX_SHORT_NAME_LEN + 1] = {0};
                 UINT rs = bak_is_dir
@@ -1036,6 +1128,7 @@ int sd_filex_fseek(void *context, void *fd, long offset, int whence)
     sd_unlock();
     if (status != FX_SUCCESS) {
         LOG_DRV_ERROR("fx_file_seek failed: 0x%02X, offset=%ld, whence=%d\r\n", status, offset, whence);
+        sd_note_fx("seek", status, file->fx_file_name);
         return -(int)status;
     }
     return 0;
@@ -1050,6 +1143,7 @@ int sd_filex_fflush(void *context, void *fd)
     sd_unlock();
     if (status != FX_SUCCESS) {
         LOG_DRV_ERROR("fx_media_flush failed: 0x%02X\r\n", status);
+        sd_note_fx("flush", status, "");
         return -(int)status;
     }
     return 0;
@@ -1506,6 +1600,7 @@ int sd_filex_mkdir(void *context, const char *path)
         if (fs != FX_SUCCESS) LOG_DRV_ERROR("fx_media_flush after mkdir failed: 0x%02X\r\n", fs);
     } else {
         LOG_DRV_ERROR("fx_directory_create failed: 0x%02X path=%s\r\n", status, path);
+        sd_note_fx("mkdir", status, path);
     }
     sd_unlock();
     return (status == FX_SUCCESS) ? 0 : -1;
@@ -1764,7 +1859,14 @@ int sd_format_guarded(uint32_t lock_ms, uint32_t *code)
     sd_state_write(SD_STATE_FORMATTING);
     sd_card_busy(true);
     LOG_DRV_WARN("SD card: formatting it (exFAT)\r\n");
+    memset(&g_sd_fmt_last, 0, sizeof(g_sd_fmt_last));
+    g_sd_fmt_last.ran = true;
+    uint32_t wr0 = g_sd_wr_errors;
+    g_sd_retried_n = 0;
     int rc = sd_format_card(code);
+    g_sd_fmt_last.write_errors = g_sd_wr_errors - wr0;
+    if (g_sd_fmt_last.write_errors)
+        LOG_DRV_WARN("SD card: %lu failed write tries during the format\r\n", (unsigned long)g_sd_fmt_last.write_errors);
     sd_card_busy(false);
     sd_state_write(SD_STATE_OK);
     if (rc != SD_FMT_OK) {
@@ -1867,6 +1969,45 @@ static int sd_format_card(uint32_t *code)
 
     if (status == FX_SUCCESS) {
         LOG_DRV_INFO("SD opened successfully after format.\n");
+        /* us-v4.3.1-20: the format is done only when the card, opened again, passes its check
+         * (sd_verify.h): test sectors over the whole card written and read back, then a folder and
+         * a file made, written, read back and deleted. Before the fault tolerance (the raw step
+         * writes sectors directly). A card that fails is closed without writing and left alone. */
+        sd_vfy_t v;
+        int vr = sd_verify_volume(&g_sd.sdio_disk, g_sd_vfy_buf, (uint32_t)rtc_get_uptime_ms() ^ 0x5D5D0000u, &v);
+        g_sd_fmt_last.checked = true;
+        g_sd_fmt_last.check_step = v.step;
+        g_sd_fmt_last.check_pct = v.pct;
+        g_sd_fmt_last.check_status = v.status;
+        g_sd_fmt_last.check_sector = v.sector;
+        if (vr != SD_VFY_OK) {
+            LOG_DRV_ERROR("SD format: the card failed its check at %s: FileX 0x%02lX, %u%% into the card (sector %lu)\r\n",
+                          sd_vfy_step_text(vr), (unsigned long)v.status, (unsigned)v.pct, (unsigned long)v.sector);
+            (void)fx_media_abort(&g_sd.sdio_disk);
+            memset(&g_sd.sdio_disk, 0, sizeof(FX_MEDIA));
+            g_sd.mode = SD_MODE_UNKNOWN;
+            if (code) *code = sd_vfy_code(&v);
+            return SD_FMT_VERIFY_FAILED;
+        }
+        /* us-v4.3.1-20: every block the format (or the check) wrote only on a retry, read back */
+        uint32_t nr = g_sd_retried_n;
+        if (nr > SD_RETRIED_MAX) nr = SD_RETRIED_MAX;
+        vr = sd_verify_blocks(&g_sd.sdio_disk, g_sd_vfy_buf, g_sd_retried_block, g_sd_retried_sum, nr, &v);
+        if (vr != SD_VFY_OK) {
+            g_sd_fmt_last.check_step = v.step;
+            g_sd_fmt_last.check_pct = 0;
+            g_sd_fmt_last.check_status = v.status;
+            g_sd_fmt_last.check_sector = v.sector;
+            LOG_DRV_ERROR("SD format: block %lu, written on a retry, %s: FileX 0x%02lX\r\n", (unsigned long)v.sector,
+                          vr == SD_VFY_RETRY_COMPARE ? "read back different" : "could not be read back", (unsigned long)v.status);
+            (void)fx_media_abort(&g_sd.sdio_disk);
+            memset(&g_sd.sdio_disk, 0, sizeof(FX_MEDIA));
+            g_sd.mode = SD_MODE_UNKNOWN;
+            if (code) *code = sd_vfy_code(&v);
+            return SD_FMT_VERIFY_FAILED;
+        }
+        if (nr) LOG_DRV_INFO("SD format: %lu block(s) written on a retry read back the same\r\n", (unsigned long)nr);
+        LOG_DRV_INFO("SD format: the card passed its check (sectors over the whole card, a folder and a file)\r\n");
         sd_fault_tolerant_on(&g_sd.sdio_disk);
         sd_disk_info_t info;
         fx_media_close_notify_set(&g_sd.sdio_disk, media_close_callback);

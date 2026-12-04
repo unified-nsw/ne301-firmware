@@ -133,6 +133,7 @@ C_SOURCES += ../Custom/Hal/pixel_format_map.c
 C_SOURCES += ../Custom/Hal/pwr.c
 C_SOURCES += ../Custom/Hal/sd_file.c
 C_SOURCES += ../Custom/Hal/sd_guard.c
+C_SOURCES += ../Custom/Hal/sd_verify.c
 C_SOURCES += ../Custom/Hal/si91x_ncp_host.c
 C_SOURCES += ../Custom/Hal/rs485_driver.c
 C_SOURCES += ../Custom/Hal/storage.c

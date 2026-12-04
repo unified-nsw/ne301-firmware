@@ -92,7 +92,7 @@ static void test_states(void)
     EXPECT(ss_fmt_take(&f, 800));
     ss_fmt_finish(&f, SD_FMT_FAILED, 0x90);
     EXPECT(ss_fmt_collect(&f, id, sizeof(id), &ok, why, sizeof(why)) && !ok && id[0] == '\0');
-    EXPECT(strcmp(why, "format failed 0x90") == 0);
+    EXPECT(strcmp(why, "format failed: a write did not take after 3 tries (FileX 0x90)") == 0);
     IT("each result in plain words");
     ss_fmt_reason(SD_FMT_NO_CARD, 0, why, sizeof(why));
     EXPECT(strcmp(why, "no card: there is no SD card in the camera") == 0);
@@ -106,6 +106,37 @@ static void test_states(void)
     EXPECT(strcmp(why, "busy: the card is in use, try again") == 0);
     ss_fmt_reason(SD_FMT_OK, 0, why, sizeof(why));
     EXPECT(why[0] == '\0');
+    IT("us-v4.3.1-20: a failed format names FileX's status; the card's check names its step");
+    ss_fmt_reason(SD_FMT_FAILED, 0x89, why, sizeof(why));
+    EXPECT(strcmp(why, "format failed (FileX 0x89)") == 0);
+    {
+        sd_vfy_t v = { .step = SD_VFY_FILE_WRITE, .pct = 0, .status = 0x90, .sector = 0 };
+        ss_fmt_reason(SD_FMT_VERIFY_FAILED, sd_vfy_code(&v), why, sizeof(why));
+        EXPECT(strcmp(why, "card failed its check (file write, FileX 0x90): replace it") == 0);
+        sd_vfy_t c = { .step = SD_VFY_RAW_COMPARE, .pct = 50, .status = 0, .sector = 0 };
+        ss_fmt_reason(SD_FMT_VERIFY_FAILED, sd_vfy_code(&c), why, sizeof(why));
+        EXPECT(strcmp(why, "card failed its check (raw read back: wrong data): replace it") == 0);
+        sd_vfy_t r = { .step = SD_VFY_FILE_COMPARE, .pct = 0, .status = 0x08, .sector = 0 };
+        ss_fmt_reason(SD_FMT_VERIFY_FAILED, sd_vfy_code(&r), why, sizeof(why));
+        EXPECT(strcmp(why, "card failed its check (file read back, FileX 0x08): replace it") == 0);
+    }
+    IT("every reason fits the command's reason (63 characters), whole");
+    {
+        char big[256];
+        for (int st = 0; st < (int)SD_VFY_STEPS; st++) {
+            sd_vfy_t v = { .step = (uint8_t)st, .pct = 100, .status = 0xFF, .sector = 0 };
+            ss_fmt_reason(SD_FMT_VERIFY_FAILED, sd_vfy_code(&v), big, sizeof(big));
+            EXPECT(strlen(big) < SS_FMT_REASON_LEN);
+            v.status = 0;
+            ss_fmt_reason(SD_FMT_VERIFY_FAILED, sd_vfy_code(&v), big, sizeof(big));
+            EXPECT(strlen(big) < SS_FMT_REASON_LEN);
+        }
+        for (int rc = SD_FMT_OK; rc <= SD_FMT_VERIFY_FAILED; rc++) {
+            ss_fmt_reason(rc, 0x90, big, sizeof(big));
+            EXPECT(strlen(big) < SS_FMT_REASON_LEN);
+            EXPECT(strchr(big, 0xE2) == NULL);   /* no dashes, no other non ASCII */
+        }
+    }
     IT("a finish without a take changes nothing");
     memset(&f, 0, sizeof(f));
     ss_fmt_finish(&f, SD_FMT_OK, 0);

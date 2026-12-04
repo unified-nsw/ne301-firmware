@@ -1262,6 +1262,28 @@ void ss_rec_status_json(cJSON *st)
         if (sp.newest) { ss_rec_iso(sp.newest, iso, sizeof(iso)); cJSON_AddStringToObject(sd, "newest", iso); }
         else cJSON_AddNullToObject(sd, "newest");
         cJSON_AddNumberToObject(sd, "count", sp.count);
+        /* us-v4.3.1-20: failed block writes and reads since start-up, and the last FileX error with
+         * its operation and path (9019: the recorder's card_error was FileX 0x08 on /rec/probe.tmp,
+         * which only the log showed) */
+        {
+            uint32_t we = 0, re = 0;
+            sd_fx_error_t fe;
+            char hex[8];
+            sd_get_errors(&we, &re, &fe);
+            cJSON_AddNumberToObject(sd, "write_errors", we);
+            cJSON_AddNumberToObject(sd, "read_errors", re);
+            if (fe.status) {
+                cJSON *e = cJSON_AddObjectToObject(sd, "last_fx_error");
+                if (e) {
+                    snprintf(hex, sizeof(hex), "0x%02lX", (unsigned long)(fe.status & 0xFFu));
+                    cJSON_AddStringToObject(e, "code", hex);
+                    cJSON_AddStringToObject(e, "op", fe.op);
+                    cJSON_AddStringToObject(e, "path", fe.path);
+                    cJSON_AddNumberToObject(e, "age_s", (double)(((uint32_t)rtc_get_uptime_ms() - fe.at_ms) / 1000u));
+                    cJSON_AddNumberToObject(e, "count", fe.count);
+                }
+            }
+        }
         if (g_rec.fmt.ran) {
             cJSON *f = cJSON_AddObjectToObject(sd, "format");
             if (f) {
@@ -1270,6 +1292,24 @@ void ss_rec_status_json(cJSON *st)
                 cJSON_AddStringToObject(f, "by", g_rec.fmt.by_web ? "web" : "portal");
                 if (act) cJSON_AddNumberToObject(f, "since_s", (double)(((uint32_t)rtc_get_uptime_ms() - g_rec.fmt.since_ms) / 1000u));
                 else if (!g_rec.fmt.ok) cJSON_AddStringToObject(f, "reason", g_rec.fmt.reason);
+                /* us-v4.3.1-20: failed write tries during the format, and the card's check */
+                sd_format_result_t fr;
+                sd_format_last(&fr);
+                if (!act && fr.ran) {
+                    cJSON_AddNumberToObject(f, "write_errors", fr.write_errors);
+                    if (fr.checked && fr.check_step == SD_VFY_OK) cJSON_AddStringToObject(f, "check", "passed");
+                    else if (fr.checked) {
+                        cJSON *c = cJSON_AddObjectToObject(f, "check");
+                        if (c) {
+                            char hex[8];
+                            snprintf(hex, sizeof(hex), "0x%02lX", (unsigned long)(fr.check_status & 0xFFu));
+                            cJSON_AddStringToObject(c, "step", sd_vfy_step_text(fr.check_step));
+                            cJSON_AddStringToObject(c, "fx_status", hex);
+                            cJSON_AddNumberToObject(c, "at_pct", fr.check_pct);
+                            cJSON_AddNumberToObject(c, "sector", fr.check_sector);
+                        }
+                    }
+                }
             }
         }
     }

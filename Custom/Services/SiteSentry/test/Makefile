@@ -10,9 +10,9 @@ B         := build
 CFLAGS    := -std=gnu11 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
 PORT      := 48443
 
-.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live play playsites rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 super9016 slot cardfault wakestall osdorder sdfmt psram psram9016 psramsites stacksites
+.PHONY: all test clean tls arming proto osd osdsites checkin samples clip clipmp4 live play playsites rtmps chains wake wakee2e venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 super9016 slot cardfault fmtbig wakestall osdorder sdfmt psram psram9016 psramsites stacksites
 all: test
-test: arming proto osd osdsites checkin clip clipmp4 live play playsites wake venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 super9016 slot cardfault wakestall osdorder sdfmt psram psram9016 psramsites stacksites tls chains rtmps wakee2e
+test: arming proto osd osdsites checkin clip clipmp4 live play playsites wake venc image awb imagesites rec recfs recmp4 recsites super super9013 super9014 super9016 slot cardfault fmtbig wakestall osdorder sdfmt psram psram9016 psramsites stacksites tls chains rtmps wakee2e
 
 $(B):
 	@mkdir -p $(B)
@@ -173,6 +173,12 @@ $(B)/cardfault_test: cardfault_test.c $(HAL)/sd_guard.c $(HAL)/sd_guard.h $(FX_O
 	@$(CC) $(CFLAGS) $(FX_FLAGS) -I$(HAL) cardfault_test.c $(HAL)/sd_guard.c $(FX_OBJS) -o $@
 $(B)/cardfault_noft_test: cardfault_test.c $(HAL)/sd_guard.c $(HAL)/sd_guard.h $(FX_OBJS_NOFT) | $(B)
 	@$(CC) $(CFLAGS) $(FX_FLAGS_NOFT) -I$(HAL) cardfault_test.c $(HAL)/sd_guard.c $(FX_OBJS_NOFT) -o $@
+# us-v4.3.1-20: the camera's exFAT format on full size cards (sparse files, a few MB each), and the
+# check a format must pass before it is done (Custom/Hal/sd_verify.c)
+$(B)/fmtbig_test: fmtbig_test.c $(HAL)/sd_verify.c $(HAL)/sd_verify.h $(HAL)/sd_guard.c $(HAL)/sd_guard.h $(FX_OBJS) | $(B)
+	@$(CC) $(CFLAGS) $(FX_FLAGS) -I$(HAL) fmtbig_test.c $(HAL)/sd_verify.c $(HAL)/sd_guard.c $(FX_OBJS) -o $@
+fmtbig: $(B)/fmtbig_test
+	@FMTBIG_FILE=$(B)/fmtbig.img $(B)/fmtbig_test
 cardfault: $(B)/cardfault_test $(B)/cardfault_noft_test
 	@rm -rf $(B)/cardimg && mkdir -p $(B)/cardimg
 	@CARDFAULT_SAVE=$(B)/cardimg $(B)/cardfault_test

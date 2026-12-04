@@ -4,6 +4,7 @@
  */
 #include "sd_guard.h"
 #include <stddef.h>
+#include <string.h>
 
 const char *sd_problem_reason(sd_problem_t p)
 {
@@ -70,4 +71,31 @@ void sd_guard_io_reset(sd_guard_io_t *g)
 bool sd_guard_stuck(uint32_t since_ms, uint32_t now_ms)
 {
     return since_ms != 0 && (uint32_t)(now_ms - since_ms) > SD_GUARD_OP_LIMIT_MS;
+}
+
+/* us-v4.3.1-20: the format's check (sd_verify.h) */
+static const char *const k_steps[SD_VFY_STEPS] = {
+    "passed", "raw write", "raw read", "raw read back", "folder create", "file create",
+    "file write", "flush", "file read", "file read back", "file delete", "folder delete", "no free space",
+    "retried write",
+};
+
+const char *sd_vfy_step_text(int step)
+{
+    return step >= 0 && step < (int)SD_VFY_STEPS ? k_steps[step] : "check";
+}
+
+uint32_t sd_vfy_code(const sd_vfy_t *v)
+{
+    if (!v) return 0;
+    return (v->status & 0xFFu) | ((uint32_t)v->step << 8) | ((uint32_t)v->pct << 16);
+}
+
+void sd_vfy_from_code(uint32_t code, sd_vfy_t *v)
+{
+    if (!v) return;
+    memset(v, 0, sizeof(*v));
+    v->status = code & 0xFFu;
+    v->step = (uint8_t)((code >> 8) & 0xFFu);
+    v->pct = (uint8_t)((code >> 16) & 0xFFu);
 }

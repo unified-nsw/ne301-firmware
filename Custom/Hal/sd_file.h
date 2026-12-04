@@ -89,6 +89,28 @@ int sd_format(void);
  * *code FileX's status when it failed */
 int sd_format_guarded(uint32_t lock_ms, uint32_t *code);
 uint32_t sd_format_running_ms(void);        /* how long a format has run, 0 none */
+/* us-v4.3.1-20: what sitesentry.sd reports without a log: failed block reads and writes since
+ * start-up (each failed try of a write counts), and the last FileX error */
+typedef struct {
+    uint32_t status;                        /* FileX's status, 0 none yet */
+    char op[8];                             /* create, open, write, read, close, flush, delete, rename, seek, mkdir */
+    char path[48];
+    uint32_t at_ms;                         /* uptime */
+    uint32_t count;                         /* FileX errors kept since start-up */
+} sd_fx_error_t;
+void sd_get_errors(uint32_t *write_errors, uint32_t *read_errors, sd_fx_error_t *last);
+/* us-v4.3.1-20: the last format: write errors during it (each failed try; a write that failed all
+ * three tries fails the format with FileX 0x90) and its check (sd_verify.h) */
+typedef struct {
+    bool ran;
+    uint32_t write_errors;                  /* failed write tries during the format and its check */
+    uint8_t check_step;                     /* sd_vfy_step_t: 0 passed (or not reached) */
+    uint8_t check_pct;
+    uint32_t check_status;                  /* FileX's status at the failed step */
+    uint32_t check_sector;
+    bool checked;                           /* the check ran */
+} sd_format_result_t;
+void sd_format_last(sd_format_result_t *out);
 int sd_problem_code(void);                  /* sd_problem_t (sd_guard.h) */
 /* SiteSentry fork (us-v4.3.1-14): see sd_file.c */
 bool sd_mount_held(void);

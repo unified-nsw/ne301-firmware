@@ -55,7 +55,48 @@ typedef enum {
     SD_FMT_OPEN_FAILED,                      /* formatted, but it could not be opened (code) */
     SD_FMT_BUSY,                             /* another task held the card */
     SD_FMT_NOT_READY,                        /* the card's task has not started */
+    SD_FMT_VERIFY_FAILED,                    /* us-v4.3.1-20: formatted and opened, but the card failed
+                                                its check (code: sd_vfy_code, sd_verify.h) */
 } sd_fmt_rc_t;
+
+/* us-v4.3.1-20: the check a format must pass (sd_verify.h), the parts ss_sdfmt.c needs */
+/* the step that failed; keep the order (it is reported as a number too) */
+typedef enum {
+    SD_VFY_OK = 0,
+    SD_VFY_RAW_WRITE,          /* writing a test sector */
+    SD_VFY_RAW_READ,           /* reading a test sector back */
+    SD_VFY_RAW_COMPARE,        /* a test sector read back different */
+    SD_VFY_DIR_CREATE,         /* making the test folder */
+    SD_VFY_FILE_CREATE,        /* making the test file */
+    SD_VFY_FILE_WRITE,         /* writing the test file */
+    SD_VFY_FLUSH,              /* flushing the card */
+    SD_VFY_FILE_READ,          /* reading the test file back */
+    SD_VFY_FILE_COMPARE,       /* the test file read back different */
+    SD_VFY_FILE_DELETE,        /* deleting the test file */
+    SD_VFY_DIR_DELETE,         /* deleting the test folder */
+    SD_VFY_NO_SPACE,           /* no free cluster to test (a format leaves plenty) */
+    SD_VFY_RETRY_COMPARE,      /* a block the format wrote only on a retry read back different */
+    SD_VFY_STEPS
+} sd_vfy_step_t;
+
+#define SD_VFY_FILE_BLOCKS  64u   /* the test file: 64 blocks of 512 bytes (32 KB) */
+#define SD_VFY_RAW_POINTS   5u    /* always tested: first, quarter, half, three quarters, last */
+#define SD_VFY_RAW_MAX      16u   /* with the power of two points (a card smaller than it says) */
+
+typedef struct {
+    uint8_t step;              /* sd_vfy_step_t, SD_VFY_OK when it passed */
+    uint8_t pct;               /* the raw steps: where on the card (0 to 100) */
+    uint32_t status;           /* FileX's status (0 for a difference) */
+    uint32_t sector;           /* the raw steps: the logical sector */
+} sd_vfy_t;
+
+/** The step in plain words, for the format's reason ("file write"). */
+const char *sd_vfy_step_text(int step);
+
+/** The code sd_format_guarded() returns with SD_FMT_VERIFY_FAILED: status | step<<8 | pct<<16
+ *  (FileX statuses fit in a byte), and its parts. */
+uint32_t sd_vfy_code(const sd_vfy_t *v);
+void sd_vfy_from_code(uint32_t code, sd_vfy_t *v);
 
 /** The plain reason for staff (sitesentry.sd.reason), NULL for none. */
 const char *sd_problem_reason(sd_problem_t p);

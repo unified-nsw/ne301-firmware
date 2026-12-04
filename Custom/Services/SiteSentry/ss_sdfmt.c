@@ -46,7 +46,20 @@ void ss_fmt_reason(int rc, uint32_t code, char *out, size_t n)
     case SD_FMT_OK: out[0] = '\0'; break;
     case SD_FMT_NO_CARD: snprintf(out, n, "no card: there is no SD card in the camera"); break;
     case SD_FMT_NO_ANSWER: snprintf(out, n, "the card does not answer"); break;
-    case SD_FMT_FAILED: snprintf(out, n, "format failed 0x%02lX", (unsigned long)code); break;
+    /* us-v4.3.1-20: FileX's I/O error in a format is a write (or read) that failed all three of
+     * the driver's tries; said in words */
+    case SD_FMT_FAILED:
+        if (code == 0x90u) snprintf(out, n, "format failed: a write did not take after 3 tries (FileX 0x90)");
+        else snprintf(out, n, "format failed (FileX 0x%02lX)", (unsigned long)code);
+        break;
+    case SD_FMT_VERIFY_FAILED: {
+        /* us-v4.3.1-20: formatted and opened, but the card failed its check (sd_verify.h) */
+        sd_vfy_t v;
+        sd_vfy_from_code(code, &v);
+        if (v.status) snprintf(out, n, "card failed its check (%s, FileX 0x%02lX): replace it", sd_vfy_step_text(v.step), (unsigned long)v.status);
+        else snprintf(out, n, "card failed its check (%s: wrong data): replace it", sd_vfy_step_text(v.step));
+        break;
+    }
     case SD_FMT_OPEN_FAILED: snprintf(out, n, "formatted, but it could not be opened 0x%02lX", (unsigned long)code); break;
     default: snprintf(out, n, "busy: the card is in use, try again"); break;
     }
