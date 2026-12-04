@@ -115,6 +115,8 @@ static void test_commands(void)
         { "{\"recording_id\":\"a\",\"url\":\"https://x/y\",\"max_bytes\":0}", "max_bytes must be a size in bytes" },
         { "{\"recording_id\":\"a b\",\"url\":\"https://x/y\"}", "recording_id must be a recording's id" },
         { "{\"recording_id\":\"a\",\"url\":\"https://\"}", "url must be https://" },
+        { "{\"recording_id\":\"a\",\"url\":\"https://x/y\",\"replace\":1}", "replace must be true or false" },
+        { "{\"recording_id\":\"a\",\"url\":\"https://x/y\",\"replace\":\"yes\"}", "replace must be true or false" },
     };
     for (size_t i = 0; i < sizeof(ubad) / sizeof(ubad[0]); i++) {
         j = J(ubad[i].json);
@@ -122,7 +124,127 @@ static void test_commands(void)
         EXPECT(!ss_parse_upload_recording(j, u, why, sizeof(why)) && strcmp(why, ubad[i].why) == 0);
         cJSON_Delete(j);
     }
+    IT("replace: optional, true or false");
+    j = J("{\"recording_id\":\"a\",\"url\":\"https://x/y\",\"replace\":true}");
+    EXPECT(ss_parse_upload_recording(j, u, why, sizeof(why)) && u->replace);
+    cJSON_Delete(j);
+    j = J("{\"recording_id\":\"a\",\"url\":\"https://x/y\",\"replace\":false}");
+    EXPECT(ss_parse_upload_recording(j, u, why, sizeof(why)) && !u->replace);
+    cJSON_Delete(j);
+    j = J("{\"recording_id\":\"a\",\"url\":\"https://x/y\",\"replace\":null}");
+    EXPECT(ss_parse_upload_recording(j, u, why, sizeof(why)) && !u->replace);
+    cJSON_Delete(j);
+    j = J("{\"recording_id\":\"a\",\"url\":\"https://x/y\"}");
+    EXPECT(ss_parse_upload_recording(j, u, why, sizeof(why)) && !u->replace);
+    cJSON_Delete(j);
     free(u);
+}
+
+/* ---------- the upload queue: replace (us-v4.3.1-21) ---------- */
+
+static bool ended_has(const ss_recup_ended_t *e, int n, const char *cmd)
+{
+    for (int i = 0; i < n; i++) for (int k = 0; k < e[i].n; k++) if (strcmp(e[i].cmd[k], cmd) == 0) return true;
+    return false;
+}
+
+static void test_upload_queue(void)
+{
+    printf("== upload_recording queue: replace, aliases, order ==\n");
+    ss_recup_q_t q;
+    ss_recup_ended_t ended[SS_RECUP_SLOTS], one;
+    int slot, n;
+    bool ready[SS_RECUP_SLOTS] = { true, true, true, true };
+
+    IT("without replace: queued in arrival order, as before");
+    ss_recup_q_init(&q);
+    EXPECT(ss_recup_admit(&q, "d1", "R1", false, &slot, ended, 4, &n) == SS_RECUP_NEW && slot == 0 && n == 0);
+    EXPECT(ss_recup_admit(&q, "d2", "R2", false, &slot, ended, 4, &n) == SS_RECUP_NEW && slot == 1);
+    EXPECT(ss_recup_admit(&q, "d1", "R1", false, &slot, ended, 4, &n) == SS_RECUP_DUPLICATE);
+    ss_recup_end(&q, 0, &one);   /* d1 sent */
+    EXPECT(one.n == 1 && strcmp(one.cmd[0], "d1") == 0 && strcmp(one.rec_id, "R1") == 0 && one.slot == 0);
+    EXPECT(ss_recup_admit(&q, "d3", "R3", false, &slot, ended, 4, &n) == SS_RECUP_NEW && slot == 0);
+    EXPECT(ss_recup_pick(&q, ready) == 1);   /* d2 came first, though d3 has the lower slot */
+    EXPECT(ss_recup_admit(&q, "d4", "R4", false, &slot, ended, 4, &n) == SS_RECUP_NEW);
+    EXPECT(ss_recup_admit(&q, "d5", "R5", false, &slot, ended, 4, &n) == SS_RECUP_NEW);
+    EXPECT(ss_recup_admit(&q, "d6", "R6", false, &slot, ended, 4, &n) == SS_RECUP_FULL);
+
+    IT("replace goes before waiting downloads");
+    ss_recup_q_init(&q);
+    ss_recup_admit(&q, "d1", "R1", false, &slot, ended, 4, &n);
+    ss_recup_admit(&q, "d2", "R2", false, &slot, ended, 4, &n);
+    EXPECT(ss_recup_admit(&q, "p1", "R9", true, &slot, ended, 4, &n) == SS_RECUP_NEW && slot == 2 && n == 0);
+    EXPECT(ss_recup_pick(&q, ready) == 2);
+    bool not_ready[SS_RECUP_SLOTS] = { true, true, false, true };
+    EXPECT(ss_recup_pick(&q, not_ready) == 0);   /* waiting out a retry: the others go meanwhile */
+
+    IT("a download in flight is never cut");
+    ss_recup_q_init(&q);
+    ss_recup_admit(&q, "d1", "R1", false, &slot, ended, 4, &n);
+    q.s[0].in_flight = true;
+    EXPECT(ss_recup_admit(&q, "p1", "R2", true, &slot, ended, 4, &n) == SS_RECUP_NEW && n == 0 && !q.s[0].cancel);
+    EXPECT(ss_recup_pick(&q, ready) == slot);
+
+    IT("a newer replace ends the waiting one at once and cuts the one in flight");
+    ss_recup_q_init(&q);
+    ss_recup_admit(&q, "p1", "R1", true, &slot, ended, 4, &n);
+    q.s[slot].in_flight = true;
+    int p1 = slot;
+    ss_recup_admit(&q, "d1", "R7", false, &slot, ended, 4, &n);
+    EXPECT(ss_recup_admit(&q, "p2", "R2", true, &slot, ended, 4, &n) == SS_RECUP_NEW && n == 0);
+    EXPECT(q.s[p1].cancel && q.s[p1].used);   /* still there: the sender reports it when it stops */
+    int p2 = slot;
+    EXPECT(ss_recup_pick(&q, ready) == p2);
+    EXPECT(ss_recup_admit(&q, "p3", "R3", true, &slot, ended, 4, &n) == SS_RECUP_NEW && n == 1);
+    EXPECT(ended_has(ended, n, "p2") && ended[0].slot == p2 && strcmp(ended[0].rec_id, "R2") == 0);
+    EXPECT(slot == p2 && strcmp(q.s[p2].cmd_id, "p3") == 0);   /* p3 takes the slot p2 left */
+    EXPECT(ss_recup_pick(&q, ready) == slot);   /* p3, not the cut p1 nor the download */
+    ss_recup_end(&q, p1, &one);                  /* the sender stopped p1 */
+    EXPECT(one.n == 1 && strcmp(one.cmd[0], "p1") == 0);
+    EXPECT(q.s[1].used && strcmp(q.s[1].cmd_id, "d1") == 0);   /* the download is untouched */
+
+    IT("the same recording asked for again: joined, not restarted, same result");
+    ss_recup_q_init(&q);
+    ss_recup_admit(&q, "p1", "R1", true, &slot, ended, 4, &n);
+    q.s[slot].in_flight = true;
+    p1 = slot;
+    EXPECT(ss_recup_admit(&q, "p2", "R1", true, &slot, ended, 4, &n) == SS_RECUP_ALIAS && slot == p1 && n == 0 && !q.s[p1].cancel);
+    EXPECT(ss_recup_admit(&q, "p2", "R1", true, &slot, ended, 4, &n) == SS_RECUP_DUPLICATE);
+    EXPECT(ss_recup_admit(&q, "p3", "R1", true, &slot, ended, 4, &n) == SS_RECUP_ALIAS);
+    EXPECT(ss_recup_admit(&q, "p4", "R1", true, &slot, ended, 4, &n) == SS_RECUP_ALIAS);
+    EXPECT(ss_recup_admit(&q, "p5", "R1", true, &slot, ended, 4, &n) == SS_RECUP_ALIAS && n == 1 && ended[0].slot == -1 &&
+           ended[0].n == 1 && strcmp(ended[0].cmd[0], "p2") == 0);   /* the oldest alias is told */
+    ss_recup_end(&q, p1, &one);
+    EXPECT(one.n == 4 && strcmp(one.cmd[0], "p1") == 0 && strcmp(one.cmd[1], "p3") == 0 && strcmp(one.cmd[3], "p5") == 0);
+    for (int i = 0; i < SS_RECUP_SLOTS; i++) EXPECT(!q.s[i].used);
+
+    IT("the same recording without replace queues as before");
+    ss_recup_q_init(&q);
+    ss_recup_admit(&q, "p1", "R1", true, &slot, ended, 4, &n);
+    EXPECT(ss_recup_admit(&q, "d1", "R1", false, &slot, ended, 4, &n) == SS_RECUP_NEW && slot == 1);
+    EXPECT(ss_recup_admit(&q, "p1", "R1", false, &slot, ended, 4, &n) == SS_RECUP_DUPLICATE);
+
+    IT("a replace for the recording being cut starts it again");
+    ss_recup_q_init(&q);
+    ss_recup_admit(&q, "p1", "R1", true, &slot, ended, 4, &n);
+    q.s[0].in_flight = true;
+    ss_recup_admit(&q, "p2", "R2", true, &slot, ended, 4, &n);
+    EXPECT(q.s[0].cancel);
+    EXPECT(ss_recup_admit(&q, "p3", "R1", true, &slot, ended, 4, &n) == SS_RECUP_NEW && slot == 1 && n == 1 && ended_has(ended, n, "p2"));
+
+    IT("a replace with the queue full of downloads still ends earlier replaces first");
+    ss_recup_q_init(&q);
+    ss_recup_admit(&q, "p1", "R1", true, &slot, ended, 4, &n);
+    ss_recup_admit(&q, "d1", "R2", false, &slot, ended, 4, &n);
+    ss_recup_admit(&q, "d2", "R3", false, &slot, ended, 4, &n);
+    ss_recup_admit(&q, "d3", "R4", false, &slot, ended, 4, &n);
+    EXPECT(ss_recup_admit(&q, "p2", "R5", true, &slot, ended, 4, &n) == SS_RECUP_NEW && slot == 0 && n == 1);
+    EXPECT(ss_recup_admit(&q, "p3", "R6", true, &slot, ended, 4, &n) == SS_RECUP_NEW && slot == 0 && n == 1 && ended_has(ended, n, "p2"));
+    EXPECT(ss_recup_admit(&q, "d4", "R7", false, &slot, ended, 4, &n) == SS_RECUP_FULL);
+
+    IT("nonsense");
+    EXPECT(ss_recup_admit(NULL, "a", "b", true, &slot, ended, 4, &n) == SS_RECUP_FULL);
+    EXPECT(ss_recup_pick(NULL, ready) == -1 && ss_recup_pick(&q, NULL) == -1);
 }
 
 static void test_mode_switch(void)
@@ -808,6 +930,7 @@ static void test_index(void)
 int main(void)
 {
     test_commands();
+    test_upload_queue();
     test_mode_switch();
     test_recorder();
     test_checkin_rules();

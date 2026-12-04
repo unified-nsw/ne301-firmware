@@ -3874,6 +3874,28 @@ Live video on Wi-Fi in hd for a minute, then the check-in's `sitesentry.video`:
 - `kbps` close to `target_kbps` and `p.qp` below 40 in a normal scene. If `p.qp` is still 40 while
   `kbps` is under the target, send the log.
 
+## An upload to watch replaces the last one (9021)
+
+The portal's player falls back to `upload_recording` when it cannot stream a recording. Before
+9021 each request queued (4 slots) and the one being sent ran to the end, so clicking through
+several recordings meant waiting for each earlier one. 9021 adds `"replace": true`
+(`docs/PORTAL-CHANGES.md` section 32), approved as proposed:
+
+- The queue's order and the replace rules are pure code in `ss_recmode.c` (`ss_recup_admit`,
+  `ss_recup_pick`, `ss_recup_end`), next to the request slots in `ss_rec_glue.c`.
+- A replace request ends every earlier replace request: a waiting one at once, the one being sent
+  through a flag `body_read` checks before every piece and inside its wait for a detect burst. The
+  HTTP client then closes the connection; the slot ends with `replaced` and is not tried again.
+  If the server had already answered 2xx, the upload counts as done.
+- A replace request goes before waiting downloads; a download being sent is never cut.
+- The same recording asked for again to watch joins the request already there (up to 3 extra
+  command ids), and every command id gets the result.
+- Uploads without replace are sent oldest first.
+
+Tests: `make rec` (the order, replaced waiting and in-flight requests, aliases and a full alias
+list, a download never cut, the full queue, `replace` parsing) and `make recsites` (`body_read`
+checks for a replace inside the burst wait).
+
 ## What the camera stores
 
 One file on the camera's internal flash, `/sitesentry.json`, written only when something

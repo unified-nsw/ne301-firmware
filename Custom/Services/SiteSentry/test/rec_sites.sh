@@ -29,5 +29,11 @@ if body write_step | awk '/qunlock\(\);/{n++} /ss_recw_frame/{ if (n < 1) bad = 
 else
   echo "  FAIL  write_step writes with the queue locked"; fail=1
 fi
+# us-v4.3.1-21: a replaced upload stops at its next piece, also while it waits out a burst
+if body body_read | awk '/while \(ss_burst_active\(\)\)/{inl=1} inl && /up_cancelled\(\)/{ok=1} END { exit !ok }'; then
+  echo "  ok    body_read stops a replaced upload inside the burst wait too"
+else
+  echo "  FAIL  body_read does not check for a replace inside the burst wait"; fail=1
+fi
 if [ $fail = 0 ]; then echo "All recording call-site checks passed"; fi
 exit $fail

@@ -155,6 +155,7 @@ typedef struct {
     uint8_t header_count;
     int64_t expires_at;          /* seconds since 1970, 0 when not given */
     uint32_t max_bytes;          /* 0 when not given */
+    bool replace;                /* us-v4.3.1-21: the player's upload (ss_recup_admit) */
 } ss_recup_cmd_t;
 
 /**
@@ -171,6 +172,65 @@ typedef struct {
 } ss_recup_ref_t;
 /** Checks an upload_recording exactly as ss_parse_upload_recording and keeps only the recording id. */
 bool ss_check_upload_recording(const cJSON *obj, ss_recup_ref_t *out, char *reason, size_t reason_len);
+
+/* ---------- the upload queue (us-v4.3.1-21, "replace") ---------- */
+
+/*
+ * The waiting and in-flight upload_recording requests, by slot (the glue keeps each slot's URL
+ * and headers beside it, same index). A request with "replace": true is the portal's player
+ * asking for a recording to watch now:
+ *  - every earlier replace request still waiting ends at once with the reason "replaced"; one
+ *    in flight is marked cancel (the sender stops at its next piece and reports "replaced");
+ *  - the same recording already waiting or in flight with replace is not started again: the new
+ *    command id is added to it (an alias) and gets the same result;
+ *  - replace requests are sent before the others; an upload in flight without replace (a
+ *    download, evidence) is never cut.
+ * Without replace a request queues as before. The same command id again is a duplicate.
+ */
+#define SS_RECUP_SLOTS     4
+#define SS_RECUP_ALIASES   3
+
+typedef struct {
+    bool used;
+    bool replace;
+    bool in_flight;
+    volatile bool cancel;        /* replaced while in flight: read by the sender without the lock */
+    uint32_t seq;                /* arrival order */
+    char rec_id[SS_REC_ID_LEN];
+    char cmd_id[SS_REC_CMD_ID_LEN];
+    uint8_t alias_n;
+    char alias[SS_RECUP_ALIASES][SS_REC_CMD_ID_LEN];
+} ss_recup_slot_t;
+
+typedef struct {
+    ss_recup_slot_t s[SS_RECUP_SLOTS];
+    uint32_t next_seq;
+} ss_recup_q_t;
+
+typedef enum {
+    SS_RECUP_NEW = 0,            /* a slot was taken (*slot) */
+    SS_RECUP_DUPLICATE,          /* this command id is already there: nothing to do */
+    SS_RECUP_ALIAS,              /* joined the same recording's replace request (*slot) */
+    SS_RECUP_FULL,               /* no free slot */
+} ss_recup_admit_t;
+
+/* The ids a request ended with, to report: the command id first, then its aliases. */
+typedef struct {
+    int slot;                    /* the slot it held, -1 for an alias pushed out */
+    char rec_id[SS_REC_ID_LEN];
+    uint8_t n;
+    char cmd[1 + SS_RECUP_ALIASES][SS_REC_CMD_ID_LEN];
+} ss_recup_ended_t;
+
+void ss_recup_q_init(ss_recup_q_t *q);
+/* Admits a request. Replace requests it ends while waiting are cleared and listed in ended (up to
+ * ended_cap; *ended_n of them); an alias pushed out of a full list is listed there too. */
+ss_recup_admit_t ss_recup_admit(ss_recup_q_t *q, const char *cmd_id, const char *rec_id, bool replace, int *slot,
+                                ss_recup_ended_t *ended, int ended_cap, int *ended_n);
+/* The next slot to send among those ready[i] (time to try): replace first, then oldest. -1: none. */
+int ss_recup_pick(const ss_recup_q_t *q, const bool ready[SS_RECUP_SLOTS]);
+/* The slot's ids, for its results, and clears it. */
+void ss_recup_end(ss_recup_q_t *q, int slot, ss_recup_ended_t *out);
 
 /* ---------- 2. the recorder ---------- */
 

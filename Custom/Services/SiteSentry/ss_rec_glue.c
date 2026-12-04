@@ -135,6 +135,7 @@ typedef struct {
 
     /* uploads */
     rec_req_t req[REC_UPLOADS];
+    ss_recup_q_t uq;                 /* us-v4.3.1-21: the queue's order, replace and aliases (same slots as req) */
     rec_result_t res[REC_RESULTS];
     uint32_t next_serial;
     bool pinned_set;
@@ -172,6 +173,10 @@ static uint8_t g_uscratch[4096] __attribute__((aligned(32))) IN_PSRAM;
 static uint8_t rec_wstack[REC_TASK_STACK] __attribute__((aligned(32))) IN_PSRAM;
 static uint8_t rec_ustack[REC_TASK_STACK] __attribute__((aligned(32))) IN_PSRAM;
 static rec_req_t g_job IN_PSRAM;     /* the request being sent (the upload task's own copy) */
+_Static_assert(REC_UPLOADS == SS_RECUP_SLOTS, "the upload slots and the queue's slots are the same");
+static ss_recup_cmd_t g_newup IN_PSRAM;                   /* a request being read (the index lock is held) */
+static ss_recup_ended_t g_ended[SS_RECUP_SLOTS + 1] IN_PSRAM;   /* requests a replace ended (the index lock is held) */
+static volatile int g_up_slot = -1;  /* the slot being sent, for body_read's cancel check */
 
 static bool qlock(uint32_t ms) { return s_qmx && osMutexAcquire(s_qmx, ms) == osOK; }
 static void qunlock(void) { osMutexRelease(s_qmx); }
@@ -753,8 +758,8 @@ static void writer_task(void *arg)
 
 /* ---------- uploads ---------- */
 
-static void add_result(const rec_req_t *r, bool ok, uint32_t bytes, uint32_t duration, const char *sha, const char *reason,
-                       const char *detail)
+static void add_result_ids(const char *rec_id, const char *cmd_id, bool ok, uint32_t bytes, uint32_t duration, const char *sha,
+                           const char *reason, const char *detail)
 {
     /* the index lock is held */
     int slot = -1;
@@ -768,8 +773,8 @@ static void add_result(const rec_req_t *r, bool ok, uint32_t bytes, uint32_t dur
     x->used = true;
     x->serial = ++g_rec.next_serial;
     x->ok = ok;
-    snprintf(x->rec_id, sizeof(x->rec_id), "%s", r->up.recording_id);
-    snprintf(x->cmd_id, sizeof(x->cmd_id), "%s", r->cmd_id);
+    snprintf(x->rec_id, sizeof(x->rec_id), "%s", rec_id);
+    snprintf(x->cmd_id, sizeof(x->cmd_id), "%s", cmd_id);
     x->bytes = bytes;
     x->duration_ms = duration;
     if (sha) snprintf(x->sha256, sizeof(x->sha256), "%s", sha);
@@ -779,11 +784,33 @@ static void add_result(const rec_req_t *r, bool ok, uint32_t bytes, uint32_t dur
     else LOG_SVC_WARN("SiteSentry recording %s not uploaded: %s (%s)", x->rec_id, reason ? reason : "", detail ? detail : "");
 }
 
+/* us-v4.3.1-21: one result for each command id the request ended with (its own and its aliases) */
+static void add_results(const ss_recup_ended_t *e, bool ok, uint32_t bytes, uint32_t duration, const char *sha,
+                        const char *reason, const char *detail)
+{
+    for (uint8_t k = 0; k < e->n; k++) add_result_ids(e->rec_id, e->cmd[k], ok, bytes, duration, sha, reason, detail);
+}
+
+/* ends a slot's request with a result for every command id it had (the index lock is held) */
+static void end_slot(int slot, bool ok, uint32_t bytes, uint32_t duration, const char *sha, const char *reason, const char *detail)
+{
+    ss_recup_ended_t *e = &g_ended[SS_RECUP_SLOTS];
+    ss_recup_end(&g_rec.uq, slot, e);
+    if (e->n == 0) {   /* not in the queue (cannot happen): still answer its command */
+        e->n = 1;
+        snprintf(e->rec_id, sizeof(e->rec_id), "%s", g_rec.req[slot].up.recording_id);
+        snprintf(e->cmd[0], sizeof(e->cmd[0]), "%s", g_rec.req[slot].cmd_id);
+    }
+    add_results(e, ok, bytes, duration, sha, reason, detail);
+    memset(&g_rec.req[slot], 0, sizeof(g_rec.req[slot]));
+}
+
+#define REPLACED_DETAIL "a newer upload replaced it"
+
 static void fail_request(int slot, const char *reason, const char *detail)
 {
     if (!ilock()) return;
-    add_result(&g_rec.req[slot], false, 0, 0, NULL, reason, detail);
-    memset(&g_rec.req[slot], 0, sizeof(g_rec.req[slot]));
+    end_slot(slot, false, 0, 0, NULL, reason, detail);
     iunlock();
     ss_service_checkin_soon();
 }
@@ -792,19 +819,33 @@ const char *ss_rec_upload_request(const char *command_id, const cJSON *raw)
 {
     if (!s_rec_started || !command_id || !raw) return "recording is not running on this camera";
     if (!ilock_for(REC_LOCK_OTHERS_MS)) return "busy";   /* 9015: bounded (the webhook task) */
-    int slot = -1;
-    for (int i = 0; i < REC_UPLOADS; i++) {
-        if (g_rec.req[i].used && strcmp(g_rec.req[i].cmd_id, command_id) == 0) { iunlock(); return NULL; }
-        if (!g_rec.req[i].used && slot < 0) slot = i;
-    }
-    if (slot < 0) { iunlock(); return "busy: 4 recordings are already waiting to upload"; }
-    rec_req_t *r = &g_rec.req[slot];
     char why[64];
-    if (!ss_parse_upload_recording(raw, &r->up, why, sizeof(why))) {
-        memset(r, 0, sizeof(*r));
+    if (!ss_parse_upload_recording(raw, &g_newup, why, sizeof(why))) {
         iunlock();
         return "the upload address could not be read";
     }
+    /* us-v4.3.1-21: the queue decides (ss_recup_admit): a duplicate, the same recording joined,
+       earlier player uploads ended ("replaced"), or a new slot */
+    int slot = -1, nend = 0;
+    ss_recup_admit_t a = ss_recup_admit(&g_rec.uq, command_id, g_newup.recording_id, g_newup.replace, &slot,
+                                        g_ended, SS_RECUP_SLOTS, &nend);
+    for (int k = 0; k < nend; k++) {
+        add_results(&g_ended[k], false, 0, 0, NULL, "replaced", REPLACED_DETAIL);
+        if (g_ended[k].slot >= 0) memset(&g_rec.req[g_ended[k].slot], 0, sizeof(g_rec.req[0]));
+    }
+    bool cut = false;
+    for (int i = 0; i < REC_UPLOADS; i++) if (g_rec.uq.s[i].used && g_rec.uq.s[i].cancel) cut = true;
+    if (a != SS_RECUP_NEW) {
+        iunlock();
+        if (nend) ss_service_checkin_soon();
+        if (a == SS_RECUP_FULL) return "busy: 4 recordings are already waiting to upload";
+        if (a == SS_RECUP_ALIAS)
+            LOG_SVC_INFO("SiteSentry recording %s: asked for again (%s), already on its way", g_newup.recording_id, command_id);
+        return NULL;
+    }
+    rec_req_t *r = &g_rec.req[slot];
+    memset(r, 0, sizeof(*r));
+    r->up = g_newup;
     r->used = true;
     snprintf(r->cmd_id, sizeof(r->cmd_id), "%s", command_id);
     uint64_t now = rtc_get_uptime_ms();
@@ -818,8 +859,11 @@ const char *ss_rec_upload_request(const char *command_id, const cJSON *raw)
     }
     r->url_until_ms = now + use_ms;
     r->next_try_ms = now;
+    bool replace = r->up.replace;
     iunlock();
-    LOG_SVC_INFO("SiteSentry recording %s: upload asked for", r->up.recording_id);
+    if (nend) ss_service_checkin_soon();
+    LOG_SVC_INFO("SiteSentry recording %s: upload asked for%s%s", g_newup.recording_id, replace ? " (to watch)" : "",
+                 cut ? ", the one being sent stops" : "");
     return NULL;
 }
 
@@ -827,7 +871,15 @@ typedef struct {
     ss_recsrc_t src;
     mbedtls_sha256_context sha;
     bool gave_way;
+    bool replaced;                   /* us-v4.3.1-21: stopped by a newer upload to watch */
 } up_in_t;
+
+/* us-v4.3.1-21: a newer replace request marked the one being sent (no lock: one flag read) */
+static bool up_cancelled(void)
+{
+    int k = g_up_slot;
+    return k >= 0 && k < SS_RECUP_SLOTS && g_rec.uq.s[k].cancel;
+}
 
 static up_in_t g_in IN_PSRAM;
 
@@ -837,7 +889,9 @@ static int body_read(void *ctx, uint8_t *buf, int len)
     /* DECISION: a burst's photos go first, as for clips: the recording waits (the connection
      * stays open); after 30 seconds it gives up and tries again later */
     uint32_t waited = 0;
+    if (up_cancelled()) { in->replaced = true; return -1; }
     while (ss_burst_active()) {
+        if (up_cancelled()) { in->replaced = true; return -1; }
         if (waited >= REC_PAUSE_MAX_MS) { in->gave_way = true; return -1; }
         osDelay(100);
         waited += 100;
@@ -854,6 +908,8 @@ static void upload_one(int slot)
 {
     if (!ilock()) return;
     g_job = g_rec.req[slot];
+    g_rec.uq.s[slot].in_flight = true;   /* us-v4.3.1-21: a replace now cuts it instead of ending it */
+    g_up_slot = slot;
     ss_reckey_t key;
     bool parsed = ss_reckey_parse(g_job.up.recording_id, &key);
     int32_t i = parsed && g_rec.ix_ready ? ss_recindex_find(&g_rec.ix, &key) : -1;
@@ -906,6 +962,7 @@ static void upload_one(int slot)
     }
 
     g_in.gave_way = false;
+    g_in.replaced = false;
     mbedtls_sha256_init(&g_in.sha);
     mbedtls_sha256_starts(&g_in.sha, 0);
     snprintf(g_rec.up_id, sizeof(g_rec.up_id), "%s", g_job.up.recording_id);
@@ -935,7 +992,8 @@ static void upload_one(int slot)
             status = http_client_get_status_code(client);
         } else {
             LOG_SVC_WARN("SiteSentry recording %s: upload not answered (%d) after %lu of %lu bytes%s", g_job.up.recording_id, ret,
-                         (unsigned long)g_rec.up_sent, (unsigned long)g_in.src.total, g_in.gave_way ? ", gave way to a detect burst" : "");
+                         (unsigned long)g_rec.up_sent, (unsigned long)g_in.src.total,
+                         g_in.replaced ? ", stopped for a newer upload to watch" : g_in.gave_way ? ", gave way to a detect burst" : "");
         }
         http_client_cleanup(client);
     }
@@ -951,22 +1009,27 @@ static void upload_one(int slot)
     hal_mem_free(ts);
     g_rec.up_active = false;
 
-    if (!ilock()) return;
+    if (!ilock()) { g_up_slot = -1; return; }
+    g_up_slot = -1;
     g_rec.pinned_set = false;
     rec_req_t *r = &g_rec.req[slot];
     if (!r->used || strcmp(r->cmd_id, g_job.cmd_id) != 0) { iunlock(); return; }
     uint64_t now = rtc_get_uptime_ms();
     if (status >= 200 && status < 300) {
-        add_result(r, true, total, duration, hex, NULL, NULL);
+        /* every byte had gone before a replace could cut it: it counts as uploaded */
         LOG_SVC_INFO("SiteSentry recording %s: %lu bytes in %lu ms", r->up.recording_id, (unsigned long)total, (unsigned long)(now - t0));
-        memset(r, 0, sizeof(*r));
+        end_slot(slot, true, total, duration, hex, NULL, NULL);
+        iunlock();
+        ss_service_checkin_soon();
+    } else if (g_rec.uq.s[slot].cancel) {
+        /* us-v4.3.1-21: a newer upload to watch replaced it: no retry */
+        end_slot(slot, false, 0, 0, NULL, "replaced", REPLACED_DETAIL);
         iunlock();
         ss_service_checkin_soon();
     } else if (status > 0) {
         char d[96];
         snprintf(d, sizeof(d), "the server refused the upload (%d)", status);
-        add_result(r, false, 0, 0, NULL, status == 413 ? "too_big" : "refused", d);
-        memset(r, 0, sizeof(*r));
+        end_slot(slot, false, 0, 0, NULL, status == 413 ? "too_big" : "refused", d);
         iunlock();
         ss_service_checkin_soon();
     } else {
@@ -977,9 +1040,9 @@ static void upload_one(int slot)
         uint64_t wait = (uint64_t)REC_RETRY_MIN_MS << (r->net_failures - 1 < 5 ? r->net_failures - 1 : 5);
         if (wait > REC_RETRY_MAX_MS) wait = REC_RETRY_MAX_MS;
         r->next_try_ms = now + wait;
+        g_rec.uq.s[slot].in_flight = false;
         if (r->next_try_ms >= r->url_until_ms) {
-            add_result(r, false, 0, 0, NULL, "expired", "the upload address expired before the camera could send it");
-            memset(r, 0, sizeof(*r));
+            end_slot(slot, false, 0, 0, NULL, "expired", "the upload address expired before the camera could send it");
             iunlock();
             ss_service_checkin_soon();
             return;
@@ -998,16 +1061,18 @@ static void upload_task(void *arg)
         int slot = -1;
         uint64_t now = rtc_get_uptime_ms();
         if (ilock()) {
+            bool ready[REC_UPLOADS] = { false };
             for (int i = 0; i < REC_UPLOADS; i++) {
                 rec_req_t *r = &g_rec.req[i];
                 if (!r->used) continue;
                 if (now >= r->url_until_ms) {
-                    add_result(r, false, 0, 0, NULL, "expired", "the upload address expired before the camera could send it");
-                    memset(r, 0, sizeof(*r));
+                    end_slot(i, false, 0, 0, NULL, "expired", "the upload address expired before the camera could send it");
                     continue;
                 }
-                if (now >= r->next_try_ms && slot < 0) slot = i;
+                ready[i] = now >= r->next_try_ms;
             }
+            /* us-v4.3.1-21: uploads to watch first, then the oldest (was: the lowest slot) */
+            slot = ss_recup_pick(&g_rec.uq, ready);
             iunlock();
         }
         if (slot >= 0) upload_one(slot);

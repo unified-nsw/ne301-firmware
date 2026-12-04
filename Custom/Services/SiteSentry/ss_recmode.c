@@ -251,8 +251,16 @@ static bool parse_up(const cJSON *obj, ss_recup_cmd_t *out, char *rid_out, size_
             return fail_with(reason, rlen, "max_bytes must be a size in bytes");
         max_bytes = (uint32_t)mb->valuedouble;
     }
+    /* us-v4.3.1-21: optional; 9018 to 9020 ignore it and queue */
+    bool replace = false;
+    const cJSON *rp = cJSON_GetObjectItemCaseSensitive(obj, "replace");
+    if (rp && !cJSON_IsNull(rp)) {
+        if (!cJSON_IsBool(rp)) return fail_with(reason, rlen, "replace must be true or false");
+        replace = cJSON_IsTrue(rp);
+    }
     if (rid_out) copy_str(rid_out, rid_len, rid->valuestring);
     if (out) {
+        out->replace = replace;
         out->header_count = hc;
         out->expires_at = expires;
         out->max_bytes = max_bytes;
@@ -273,6 +281,103 @@ bool ss_check_upload_recording(const cJSON *obj, ss_recup_ref_t *out, char *reas
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     return parse_up(obj, NULL, out->recording_id, sizeof(out->recording_id), reason, rlen);
+}
+
+/* ---------- the upload queue (us-v4.3.1-21) ---------- */
+
+void ss_recup_q_init(ss_recup_q_t *q)
+{
+    if (q) memset(q, 0, sizeof(*q));
+}
+
+void ss_recup_end(ss_recup_q_t *q, int slot, ss_recup_ended_t *out)
+{
+    if (!q || slot < 0 || slot >= SS_RECUP_SLOTS) return;
+    ss_recup_slot_t *e = &q->s[slot];
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        out->slot = slot;
+        if (e->used) {
+            copy_str(out->rec_id, sizeof(out->rec_id), e->rec_id);
+            copy_str(out->cmd[out->n++], SS_REC_CMD_ID_LEN, e->cmd_id);
+            for (uint8_t k = 0; k < e->alias_n && k < SS_RECUP_ALIASES; k++) copy_str(out->cmd[out->n++], SS_REC_CMD_ID_LEN, e->alias[k]);
+        }
+    }
+    memset(e, 0, sizeof(*e));
+}
+
+static bool slot_has_cmd(const ss_recup_slot_t *e, const char *cmd_id)
+{
+    if (strcmp(e->cmd_id, cmd_id) == 0) return true;
+    for (uint8_t k = 0; k < e->alias_n && k < SS_RECUP_ALIASES; k++) if (strcmp(e->alias[k], cmd_id) == 0) return true;
+    return false;
+}
+
+ss_recup_admit_t ss_recup_admit(ss_recup_q_t *q, const char *cmd_id, const char *rec_id, bool replace, int *slot,
+                                ss_recup_ended_t *ended, int ended_cap, int *ended_n)
+{
+    if (ended_n) *ended_n = 0;
+    if (slot) *slot = -1;
+    if (!q || !cmd_id || !rec_id) return SS_RECUP_FULL;
+    for (int i = 0; i < SS_RECUP_SLOTS; i++) if (q->s[i].used && slot_has_cmd(&q->s[i], cmd_id)) return SS_RECUP_DUPLICATE;
+    if (replace) {
+        /* the same recording already asked for to watch: join it, never start it again */
+        for (int i = 0; i < SS_RECUP_SLOTS; i++) {
+            ss_recup_slot_t *e = &q->s[i];
+            if (!e->used || !e->replace || e->cancel || strcmp(e->rec_id, rec_id) != 0) continue;
+            if (e->alias_n >= SS_RECUP_ALIASES) {
+                /* full: the oldest alias is pushed out and told it was replaced */
+                if (ended && ended_n && *ended_n < ended_cap) {
+                    ss_recup_ended_t *x = &ended[(*ended_n)++];
+                    memset(x, 0, sizeof(*x));
+                    x->slot = -1;
+                    copy_str(x->rec_id, sizeof(x->rec_id), e->rec_id);
+                    copy_str(x->cmd[x->n++], SS_REC_CMD_ID_LEN, e->alias[0]);
+                }
+                memmove(e->alias[0], e->alias[1], (size_t)(SS_RECUP_ALIASES - 1) * SS_REC_CMD_ID_LEN);
+                e->alias_n = SS_RECUP_ALIASES - 1;
+            }
+            copy_str(e->alias[e->alias_n++], SS_REC_CMD_ID_LEN, cmd_id);
+            if (slot) *slot = i;
+            return SS_RECUP_ALIAS;
+        }
+        /* every other request to watch ends: waiting ones now, the one in flight at its next piece */
+        for (int i = 0; i < SS_RECUP_SLOTS; i++) {
+            ss_recup_slot_t *e = &q->s[i];
+            if (!e->used || !e->replace) continue;
+            if (e->in_flight) { e->cancel = true; continue; }
+            ss_recup_ended_t tmp, *x = (ended && ended_n && *ended_n < ended_cap) ? &ended[(*ended_n)++] : &tmp;
+            ss_recup_end(q, i, x);
+        }
+    }
+    for (int i = 0; i < SS_RECUP_SLOTS; i++) {
+        ss_recup_slot_t *e = &q->s[i];
+        if (e->used) continue;
+        memset(e, 0, sizeof(*e));
+        e->used = true;
+        e->replace = replace;
+        e->seq = ++q->next_seq;
+        copy_str(e->rec_id, sizeof(e->rec_id), rec_id);
+        copy_str(e->cmd_id, sizeof(e->cmd_id), cmd_id);
+        if (slot) *slot = i;
+        return SS_RECUP_NEW;
+    }
+    return SS_RECUP_FULL;
+}
+
+int ss_recup_pick(const ss_recup_q_t *q, const bool ready[SS_RECUP_SLOTS])
+{
+    if (!q || !ready) return -1;
+    int best = -1;
+    for (int i = 0; i < SS_RECUP_SLOTS; i++) {
+        const ss_recup_slot_t *e = &q->s[i];
+        if (!e->used || e->in_flight || e->cancel || !ready[i]) continue;
+        if (best < 0) { best = i; continue; }
+        const ss_recup_slot_t *b = &q->s[best];
+        if (e->replace != b->replace) { if (e->replace) best = i; continue; }
+        if ((int32_t)(e->seq - b->seq) < 0) best = i;
+    }
+    return best;
 }
 
 /* ====================================================================================== */

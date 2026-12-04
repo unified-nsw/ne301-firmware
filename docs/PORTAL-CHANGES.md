@@ -1294,8 +1294,9 @@ Top level, beside `ack_command_ids`, in uploads and check-ins, only when not emp
   `sha256` is of the bytes sent (the index-first MP4). `reason` is one of: `gone` (overwritten,
   lost, or not on the card in the camera), `no_card`, `card_error`, `too_big` (over `max_bytes`, or
   Storage answered 413), `refused` (Storage answered another 4xx or 5xx: ask again with a new
-  address), `expired` (the address ran out before the camera could send it). `detail` is plain
-  words for the log.
+  address), `expired` (the address ran out before the camera could send it), `replaced` (from
+  us-v4.3.1-21: a newer `replace` upload replaced it, section 32). `detail` is plain words for
+  the log.
 - Timing: the portal wakes the camera (instant wake), the camera checks in within about a second,
   the reply carries `upload_recording`, the next check-in (straight away) acks it and shows
   `recording_upload`, then bytes flow at the 4G uplink's speed (a 10 MB recording at 5 Mbit/s is
@@ -1995,6 +1996,46 @@ What the portal should do:
 Tests (`parse.ts`): an upload with no errors and `check: "passed"`; one with `last_fx_error` and
 a failed check object; one with a format that failed before the open (no `check`); an older upload
 with none of these.
+
+## 32. `upload_recording` with `replace`: the player never waits behind its own old requests (us-v4.3.1-21)
+
+Before 9021 every `upload_recording` queued (4 slots) and the one being sent always ran to the
+end, so a viewer who clicked several recordings waited for each earlier one. The player's
+fallback can now say that its request replaces its earlier ones.
+
+```json
+{ "id": "<command id>", "type": "upload_recording", "recording_id": "20261202T031522Z_a3f10007",
+  "url": "https://...", "headers": { "x-upsert": "true" }, "expires_at": 1796184922,
+  "max_bytes": 167772160, "replace": true }
+```
+
+- **New optional `replace`** (`true`, `false` or missing; anything else is refused with
+  "replace must be true or false"). Set it only from the player; Download and evidence uploads
+  leave it out and queue as before. 9018 to 9020 ignore it and queue.
+- **When `replace` is true:**
+  - every earlier `replace` upload that has not finished ends: a waiting one at once, the one being
+    sent at its next 8 KB piece (on Wi-Fi about a tenth of a second; on a stalled link up to the
+    30 s send time-out). Each gets `recording_failed` with the new reason **`replaced`** ("a newer
+    upload replaced it"). If every byte had already gone, it finishes and reports
+    `recording_done` as usual. Storage keeps nothing of a PUT that did not finish (please confirm
+    on our bucket);
+  - it is sent before any waiting upload without `replace`;
+  - an upload without `replace` already being sent (a download, evidence) is never cut; the
+    player's request waits for it.
+- **The same recording asked for again with `replace`** while its `replace` upload waits or is
+  being sent: the camera does not start it again. The new command id is acked and gets the same
+  `recording_done` or `recording_failed` as the first, so a second click costs nothing. (Up to 3
+  extra command ids are kept on one upload; a fourth pushes out the oldest, which gets `replaced`.)
+- Uploads without `replace` are now sent oldest first (before: the lowest of 4 slots, which was
+  not always the oldest).
+
+What the portal should do:
+
+1. Send `replace: true` from the player's "get the recording" fallback only.
+2. Treat `recording_failed` with `replaced` as expected: drop that request's spinner, no error.
+3. Tests (`validate.ts`, `parse.ts`): `replace` true, false, missing and `"yes"` (refused); a
+   `recording_failed` with `replaced`; two command ids for one recording each getting
+   `recording_done`.
 
 ## 33. The real frame rate and QP per frame type in `sitesentry.video` (us-v4.3.1-21)
 
