@@ -833,3 +833,37 @@ cards, and the check on good, dropping, failing, wrapping and damaged cards), al
 (6,588 counted checks); the suites linking the files changed last (`cardfault`, `fmtbig`, `sdfmt`,
 `super`) run again after the last change, and `sdfmt` (its module is built `-Os`) also at `-Os`.
 Commits are made inside the image, with CamThink's commit hooks on.
+
+## SiteSentry build: us-v4.3.1-21 (2026-12-04)
+
+Branch `sitesentry`, built **from clean** with `make clean-app` then `make pkg VERSION_BUILD=9021`,
+behind the build sandbox's proxy. No warnings (the App is built with `-Werror`). New in 9021
+(`docs/SITESENTRY.md` "The low frame rate and the pinned QP (9021)" and "An upload to watch
+replaces the last one (9021)"): the camera's frame wait no longer holds the camera lock, the rate
+control gets real time, `sitesentry.video` has the camera's frame count and P and key frames
+apart, `upload_recording` `replace`, 32 KB upload pieces and the upload's timing.
+`Custom/Services/SiteSentry/test/release_check.sh 9021` passes (one release name,
+`us-v4.3.1-21`; one app version, `4.3.1.9021`).
+
+**The web pages did not change**: the web package is still 1.5.0.9006 and need not be loaded again.
+
+| File | Bytes | sha256 |
+|---|---|---|
+| `ne301_App_signed_v4.3.1.9021_pkg.bin` (load this) | 4175584 | `cd6eb1a73526d21891ee056371e345241a4808d3c5ec60475678cdce43bf7728` |
+| `ne301_Web_v1.5.0.9006_pkg.bin` (unchanged pages, rebuilt) | 330833 | `e33713d880a1b247eb3bac6be0f7dd4570ae6425c08cf217aa364e99dba66006` |
+| `ne301_App.bin` | 4173524 | `359970057ce54da741552d8e1ab768ef31a813f7d935e5bebe407c8cbeb422fd` |
+| `ne301_Web.bin` | 329809 | `81c1da7405468646e22ef5693b92eccf73eae77d912a9074d4b68c461c23eaa4` |
+
+The App is 4,640 bytes larger than 9020's and may use 4,193,280 bytes, so **19,756 bytes (about
+19 KB) are left**. `Script/verify_ota_package.py` passes on the App package. The ELF is kept with
+the packages (`ne301_App_9021.elf`).
+
+**The stack budget** (`stack_budget.py` on a fresh analysis copy): every task's worst chain plus
+1 KB fits; `ss_recup` 9,280 of 16,384 bytes, `ss_super` the tightest with 464 to spare,
+`webhook_push` 1,128.
+
+Host-side tests: every suite of 9020, all passing at `-O1` (24 counted suites, 6,661 checks), with
+new checks in `venc` (the rate control's clock, P and key frames, the camera's count) and `rec`
+(the upload queue and `replace`) and a new `recsites` check; `venc` and `rec` (their modules are
+built `-Os`) also at `-Os`. The camera lock change runs only on the camera.
+Commits are made inside the image, with CamThink's commit hooks on.
